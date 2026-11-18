@@ -47,6 +47,10 @@ const REPLY_SAMPLE: usize = 30;
 const REPLY_WAIT_HOURS: i64 = 2;
 const REPLY_SLOW_PERCENT: i64 = 5;
 
+/// Fontes do número de um WhatsApp (`ESF_WaIdentity.Source`), da menos para a mais confiável.
+/// Só `cadastro` (o número digitado no chip, `ESF_Chip`) não é detecção automática.
+const WA_IDENTITY_SOURCES: [&str; 4] = ["cadastro", "veritas", "perfil", "notificacao"];
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkChipStatus { pub chip_id: i32, pub device_id: i32, pub device_name: String, pub reply_rate: Option<f64>, pub sample: usize, pub state: String, pub reason: String, pub cooldown_seconds: u64 }
@@ -1020,6 +1024,10 @@ impl Database {
         let _ = self.conn().execute("ALTER TABLE ESF_ChipAttempt ADD COLUMN SourceDeviceId INTEGER", []);
         let _ = self.conn().execute("ALTER TABLE ESF_ChipAttempt ADD COLUMN TargetNumber TEXT NOT NULL DEFAULT ''", []);
         let _ = self.conn().execute("ALTER TABLE ESF_ChipAttempt ADD COLUMN CompletedAt TEXT DEFAULT NULL", []);
+        // WhatsApp por onde o envio saiu (pacote e usuário Android), gravado por `set_attempt_source`.
+        // Sem backfill: envio antigo fica ''/0.
+        let _ = self.conn().execute("ALTER TABLE ESF_ChipAttempt ADD COLUMN SourcePackage TEXT NOT NULL DEFAULT ''", []);
+        let _ = self.conn().execute("ALTER TABLE ESF_ChipAttempt ADD COLUMN SourceUser INTEGER NOT NULL DEFAULT 0", []);
         self.conn().execute_batch("CREATE TABLE IF NOT EXISTS ESF_NetworkLimits (
             Id INTEGER PRIMARY KEY CHECK(Id=1), Hourly INTEGER NOT NULL, Daily INTEGER NOT NULL
         ); INSERT OR IGNORE INTO ESF_NetworkLimits(Id,Hourly,Daily) VALUES(1,40,200);")?;
@@ -1031,6 +1039,23 @@ impl Database {
         CREATE TABLE IF NOT EXISTS ESF_NetworkExtra (AttemptId INTEGER PRIMARY KEY, Extra INTEGER NOT NULL, CreatedAt TEXT NOT NULL DEFAULT (datetime('now')));")?;
         // Texto da resposta (notificação do WhatsApp): base do "WhatsApp retorno" ao negociador.
         let _ = self.conn().execute("ALTER TABLE ESF_ReplyInbound ADD COLUMN Text TEXT NOT NULL DEFAULT ''", []);
+        // WhatsApp que recebeu a resposta (pacote e usuário Android) e o tipo ('text' ou 'media').
+        let _ = self.conn().execute("ALTER TABLE ESF_ReplyInbound ADD COLUMN Package TEXT NOT NULL DEFAULT ''", []);
+        let _ = self.conn().execute("ALTER TABLE ESF_ReplyInbound ADD COLUMN User INTEGER NOT NULL DEFAULT 0", []);
+        let _ = self.conn().execute("ALTER TABLE ESF_ReplyInbound ADD COLUMN Kind TEXT NOT NULL DEFAULT 'text'", []);
+        // Número de cada WhatsApp (pacote + usuário Android) de cada aparelho pela identidade do Esfera
+        // (DeviceId = ESF_Device.rowid, nunca o IP) e os períodos de cada número: chip trocado fecha
+        // o período do anterior ("From" até Until; Until NULL = número atual).
+        self.conn().execute_batch(r#"CREATE TABLE IF NOT EXISTS ESF_WaIdentity (
+            DeviceId INTEGER NOT NULL, Package TEXT NOT NULL, User INTEGER NOT NULL, Phone TEXT NOT NULL,
+            Source TEXT NOT NULL, SeenAt TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (DeviceId, Package, User)
+        );
+        CREATE TABLE IF NOT EXISTS ESF_WaIdentityHistory (
+            DeviceId INTEGER NOT NULL, Package TEXT NOT NULL, User INTEGER NOT NULL, Phone TEXT NOT NULL,
+            Source TEXT NOT NULL, "From" TEXT NOT NULL, Until TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_wa_identity_history ON ESF_WaIdentityHistory(DeviceId, Package, User, "From");"#)?;
         // Um caso por devedor e campanha: nunca encaminhado duas vezes (UNIQUE + estado antes do envio).
         self.conn().execute_batch("CREATE TABLE IF NOT EXISTS ESF_ReturnCase (
             CaseId INTEGER PRIMARY KEY AUTOINCREMENT, CompanyId INTEGER NOT NULL, CampaignId INTEGER NOT NULL,
@@ -2885,8 +2910,75 @@ impl Database {
     /// Número fora do padrão brasileiro é ignorado com Ok: uma linha ruim nunca trava a importação
     /// (e com ela o envio do aparelho); só erro real do banco falha.
     pub fn remember_reply(&self, event_id: &str, company: i32, serial: &str, phone: &str, received_at: &str, text: &str) -> Result<(), String> {
+        self.remember_reply_from(event_id, company, serial, phone, received_at, text, "com.whatsapp", 0, "text")
+    }
+
+    /// Como `remember_reply`, guardando o WhatsApp que recebeu (pacote e usuário Android) e o tipo
+    /// da mensagem ('text' ou 'media').
+    #[allow(clippy::too_many_arguments)]
+    pub fn remember_reply_from(&self, event_id: &str, company: i32, serial: &str, phone: &str, received_at: &str, text: &str, package: &str, user: u32, kind: &str) -> Result<(), String> {
         let Some(key) = Self::reply_phone_key(phone) else { return Ok(()); };
-        self.conn().execute("INSERT OR IGNORE INTO ESF_ReplyInbound(EventId,DeviceId,PhoneDigits,ReceivedAt,Text) SELECT ?1,rowid,?2,?3,?6 FROM ESF_Device WHERE CompanyId=?5 AND (AdbDeviceId=?4 OR EsferaDeviceId=?4 OR CurrentAdbAddress=?4) LIMIT 1", params![event_id,key,received_at,serial,company,text]).map(|_| ()).map_err(|e| e.to_string())
+        self.conn().execute("INSERT OR IGNORE INTO ESF_ReplyInbound(EventId,DeviceId,PhoneDigits,ReceivedAt,Text,Package,User,Kind) SELECT ?1,rowid,?2,?3,?6,?7,?8,?9 FROM ESF_Device WHERE CompanyId=?5 AND (AdbDeviceId=?4 OR EsferaDeviceId=?4 OR CurrentAdbAddress=?4) LIMIT 1", params![event_id,key,received_at,serial,company,text,package,user,kind]).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// Número de um WhatsApp como fica em `ESF_WaIdentity.Phone`: 55 + DDD + 8 dígitos, sem o nono
+    /// dígito (o formato de `ESF_ChipAttempt.SourceNumber`). Aceita o número solto ou o JID da conta
+    /// ("5547999254497@s.whatsapp.net", também com ":<aparelho>"); LID, grupo e estrangeiro dão None.
+    fn wa_identity_phone(raw: &str) -> Option<String> {
+        let user = match raw.trim().split_once('@') {
+            Some((user, "s.whatsapp.net")) => user.split(':').next().unwrap_or(user),
+            Some(_) => return None,
+            None => raw,
+        };
+        Self::reply_phone_key(user).map(|key| format!("55{}", key))
+    }
+
+    /// Grava o número do WhatsApp `package`/`user` do aparelho `device_id` (`ESF_Device.rowid`).
+    /// true = a identidade mudou: número novo (fecha o período do anterior em
+    /// `ESF_WaIdentityHistory`) ou o mesmo número por fonte mais confiável. Fonte menos confiável
+    /// nunca troca nada: o cadastro manual não derruba número detectado. Número que não é telefone
+    /// brasileiro é ignorado com Ok(false), como em `remember_reply`; fonte desconhecida é erro.
+    pub fn record_wa_identity(&self, device_id: i32, package: &str, user: u32, phone: &str, source: &str) -> Result<bool, String> {
+        self.record_wa_identity_at(device_id, package, user, phone, source, chrono::Utc::now())
+    }
+
+    fn record_wa_identity_at(&self, device_id: i32, package: &str, user: u32, phone: &str, source: &str, now: chrono::DateTime<chrono::Utc>) -> Result<bool, String> {
+        let rank = |s: &str| WA_IDENTITY_SOURCES.iter().position(|known| *known == s);
+        let new_rank = rank(source).ok_or_else(|| format!("Fonte desconhecida para o número do WhatsApp: '{}'.", source))?;
+        let Some(phone) = Self::wa_identity_phone(phone) else { return Ok(false); };
+        let now = sql_utc(now);
+        let conn = self.conn();
+        Self::with_busy_retry(|| conn.execute_batch("BEGIN IMMEDIATE")).map_err(|e| e.to_string())?;
+        let result = (|| -> rusqlite::Result<bool> {
+            let current: Option<(String, String)> = conn.query_row("SELECT Phone,Source FROM ESF_WaIdentity WHERE DeviceId=?1 AND Package=?2 AND User=?3",
+                params![device_id, package, user], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            if let Some((old_phone, old_source)) = current {
+                let old_rank = rank(&old_source).unwrap_or(0);
+                if new_rank < old_rank { return Ok(false); }
+                if old_phone == phone {
+                    conn.execute("UPDATE ESF_WaIdentity SET Source=?4,SeenAt=?5 WHERE DeviceId=?1 AND Package=?2 AND User=?3", params![device_id, package, user, source, now])?;
+                    if new_rank == old_rank { return Ok(false); }
+                    // Mesmo número confirmado por fonte melhor: o período dele continua, com a fonte nova.
+                    conn.execute("UPDATE ESF_WaIdentityHistory SET Source=?4 WHERE DeviceId=?1 AND Package=?2 AND User=?3 AND Until IS NULL", params![device_id, package, user, source])?;
+                    return Ok(true);
+                }
+                conn.execute("UPDATE ESF_WaIdentityHistory SET Until=?4 WHERE DeviceId=?1 AND Package=?2 AND User=?3 AND Until IS NULL", params![device_id, package, user, now])?;
+                conn.execute("UPDATE ESF_WaIdentity SET Phone=?4,Source=?5,SeenAt=?6 WHERE DeviceId=?1 AND Package=?2 AND User=?3", params![device_id, package, user, phone, source, now])?;
+            } else {
+                conn.execute("INSERT INTO ESF_WaIdentity(DeviceId,Package,User,Phone,Source,SeenAt) VALUES(?1,?2,?3,?4,?5,?6)", params![device_id, package, user, phone, source, now])?;
+            }
+            conn.execute(r#"INSERT INTO ESF_WaIdentityHistory(DeviceId,Package,User,Phone,Source,"From") VALUES(?1,?2,?3,?4,?5,?6)"#, params![device_id, package, user, phone, source, now])?;
+            Ok(true)
+        })();
+        match result {
+            Ok(changed) => conn.execute_batch("COMMIT").map(|_| changed).map_err(|e| { let _ = conn.execute_batch("ROLLBACK"); e.to_string() }),
+            Err(e) => { let _ = conn.execute_batch("ROLLBACK"); Err(e.to_string()) }
+        }
+    }
+
+    /// (número, fonte) do WhatsApp `package`/`user` do aparelho `device_id` (`ESF_Device.rowid`).
+    pub fn wa_identity(&self, device_id: i32, package: &str, user: u32) -> Option<(String, String)> {
+        self.conn().query_row("SELECT Phone,Source FROM ESF_WaIdentity WHERE DeviceId=?1 AND Package=?2 AND User=?3", params![device_id, package, user], |r| Ok((r.get(0)?, r.get(1)?))).ok()
     }
 
     pub fn reply_status(&self, chip: &Chip, device: &Device) -> Result<NetworkChipStatus, String> {
@@ -2992,6 +3084,16 @@ impl Database {
     pub fn finish_chip_attempt(&self, attempt_id: i64, sent: bool) -> Result<(), String> {
         self.conn().execute("UPDATE ESF_ChipAttempt SET Outcome=?1,CompletedAt=CASE WHEN ?1='enviado' THEN coalesce(CompletedAt,datetime('now')) ELSE CompletedAt END WHERE AttemptId=?2", params![if sent { "enviado" } else { "falhou" }, attempt_id]).map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Grava por qual WhatsApp (pacote e usuário Android) a tentativa saiu. Com o número desse
+    /// WhatsApp do aparelho (`SourceDeviceId`) conhecido por fonte automática, ele passa a ser a
+    /// origem do envio no lugar do cadastro do chip; só com o cadastro, fica o número do chip.
+    pub fn set_attempt_source(&self, attempt_id: i64, package: &str, user: u32) -> Result<(), String> {
+        self.conn().execute("UPDATE ESF_ChipAttempt SET SourcePackage=?2,SourceUser=?3,
+                SourceNumber=coalesce((SELECT w.Phone FROM ESF_WaIdentity w WHERE w.DeviceId=ESF_ChipAttempt.SourceDeviceId
+                    AND w.Package=?2 AND w.User=?3 AND w.Source<>'cadastro'),SourceNumber)
+             WHERE AttemptId=?1", params![attempt_id, package, user]).map(|_| ()).map_err(|e| e.to_string())
     }
 
     // ============================================================
@@ -7040,5 +7142,152 @@ mod retorno_db_tests {
         assert!(db.return_case_exists("2799990001"));
         let pos: Vec<usize> = (0..4).map(|_| db.return_rotation_next("598", 3).unwrap()).collect();
         assert_eq!(pos, vec![0, 1, 2, 0]);
+    }
+}
+
+#[cfg(test)]
+mod wa_identity_tests {
+    use super::*;
+
+    fn utc(text: &str) -> chrono::DateTime<chrono::Utc> {
+        chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").unwrap().and_utc()
+    }
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("esfera_wa_identity_{}_{}.db", tag, std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    fn temp_db(tag: &str) -> Database {
+        Database::init(temp_path(tag).to_string_lossy().as_ref()).unwrap()
+    }
+
+    /// Aparelho "10" (ESF-22, ligado como usb22) com o chip cadastrado à mão como 0366.
+    fn aparelho(db: &Database) -> Chip {
+        db.conn().execute("INSERT INTO ESF_Device(AdbDeviceId,DeviceName,CompanyId,EsferaDeviceId) VALUES('usb22','10',1,'ESF-22')", []).unwrap();
+        let device = db.get_all_devices().into_iter().find(|d| d.serial == "usb22").unwrap();
+        let chip = db.add_chip(device.id, "4799200366", "RESERVA 0366").unwrap();
+        db.get_chips(device.id).into_iter().find(|c| c.id == chip).unwrap()
+    }
+
+    fn id(phone: &str, source: &str) -> Option<(String, String)> {
+        Some((phone.to_string(), source.to_string()))
+    }
+
+    /// Períodos do histórico: (número, fonte, de, até).
+    fn periodos(db: &Database, device: i32, package: &str, user: u32) -> Vec<(String, String, String, Option<String>)> {
+        db.conn().prepare(r#"SELECT Phone,Source,"From",Until FROM ESF_WaIdentityHistory WHERE DeviceId=?1 AND Package=?2 AND User=?3 ORDER BY rowid"#).unwrap()
+            .query_map(params![device, package, user], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap()
+            .map(Result::unwrap).collect()
+    }
+
+    fn respostas(db: &Database) -> Vec<(String, i32, String, String, String, u32, String)> {
+        db.conn().prepare("SELECT EventId,DeviceId,PhoneDigits,Text,Package,User,Kind FROM ESF_ReplyInbound ORDER BY EventId").unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))).unwrap()
+            .map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn identidade_nova_grava_e_troca_de_numero_fecha_periodo() {
+        let db = temp_db("troca");
+        // JID do dono da conta na notificação, com o nono dígito: fica no formato de SourceNumber.
+        assert!(db.record_wa_identity_at(22, "com.whatsapp.w4b", 0, "5547999254497@s.whatsapp.net", "notificacao", utc("2026-11-18 10:00:00")).unwrap());
+        assert_eq!(db.wa_identity(22, "com.whatsapp.w4b", 0), id("554799254497", "notificacao"));
+        // Mesmo número de novo (também como JID de aparelho vinculado): nada muda, o período segue aberto.
+        assert!(!db.record_wa_identity_at(22, "com.whatsapp.w4b", 0, "5547999254497:12@s.whatsapp.net", "notificacao", utc("2026-11-18 11:00:00")).unwrap());
+        // WhatsApp normal, clone do usuário 10 e outro aparelho são outras identidades.
+        assert_eq!(db.wa_identity(22, "com.whatsapp", 0), None);
+        assert_eq!(db.wa_identity(22, "com.whatsapp.w4b", 10), None);
+        assert_eq!(db.wa_identity(23, "com.whatsapp.w4b", 0), None);
+        // Chip trocado: número novo da mesma fonte troca e fecha o período do anterior.
+        assert!(db.record_wa_identity_at(22, "com.whatsapp.w4b", 0, "47 99920-0366", "notificacao", utc("2026-11-18 15:00:00")).unwrap());
+        assert_eq!(db.wa_identity(22, "com.whatsapp.w4b", 0), id("554799200366", "notificacao"));
+        assert_eq!(periodos(&db, 22, "com.whatsapp.w4b", 0), vec![
+            ("554799254497".to_string(), "notificacao".to_string(), "2026-11-18 10:00:00".to_string(), Some("2026-11-18 15:00:00".to_string())),
+            ("554799200366".to_string(), "notificacao".to_string(), "2026-11-18 15:00:00".to_string(), None),
+        ]);
+        let seen: String = db.conn().query_row("SELECT SeenAt FROM ESF_WaIdentity WHERE DeviceId=22 AND Package='com.whatsapp.w4b' AND User=0", [], |r| r.get(0)).unwrap();
+        assert_eq!(seen, "2026-11-18 15:00:00");
+        // LID, grupo, número estrangeiro ou vazio é ignorado sem erro; fonte desconhecida é erro. Nada muda.
+        for bad in ["203248761552982@lid", "120363025246125244@g.us", "+1 415 555 1234", ""] {
+            assert!(!db.record_wa_identity(22, "com.whatsapp.w4b", 0, bad, "notificacao").unwrap(), "{}", bad);
+        }
+        assert!(db.record_wa_identity(22, "com.whatsapp.w4b", 0, "554799254497", "chute").is_err());
+        assert_eq!(db.wa_identity(22, "com.whatsapp.w4b", 0), id("554799200366", "notificacao"));
+        assert_eq!(periodos(&db, 22, "com.whatsapp.w4b", 0).len(), 2);
+    }
+
+    #[test]
+    fn cadastro_nao_sobrescreve_notificacao() {
+        let db = temp_db("cadastro");
+        assert!(db.record_wa_identity(22, "com.whatsapp.w4b", 0, "554799254497", "notificacao").unwrap());
+        // Cadastro manual do chip (ESF_Chip) com outro número não derruba o número detectado.
+        assert!(!db.record_wa_identity(22, "com.whatsapp.w4b", 0, "554799200366", "cadastro").unwrap());
+        assert_eq!(db.wa_identity(22, "com.whatsapp.w4b", 0), id("554799254497", "notificacao"));
+        // Nem as outras fontes, menos confiáveis que a notificação.
+        for source in ["perfil", "veritas"] {
+            assert!(!db.record_wa_identity(22, "com.whatsapp.w4b", 0, "554799200366", source).unwrap(), "{}", source);
+        }
+        assert_eq!(db.wa_identity(22, "com.whatsapp.w4b", 0), id("554799254497", "notificacao"));
+        assert_eq!(periodos(&db, 22, "com.whatsapp.w4b", 0).len(), 1);
+        // Ao contrário, fonte automática troca o número do cadastro e fecha o período dele.
+        assert!(db.record_wa_identity(22, "com.whatsapp", 0, "4799200366", "cadastro").unwrap());
+        assert!(db.record_wa_identity(22, "com.whatsapp", 0, "5547999254497", "veritas").unwrap());
+        assert_eq!(db.wa_identity(22, "com.whatsapp", 0), id("554799254497", "veritas"));
+        let resumo = |p: Vec<(String, String, String, Option<String>)>| p.into_iter().map(|x| (x.0, x.1, x.3.is_some())).collect::<Vec<_>>();
+        assert_eq!(resumo(periodos(&db, 22, "com.whatsapp", 0)),
+                   vec![("554799200366".to_string(), "cadastro".to_string(), true), ("554799254497".to_string(), "veritas".to_string(), false)]);
+        // Mesmo número por fonte mais confiável: só sobe a fonte, o período do número continua.
+        assert!(db.record_wa_identity(22, "com.whatsapp", 0, "554799254497", "notificacao").unwrap());
+        assert_eq!(db.wa_identity(22, "com.whatsapp", 0), id("554799254497", "notificacao"));
+        assert_eq!(resumo(periodos(&db, 22, "com.whatsapp", 0)),
+                   vec![("554799200366".to_string(), "cadastro".to_string(), true), ("554799254497".to_string(), "notificacao".to_string(), false)]);
+    }
+
+    #[test]
+    fn envio_grava_pacote_usuario_e_numero_detectado() {
+        let db = temp_db("envio");
+        let chip = aparelho(&db);
+        let origem = |attempt: i64| -> (String, u32, String) {
+            db.conn().query_row("SELECT SourcePackage,SourceUser,SourceNumber FROM ESF_ChipAttempt WHERE AttemptId=?1", params![attempt], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+        };
+        let attempt = db.reserve_chip_attempt(&chip, 1, 19, "+5511999990001", false).unwrap();
+        // Reservado: a origem ainda é o cadastro do chip, sem pacote (como nos envios antigos).
+        assert_eq!(origem(attempt), (String::new(), 0, "554799200366".to_string()));
+        db.record_wa_identity(chip.device_id, "com.whatsapp.w4b", 0, "5547999254497@s.whatsapp.net", "notificacao").unwrap();
+        db.set_attempt_source(attempt, "com.whatsapp.w4b", 0).unwrap();
+        assert_eq!(origem(attempt), ("com.whatsapp.w4b".to_string(), 0, "554799254497".to_string()));
+        // WhatsApp só com o cadastro, ou detectado em outro aparelho: grava pacote/usuário e fica o número do chip.
+        db.record_wa_identity(chip.device_id, "com.whatsapp", 10, "4799111111", "cadastro").unwrap();
+        db.record_wa_identity(chip.device_id + 1, "com.whatsapp", 10, "4799333333", "notificacao").unwrap();
+        let clone = db.reserve_chip_attempt(&chip, 1, 19, "+5511999990002", false).unwrap();
+        db.set_attempt_source(clone, "com.whatsapp", 10).unwrap();
+        assert_eq!(origem(clone), ("com.whatsapp".to_string(), 10, "554799200366".to_string()));
+    }
+
+    #[test]
+    fn resposta_guarda_pacote_usuario_e_tipo() {
+        let path = temp_path("resposta");
+        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
+        let chip = aparelho(&db);
+        db.remember_reply_from("b1", 1, "usb22", "Esfera 5511999990001", "2026-11-18 12:00:00", "📷 Foto", "com.whatsapp.w4b", 10, "media").unwrap();
+        // Caminho antigo (linha sem pacote): WhatsApp normal, usuário 0, texto.
+        db.remember_reply("n1", 1, "usb22", "+55 11 99999-0002", "2026-11-18 12:01:00", "oi").unwrap();
+        // Resposta gravada antes desta versão: pacote vazio, usuário 0, texto.
+        db.conn().execute("INSERT INTO ESF_ReplyInbound(EventId,DeviceId,PhoneDigits,ReceivedAt,Text) VALUES('velho',?1,'1199990003','2026-11-17 12:00:00','bom dia')", params![chip.device_id]).unwrap();
+        let esperado = vec![
+            ("b1".to_string(), chip.device_id, "1199990001".to_string(), "📷 Foto".to_string(), "com.whatsapp.w4b".to_string(), 10, "media".to_string()),
+            ("n1".to_string(), chip.device_id, "1199990002".to_string(), "oi".to_string(), "com.whatsapp".to_string(), 0, "text".to_string()),
+            ("velho".to_string(), chip.device_id, "1199990003".to_string(), "bom dia".to_string(), String::new(), 0, "text".to_string()),
+        ];
+        assert_eq!(respostas(&db), esperado);
+        db.record_wa_identity(chip.device_id, "com.whatsapp.w4b", 10, "554799254497", "notificacao").unwrap();
+        // Reabrir o banco roda as migrações de novo: nada é apagado nem reescrito.
+        drop(db);
+        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(respostas(&db), esperado);
+        assert_eq!(db.wa_identity(chip.device_id, "com.whatsapp.w4b", 10), id("554799254497", "notificacao"));
+        assert_eq!(periodos(&db, chip.device_id, "com.whatsapp.w4b", 10).len(), 1);
     }
 }
