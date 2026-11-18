@@ -202,8 +202,14 @@ fn sync_opt_out_from_device(db: &Database, serial: &str, company_id: i32) {
     let _ = read_device_opt_out(db, serial, company_id);
 }
 
-fn stable_device_serial(db: &Database, serial: &str, company: i32) -> String {
+/// Aparelho da empresa pelo serial de agora (ID do ADB, ID do Esfera ou endereço ADB atual): os
+/// mesmos campos com que o banco acha o aparelho de uma resposta.
+fn device_for_serial(db: &Database, serial: &str, company: i32) -> Option<crate::db::Device> {
     db.get_all_devices().into_iter().find(|d| d.company_id == company && (d.serial == serial || d.current_adb_address.as_deref() == Some(serial) || d.esfera_device_id.as_deref() == Some(serial)))
+}
+
+fn stable_device_serial(db: &Database, serial: &str, company: i32) -> String {
+    device_for_serial(db, serial, company)
         .map(|d| d.esfera_device_id.filter(|s| !s.trim().is_empty()).unwrap_or(d.serial)).unwrap_or_else(|| serial.to_string())
 }
 
@@ -339,6 +345,16 @@ pub(crate) fn local_opt_out(text: &str) -> bool {
     d[a.len()][b.len()] <= 1
 }
 
+/// Número do dono da conta (campo `self` do agente) para `record_wa_identity`: só os dígitos antes
+/// de ':' ou '@' ("5547999254497:12@s.whatsapp.net" → "5547999254497"). JID que não é de telefone
+/// (LID, grupo) e o que não tiver de 10 a 15 dígitos ficam de fora.
+fn owner_number_digits(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.split_once('@').is_some_and(|(_, domain)| domain != "s.whatsapp.net") { return None; }
+    let digits: String = raw.split([':', '@']).next().unwrap_or("").chars().filter(char::is_ascii_digit).collect();
+    (10..=15).contains(&digits.len()).then_some(digits)
+}
+
 /// Processa linhas JSONL de descadastro vindas do agente Android.
 /// Quando o remetente não tem número identificável, grava na tabela `ESF_OptOutReview` do banco;
 /// mantém a gravação no arquivo `descadastro_revisar.jsonl` apenas como reserva se o banco falhar.
@@ -351,6 +367,8 @@ pub fn process_opt_out_jsonl(
 ) -> bool {
     let mut all_saved = true;
     let stable = stable_device_serial(db, serial, company_id);
+    // O número de cada WhatsApp fica no aparelho (`ESF_Device.rowid`), achado pelo serial de agora.
+    let device_id = device_for_serial(db, serial, company_id).map(|d| d.id);
     for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let v: serde_json::Value = match serde_json::from_str::<serde_json::Value>(line.trim()) {
             Ok(v) if v.is_object() => v,
@@ -358,14 +376,29 @@ pub fn process_opt_out_jsonl(
         };
         let title = v.get("title").and_then(|t| t.as_str()).unwrap_or("");
         let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
+        // WhatsApp que recebeu e tipo da mensagem. Linha do agente antigo (sem esses campos) vale
+        // como o WhatsApp normal do usuário principal, em texto.
+        let field = |name: &str| v.get(name).and_then(|f| f.as_str()).map(str::trim).filter(|f| !f.is_empty());
+        let pkg = field("pkg").unwrap_or(AdbManager::DEFAULT_WHATSAPP_PACKAGE);
+        let user = v.get("user").and_then(|u| u.as_u64()).and_then(|u| u32::try_from(u).ok()).unwrap_or(0);
+        let kind = field("kind").unwrap_or("text");
         // Guarda localmente cada resposta identificável, independente do VEXOR.
         let phone = AdbManager::extract_phone_digits(title);
         if phone.len() >= 10 {
             use sha2::{Digest, Sha256};
             use chrono::TimeZone;
             if let Some(when) = v.get("ts").and_then(|t| t.as_i64()).and_then(|ms| chrono::Utc.timestamp_millis_opt(ms).single()) {
+                // O id continua o hash da linha inteira: a linha antiga mantém o id de antes.
                 let id = hex::encode(Sha256::digest(format!("{}|{}|{}", company_id, stable, line.trim()).as_bytes()));
-                if db.remember_reply(&id, company_id, serial, &phone, &when.format("%Y-%m-%d %H:%M:%S").to_string(), text).is_err() { all_saved = false; }
+                if db.remember_reply_from(&id, company_id, serial, &phone, &when.format("%Y-%m-%d %H:%M:%S").to_string(), text, pkg, user, kind).is_err() { all_saved = false; }
+            }
+        }
+        // Número do próprio WhatsApp que recebeu, quando a notificação mostra o dono da conta (só dos
+        // WhatsApp do disparo). Falha aqui vai só para o log: não trava a importação nem o envio.
+        let owner = field("self").and_then(owner_number_digits).filter(|_| AdbManager::WHATSAPP_PACKAGES.contains(&pkg));
+        if let (Some(device_id), Some(owner)) = (device_id, owner) {
+            if let Err(e) = db.record_wa_identity(device_id, pkg, user, &owner, "notificacao") {
+                eprintln!("[RESPOSTAS] Número do {} (usuário {}) em {} não gravado: {}", pkg, user, serial, e);
             }
         }
         if !local_opt_out(text) { continue; }
@@ -437,6 +470,16 @@ fn confirmation_allowed(within_window: bool, device_busy: bool) -> bool {
 fn check_before_parts<'a>(campaign_running: impl Fn() -> bool + 'a, allowed: impl Fn() -> bool + 'a) -> impl Fn() -> bool + 'a {
     let first = std::cell::Cell::new(true);
     move || (!first.replace(false) || campaign_running()) && allowed()
+}
+
+/// Grava na tentativa por qual WhatsApp (pacote e usuário Android) o envio saiu ou tentou sair: o
+/// que `send_whatsapp_parts` escolheu. Falha aqui vai só para o log: nunca muda o resultado do envio
+/// nem o status do contato.
+fn record_send_source(db: &Database, attempt: i64, serial: &str) {
+    let Some((package, user)) = AdbManager::last_send_target(serial) else { return };
+    if let Err(e) = db.set_attempt_source(attempt, package, user) {
+        eprintln!("[ENVIO] Origem da tentativa {} ({} usuário {} em {}) não gravada: {}", attempt, package, user, serial, e);
+    }
 }
 
 /// Janela de envio no horário local do PC: seg-sex 08:00-20:00, sábado 08:00-14:00, domingo fechado.
@@ -1770,6 +1813,7 @@ impl Dispatcher {
                             );
                             AdbManager::ensure_campaign_keyboard(&serial, device_id);
                             let result = AdbManager::send_whatsapp_parts(&serial, &phone2, &parts, None, &check);
+                            record_send_source(&db_last, attempt, &serial);
                             if let Err(ref e) = result {
                                 if e.starts_with("CONTA_RESTRITA:") {
                                     let _ = db_last.set_chip_restriction(chip.id, "banido", "9999-12-31 23:59:59");
@@ -2009,7 +2053,9 @@ impl Dispatcher {
                 let _network_guard = network_guard;
                 prepare_temp_contact_for_send(&serial, &phone);
                 let check = || confirmation_allowed(within_send_window(), db2.get_running_campaigns().map(|cs| cs.iter().any(|c| c.company_id == company && c.device_ids.iter().any(|id| id == &device2.serial || device2.esfera_device_id.as_deref() == Some(id.as_str())))).unwrap_or(true));
-                AdbManager::send_whatsapp_parts(&serial, &phone, &[text], None, &check)
+                let outcome = AdbManager::send_whatsapp_parts(&serial, &phone, &[text], None, &check);
+                record_send_source(&db2, attempt, &serial);
+                outcome
             }).await;
             let (sent, error) = match result { Ok(Ok(())) => (true,String::new()), Ok(Err(e)) => (false,e), Err(e) => (false,e.to_string()) };
             let _ = db.finish_chip_attempt(attempt,sent);
@@ -2279,6 +2325,7 @@ pub async fn send_manual_message(db: Arc<Database>, device: crate::db::Device, s
         }
         prepare_temp_contact_for_send(&serial, &phone);
         let result = AdbManager::send_whatsapp_parts(&serial, &phone, &parts, None, &check);
+        record_send_source(&db, attempt, &serial);
         if let Err(ref e) = result {
             if e.starts_with("CONTA_RESTRITA:") {
                 let _ = db.set_chip_restriction(chip.id, "banido", "9999-12-31 23:59:59");
@@ -2877,6 +2924,54 @@ mod rede_tests {
         assert!(process_opt_out_jsonl(&db,"usb-local",1,line,None));
         let count: i64 = db.pooled_conn().unwrap().query_row("SELECT count(*) FROM ESF_ReplyInbound", [], |r|r.get(0)).unwrap();
         assert_eq!(count,1);
+    }
+    #[test]
+    fn linha_antiga_sem_pacote_vale_como_whatsapp_normal() {
+        let path = std::env::temp_dir().join(format!("esfera_linha_antiga_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
+        db.pooled_conn().unwrap().execute("INSERT INTO ESF_Device(AdbDeviceId,DeviceName,CompanyId,EsferaDeviceId) VALUES('usb-antiga','Teste',1,'ESF-ANTIGA')", []).unwrap();
+        // Linha do agente de antes: sem pkg, user, self e kind.
+        let line = r#"{"title":"Esfera 11999999999","text":"Tudo bem","ts":1700000000000}"#;
+        assert!(process_opt_out_jsonl(&db, "usb-antiga", 1, line, None));
+        assert!(process_opt_out_jsonl(&db, "usb-antiga", 1, line, None));
+        let count: i64 = db.pooled_conn().unwrap().query_row("SELECT count(*) FROM ESF_ReplyInbound", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "reler a mesma linha não duplica");
+        let reply: (String, String, u32, String) = db.pooled_conn().unwrap()
+            .query_row("SELECT EventId,Package,User,Kind FROM ESF_ReplyInbound", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
+        // Mesmo id de antes: hash da empresa, do aparelho (ID do Esfera) e da linha inteira.
+        use sha2::{Digest, Sha256};
+        let id = hex::encode(Sha256::digest(format!("1|ESF-ANTIGA|{}", line).as_bytes()));
+        assert_eq!(reply, (id, "com.whatsapp".to_string(), 0, "text".to_string()));
+        let identities: i64 = db.pooled_conn().unwrap().query_row("SELECT count(*) FROM ESF_WaIdentity", [], |r| r.get(0)).unwrap();
+        assert_eq!(identities, 0, "sem self, nenhum número de WhatsApp é gravado");
+    }
+    #[test]
+    fn linha_nova_do_business_guarda_pacote_e_identidade() {
+        let path = std::env::temp_dir().join(format!("esfera_linha_business_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
+        // Lido agora pelo Wi-Fi: o número fica no aparelho (rowid), nunca no endereço.
+        db.pooled_conn().unwrap().execute("INSERT INTO ESF_Device(AdbDeviceId,DeviceName,CompanyId,EsferaDeviceId,CurrentAdbAddress) VALUES('usb-business','Teste',1,'ESF-BUSINESS','192.168.1.77:5555')", []).unwrap();
+        let device = db.get_all_devices().into_iter().find(|d| d.serial == "usb-business").unwrap();
+        let lines = concat!(
+            r#"{"title":"Esfera 11999999999","text":"Foto","ts":1700000000000,"pkg":"com.whatsapp.w4b","user":0,"self":"5547999254497@s.whatsapp.net","kind":"media"}"#, "\n",
+            // Clone (usuário 10) do WhatsApp normal, com o sufixo do aparelho no JID.
+            r#"{"title":"Esfera 11988887777","text":"Oi","ts":1700000001000,"pkg":"com.whatsapp","user":10,"self":"5575988052539:12@s.whatsapp.net","kind":"text"}"#, "\n",
+            // Sem dono da conta (null) ou com JID que não é de telefone: a resposta entra, o número não.
+            r#"{"title":"Esfera 11977776666","text":"Bom dia","ts":1700000002000,"pkg":"com.whatsapp","user":0,"self":null,"kind":"text"}"#, "\n",
+            r#"{"title":"Esfera 11966665555","text":"Boa tarde","ts":1700000003000,"pkg":"com.whatsapp","user":0,"self":"5547988887777@lid","kind":"text"}"#, "\n",
+        );
+        assert!(process_opt_out_jsonl(&db, "192.168.1.77:5555", 1, lines, None));
+        let reply = |phone: &str| -> (String, u32, String) {
+            db.pooled_conn().unwrap().query_row("SELECT Package,User,Kind FROM ESF_ReplyInbound WHERE PhoneDigits=?1", [phone], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+        };
+        assert_eq!(reply("1199999999"), ("com.whatsapp.w4b".to_string(), 0, "media".to_string()));
+        assert_eq!(reply("1188887777"), ("com.whatsapp".to_string(), 10, "text".to_string()));
+        assert_eq!(reply("1177776666"), ("com.whatsapp".to_string(), 0, "text".to_string()));
+        assert_eq!(db.wa_identity(device.id, "com.whatsapp.w4b", 0), Some(("554799254497".to_string(), "notificacao".to_string())));
+        assert_eq!(db.wa_identity(device.id, "com.whatsapp", 10), Some(("557588052539".to_string(), "notificacao".to_string())));
+        assert_eq!(db.wa_identity(device.id, "com.whatsapp", 0), None, "self nulo ou LID não vira número");
     }
     #[test]
     fn intervalo_se_aplica_na_troca_de_aparelho() {

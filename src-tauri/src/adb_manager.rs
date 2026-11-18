@@ -18,6 +18,10 @@ use std::time::{Duration, Instant};
 static UI_DUMP_AGENT_DOWN: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Instant>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
+/// WhatsApp (pacote, usuário Android) escolhido pelo último envio de cada aparelho (`last_send_target`).
+static LAST_SEND_TARGET: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (&'static str, u32)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
 /// Sequência das digitações pedidas ao agente (compõe o id de cada pedido).
 static TYPING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -4794,6 +4798,13 @@ impl AdbManager {
         parts
     }
 
+    /// WhatsApp (pacote, usuário Android) que o último `send_whatsapp_parts` deste aparelho escolheu,
+    /// guardado antes de tocar na tela: vale também para o envio que falhou depois. None quando o
+    /// último envio parou antes de escolher (número, mensagem ou pacote inválido) ou não houve envio.
+    pub fn last_send_target(serial: &str) -> Option<(&'static str, u32)> {
+        LAST_SEND_TARGET.lock().unwrap_or_else(|e| e.into_inner()).get(serial).copied()
+    }
+
     /// Abre a conversa uma única vez e envia cada parte como mensagem própria, com pausa humana
     /// entre elas. Cada parte é conferida na tela (texto no campo e campo vazio após Enviar).
     pub fn send_whatsapp_parts(
@@ -4803,12 +4814,17 @@ impl AdbManager {
         package: Option<&str>,
         should_continue: &dyn Fn() -> bool,
     ) -> Result<(), String> {
-        // Pacote explícito só pode ser um dos WhatsApp; sem pacote, segue o que estiver aberto.
-        if let Some(p) = package {
-            if !Self::WHATSAPP_PACKAGES.contains(&p) {
-                return Err("Envio permitido somente no WhatsApp (com.whatsapp ou com.whatsapp.w4b)".into());
-            }
-        }
+        // Enquanto esta chamada não escolhe o WhatsApp, não fica o alvo de um envio anterior.
+        LAST_SEND_TARGET.lock().unwrap_or_else(|e| e.into_inner()).remove(serial);
+        // Pacote explícito só pode ser um dos WhatsApp (fica o nome da lista, que vive o programa
+        // todo); sem pacote, segue o que estiver aberto.
+        let package = match package {
+            Some(p) => match Self::WHATSAPP_PACKAGES.into_iter().find(|known| *known == p) {
+                Some(known) => Some(known),
+                None => return Err("Envio permitido somente no WhatsApp (com.whatsapp ou com.whatsapp.w4b)".into()),
+            },
+            None => None,
+        };
         let digits = Self::normalize_target_phone(phone);
         if digits.len() < 8 {
             return Err("Número de telefone não contém dígitos válidos".to_string());
@@ -4821,6 +4837,9 @@ impl AdbManager {
             Some(p) => (p, Self::active_whatsapp_user_for_pkg(serial, p)),
             None => Self::active_whatsapp_target(serial),
         };
+        // Guarda o WhatsApp escolhido antes de tocar na tela: o chamador grava na tentativa por onde
+        // o envio saiu, também quando ele falha daqui em diante.
+        LAST_SEND_TARGET.lock().unwrap_or_else(|e| e.into_inner()).insert(serial.to_string(), (pkg, user_id));
 
         let (screen_w, screen_h) = {
             let (w, h) = Self::get_device_screen_size(serial);
@@ -6677,6 +6696,21 @@ mod tests {
         let sum: u64 = (0..n).map(|_| AdbManager::keystroke_delay_ms(Some('a'), 'b') as u64).sum();
         let mean = sum as f64 / n as f64;
         assert!((98.0..=122.0).contains(&mean), "media fora do modelo: {}", mean);
+    }
+
+    #[test]
+    fn envio_barrado_antes_de_escolher_o_whatsapp_nao_herda_o_alvo_anterior() {
+        let serial = "serial-teste-alvo-do-envio";
+        let parts = vec!["Oi".to_string()];
+        LAST_SEND_TARGET.lock().unwrap().insert(serial.to_string(), (AdbManager::BUSINESS_WHATSAPP_PACKAGE, 10));
+        assert_eq!(AdbManager::last_send_target(serial), Some(("com.whatsapp.w4b", 10)));
+        // Número sem dígitos suficientes: volta antes de escolher o WhatsApp (e de tocar no aparelho).
+        assert!(AdbManager::send_whatsapp_parts(serial, "123", &parts, None, &|| true).is_err());
+        assert_eq!(AdbManager::last_send_target(serial), None);
+        // Pacote que não é WhatsApp: idem.
+        LAST_SEND_TARGET.lock().unwrap().insert(serial.to_string(), (AdbManager::DEFAULT_WHATSAPP_PACKAGE, 0));
+        assert!(AdbManager::send_whatsapp_parts(serial, "11999999999", &parts, Some("com.exemplo"), &|| true).is_err());
+        assert_eq!(AdbManager::last_send_target(serial), None);
     }
 }
 
