@@ -1028,6 +1028,8 @@ impl Database {
         // Sem backfill: envio antigo fica ''/0.
         let _ = self.conn().execute("ALTER TABLE ESF_ChipAttempt ADD COLUMN SourcePackage TEXT NOT NULL DEFAULT ''", []);
         let _ = self.conn().execute("ALTER TABLE ESF_ChipAttempt ADD COLUMN SourceUser INTEGER NOT NULL DEFAULT 0", []);
+        // A tela de respostas detectadas consulta a cada 30 s por aparelho, telefone e horário.
+        let _ = self.conn().execute("CREATE INDEX IF NOT EXISTS idx_chip_attempt_detector ON ESF_ChipAttempt(SourceDeviceId, PhoneDigits, CreatedAt)", []);
         self.conn().execute_batch("CREATE TABLE IF NOT EXISTS ESF_NetworkLimits (
             Id INTEGER PRIMARY KEY CHECK(Id=1), Hourly INTEGER NOT NULL, Daily INTEGER NOT NULL
         ); INSERT OR IGNORE INTO ESF_NetworkLimits(Id,Hourly,Daily) VALUES(1,40,200);")?;

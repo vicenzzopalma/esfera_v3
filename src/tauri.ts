@@ -177,3 +177,40 @@ export function centralAction(acao: string, params: Record<string, unknown> = {}
 export function centralDevedor(q: string, companyId?: number | null): Promise<CentralDevedor> {
   return api<CentralDevedor>("central_devedor", companyId != null ? { q, companyId } : { q });
 }
+
+export interface DetectedReply {
+  event_id: string;
+  device_id: number;
+  device_name: string;
+  package: string;
+  user: number;
+  source_number: string;
+  source_kind: string;
+  campaign_id: number;
+  campaign_name: string;
+  phone: string;
+  document: string;
+  sent_at: string;
+  received_at: string;
+  text: string;
+  kind: string;
+}
+
+export interface WaIdentityRow {
+  device_id: number;
+  device_name: string;
+  esfera_device_id: string;
+  package: string;
+  user: number;
+  phone: string;
+  source: string;
+  seen_at: string;
+}
+
+export async function getDetectedReplies(days = 7): Promise<DetectedReply[]> {
+  return await api<DetectedReply[]>("get_detected_replies", { days });
+}
+
+export async function getWaIdentities(): Promise<WaIdentityRow[]> {
+  return await api<WaIdentityRow[]>("get_wa_identities");
+}

@@ -16,7 +16,7 @@ import PageHeader from "../components/ui/PageHeader";
 import StatCard from "../components/ui/StatCard";
 import EmptyState from "../components/ui/EmptyState";
 import type { Device, DeviceStatus, DeviceWithActiveUser, DevicePermissionRequest } from "../types";
-import { api } from "../tauri";
+import { api, getDetectedReplies, getWaIdentities, type DetectedReply, type WaIdentityRow } from "../tauri";
 
 // Sub-componentes modularizados
 import { DeviceCard, DeviceRow, type AgentUpdateStatus } from "../components/devices/DeviceCard";
@@ -1174,6 +1174,159 @@ function ManagerDevicesView() {
         agentStatus={identityDevice ? agentFor(identityDevice) : undefined}
       />
 
+      <WaDetectorSection />
+    </div>
+  );
+}
+
+// ============================================================
+// WhatsApp de cada aparelho e respostas detectadas (somente leitura)
+// ============================================================
+
+const DETECTOR_POLL_MS = 30000;
+
+function waLabel(pkg: string, user: number): string {
+  const base = pkg === "com.whatsapp.w4b" ? "WhatsApp Business" : "WhatsApp";
+  return user > 0 ? `${base} (clone u${user})` : base;
+}
+
+function waSourceLabel(source: string): string {
+  switch (source) {
+    case "notificacao":
+      return "notificação";
+    case "perfil":
+      return "perfil";
+    case "veritas":
+      return "VERITAS";
+    default:
+      return source;
+  }
+}
+
+function maskPhone(phone: string): string {
+  const d = phone.replace(/\D/g, "");
+  if (d.length <= 8) return d;
+  return `${d.slice(0, 4)}****${d.slice(-4)}`;
+}
+
+function formatUtc(value: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(value);
+  if (!m) return value;
+  const dt = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]));
+  return dt.toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+
+function WaDetectorSection() {
+  const [identities, setIdentities] = useState<WaIdentityRow[]>([]);
+  const [replies, setReplies] = useState<DetectedReply[]>([]);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      try {
+        const [ids, reps] = await Promise.all([getWaIdentities(), getDetectedReplies(7)]);
+        if (!alive) return;
+        setIdentities(ids);
+        setReplies([...reps].reverse());
+        setError("");
+      } catch (e) {
+        if (alive) setError(errorText(e, "erro desconhecido"));
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), DETECTOR_POLL_MS);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const th = "px-3 py-2.5 font-medium";
+  const td = "px-3 py-2.5 text-[0.8125rem] text-primary";
+  const headRow = "border-b border-border bg-secondary text-[0.75rem] font-medium text-secondary";
+
+  return (
+    <div className="mt-8 space-y-6">
+      {error && <p className="text-[0.75rem] text-tertiary">Não foi possível atualizar: {error}</p>}
+
+      <section className="space-y-2">
+        <h2 className="text-sm font-semibold text-primary">WhatsApp de cada aparelho</h2>
+        {identities.length === 0 ? (
+          <p className="text-[0.8125rem] text-tertiary">Nenhum WhatsApp identificado ainda.</p>
+        ) : (
+          <Card padding="none">
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-left">
+                <thead>
+                  <tr className={headRow}>
+                    <th className={th}>Aparelho</th>
+                    <th className={th}>WhatsApp</th>
+                    <th className={th}>Número</th>
+                    <th className={th}>Fonte</th>
+                    <th className={th}>Visto em</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {identities.map((row) => (
+                    <tr key={`${row.device_id}|${row.package}|${row.user}`}>
+                      <td className={td}>{row.device_name || `Aparelho ${row.device_id}`}</td>
+                      <td className={td}>{waLabel(row.package, row.user)}</td>
+                      <td className={td}>{row.phone}</td>
+                      <td className={td}>
+                        {row.source === "cadastro" ? (
+                          <span className="text-amber-500">não detectado</span>
+                        ) : (
+                          waSourceLabel(row.source)
+                        )}
+                      </td>
+                      <td className={td}>{formatUtc(row.seen_at)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+        )}
+      </section>
+
+      <section className="space-y-2">
+        <h2 className="text-sm font-semibold text-primary">Respostas detectadas (7 dias)</h2>
+        {replies.length === 0 ? (
+          <p className="text-[0.8125rem] text-tertiary">Nenhuma resposta detectada nos últimos 7 dias.</p>
+        ) : (
+          <Card padding="none">
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-left">
+                <thead>
+                  <tr className={headRow}>
+                    <th className={th}>Aparelho</th>
+                    <th className={th}>WhatsApp</th>
+                    <th className={th}>Campanha</th>
+                    <th className={th}>Devedor</th>
+                    <th className={th}>Recebida</th>
+                    <th className={th}>Resposta</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {replies.map((r) => (
+                    <tr key={r.event_id}>
+                      <td className={td}>{r.device_name || `Aparelho ${r.device_id}`}</td>
+                      <td className={td}>{waLabel(r.package, r.user)}</td>
+                      <td className={td}>{r.campaign_name}</td>
+                      <td className={td}>{maskPhone(r.phone)}</td>
+                      <td className={td}>{formatUtc(r.received_at)}</td>
+                      <td className={`${td} max-w-[20rem] truncate`} title={r.kind === "media" ? undefined : r.text}>
+                        {r.kind === "media" ? "📎 mídia" : r.text}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+        )}
+      </section>
     </div>
   );
 }
