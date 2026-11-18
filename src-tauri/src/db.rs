@@ -7028,6 +7028,148 @@ impl Database {
     }
 }
 
+// ------------------------------------------------------------------
+// Detector do WhatsApp do disparo: respostas de quem o MESMO WhatsApp disparou (fase 1, só mostra)
+// ------------------------------------------------------------------
+
+/// Resposta de um devedor a um disparo de campanha feito pelo mesmo WhatsApp (aparelho, pacote e
+/// usuário Android) que recebeu a resposta. Sai em snake_case: é como a aba Aparelhos lê.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DetectedReply {
+    pub event_id: String,
+    /// `ESF_Device.rowid` do aparelho que disparou e recebeu.
+    pub device_id: i32,
+    /// Nome dado pelo operador (só leitura).
+    pub device_name: String,
+    /// `com.whatsapp` ou `com.whatsapp.w4b`; envio ou resposta sem pacote (antes desta versão) vale `com.whatsapp`.
+    pub package: String,
+    /// Usuário Android: 0 = principal; clone do Dual App = outro (10, 999...).
+    pub user: u32,
+    /// Número do WhatsApp no horário do disparo (histórico da identidade); sem período naquele
+    /// horário, o número gravado no envio.
+    pub source_number: String,
+    /// Fonte desse número: notificacao, perfil, veritas ou cadastro.
+    pub source_kind: String,
+    pub campaign_id: i32,
+    pub campaign_name: String,
+    /// Telefone do devedor com 55.
+    pub phone: String,
+    /// CNPJ/CPF do contato na campanha; '' se não houver.
+    pub document: String,
+    /// Início do envio, UTC "AAAA-MM-DD HH:MM:SS".
+    pub sent_at: String,
+    /// Chegada da resposta, UTC "AAAA-MM-DD HH:MM:SS".
+    pub received_at: String,
+    pub text: String,
+    /// 'text' ou 'media'.
+    pub kind: String,
+}
+
+/// Número atual de um WhatsApp de um aparelho (`ESF_WaIdentity`), para a aba Aparelhos.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WaIdentityRow {
+    pub device_id: i32,
+    pub device_name: String,
+    pub esfera_device_id: String,
+    pub package: String,
+    pub user: u32,
+    pub phone: String,
+    /// notificacao, perfil, veritas ou cadastro.
+    pub source: String,
+    /// UTC "AAAA-MM-DD HH:MM:SS".
+    pub seen_at: String,
+}
+
+impl Database {
+    /// Respostas recebidas desde `since` (UTC) de quem uma campanha disparou pelo MESMO WhatsApp:
+    /// mesmo aparelho, pacote e usuário Android do envio; envio de campanha ('campaign') com
+    /// 'enviado'; resposta depois do início do envio, sem folga, e até 30 dias depois. Vale o envio
+    /// mais recente daquele WhatsApp para o número antes da resposta: se a campanha dele foi
+    /// excluída ou tem aviso ao negociador (`ReturnNumber`, fluxo de `return_replies`), a resposta
+    /// fica fora. Envio ou resposta sem pacote (antes desta versão, sempre usuário 0) vale `com.whatsapp`/0.
+    /// O número é o do período do histórico que cobre o envio; se o WhatsApp hoje tem outro número
+    /// (chip trocado), a resposta fica fora. Sem período no envio (antes da primeira detecção),
+    /// entra como 'cadastro' com o número gravado no envio, sem contar como troca.
+    pub fn detected_replies(&self, since: &str) -> Result<Vec<DetectedReply>, String> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(r#"
+            SELECT r.EventId, r.DeviceId, coalesce(d.DeviceName,''), r.Pkg, r.User, r.PhoneDigits, r.ReceivedAt,
+                   coalesce(nullif(r.Text,''), CASE WHEN json_valid(o.Line) THEN json_extract(o.Line,'$.text') END, ''), r.Kind,
+                   a.CampaignId, c.CampaignName, a.TargetNumber, a.SourceNumber, a.CreatedAt, h.Phone, h.Source, w.Phone
+            FROM (SELECT EventId, DeviceId, PhoneDigits, ReceivedAt, Text, Kind, User,
+                         CASE WHEN Package='' THEN 'com.whatsapp' ELSE Package END AS Pkg
+                  FROM ESF_ReplyInbound WHERE ReceivedAt >= ?1) r
+            JOIN ESF_ChipAttempt a ON a.AttemptId = (SELECT x.AttemptId FROM ESF_ChipAttempt x
+                   WHERE x.PhoneDigits=r.PhoneDigits AND x.SourceDeviceId=r.DeviceId
+                     AND (CASE WHEN x.SourcePackage='' THEN 'com.whatsapp' ELSE x.SourcePackage END)=r.Pkg AND x.SourceUser=r.User
+                     AND x.Purpose='campaign' AND x.Outcome='enviado' AND x.CreatedAt < r.ReceivedAt
+                   ORDER BY x.CreatedAt DESC, x.AttemptId DESC LIMIT 1)
+            JOIN ESF_Campaign c ON c.CampaignId=a.CampaignId AND c.ExcluidoEm IS NULL AND c.ReturnNumber=''
+            LEFT JOIN ESF_Device d ON d.rowid=r.DeviceId
+            LEFT JOIN ESF_WaIdentityHistory h ON h.rowid = (SELECT y.rowid FROM ESF_WaIdentityHistory y
+                   WHERE y.DeviceId=r.DeviceId AND y.Package=r.Pkg AND y.User=r.User
+                     AND y."From" <= a.CreatedAt AND (y.Until IS NULL OR a.CreatedAt < y.Until)
+                   ORDER BY y."From" DESC, y.rowid DESC LIMIT 1)
+            LEFT JOIN ESF_WaIdentity w ON w.DeviceId=r.DeviceId AND w.Package=r.Pkg AND w.User=r.User
+            LEFT JOIN ESF_DeviceOutbox o ON o.EventId=r.EventId
+            WHERE r.ReceivedAt <= datetime(a.CreatedAt,'+30 days')
+            ORDER BY r.ReceivedAt, r.EventId"#).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![since], |r| Ok((
+            DetectedReply {
+                event_id: r.get(0)?, device_id: r.get(1)?, device_name: r.get(2)?, package: r.get(3)?, user: r.get(4)?,
+                source_number: r.get(12)?, source_kind: "cadastro".into(), campaign_id: r.get(9)?, campaign_name: r.get(10)?,
+                phone: String::new(), document: String::new(), sent_at: r.get(13)?, received_at: r.get(6)?, text: r.get(7)?, kind: r.get(8)?,
+            },
+            r.get::<_, String>(5)?, r.get::<_, String>(11)?,
+            r.get::<_, Option<String>>(14)?, r.get::<_, Option<String>>(15)?, r.get::<_, Option<String>>(16)?,
+        ))).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        let mut documents: std::collections::HashMap<i32, std::collections::HashMap<String, String>> = std::collections::HashMap::new();
+        for row in rows {
+            let (mut reply, key, target, period_phone, period_source, current) = row.map_err(|e| e.to_string())?;
+            if let (Some(phone), Some(source)) = (period_phone, period_source) {
+                // Chip trocado depois do envio: o WhatsApp não é mais o número que disparou.
+                if current.is_some_and(|now| !same_dispatch_number(&now, &phone)) { continue; }
+                reply.source_number = phone;
+                reply.source_kind = source;
+            }
+            reply.phone = normalize_brazil_phone(&target).unwrap_or_else(|| format!("55{}", key));
+            if !documents.contains_key(&reply.campaign_id) {
+                documents.insert(reply.campaign_id, Self::campaign_documents(&conn, reply.campaign_id)?);
+            }
+            reply.document = documents[&reply.campaign_id].get(&key).cloned().unwrap_or_default();
+            out.push(reply);
+        }
+        Ok(out)
+    }
+
+    /// CNPJ/CPF de cada telefone (chave do descadastro) entre os contatos da campanha; com mais de
+    /// um contato com documento para o mesmo número, vale o mais novo.
+    fn campaign_documents(conn: &Connection, campaign_id: i32) -> Result<std::collections::HashMap<String, String>, String> {
+        let mut stmt = conn.prepare("SELECT Phone, trim(Document) FROM ESF_Contact
+             WHERE CampaignId=?1 AND ExcluidoEm IS NULL AND trim(coalesce(Document,''))<>'' ORDER BY ContactId DESC").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![campaign_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
+        let mut documents = std::collections::HashMap::new();
+        for row in rows {
+            let (phone, document) = row.map_err(|e| e.to_string())?;
+            documents.entry(Self::opt_out_key(&phone)).or_insert(document);
+        }
+        Ok(documents)
+    }
+
+    /// Número atual de cada WhatsApp (pacote e usuário Android) dos aparelhos cadastrados.
+    pub fn wa_identities(&self) -> Result<Vec<WaIdentityRow>, String> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT w.DeviceId, d.DeviceName, coalesce(d.EsferaDeviceId,''), w.Package, w.User, w.Phone, w.Source, w.SeenAt
+             FROM ESF_WaIdentity w JOIN ESF_Device d ON d.rowid=w.DeviceId ORDER BY w.DeviceId, w.Package, w.User").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| Ok(WaIdentityRow {
+            device_id: r.get(0)?, device_name: r.get(1)?, esfera_device_id: r.get(2)?, package: r.get(3)?,
+            user: r.get(4)?, phone: r.get(5)?, source: r.get(6)?, seen_at: r.get(7)?,
+        })).map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
+    }
+}
+
 #[cfg(test)]
 mod retorno_db_tests {
     use super::*;
@@ -7289,5 +7431,227 @@ mod wa_identity_tests {
         assert_eq!(respostas(&db), esperado);
         assert_eq!(db.wa_identity(chip.device_id, "com.whatsapp.w4b", 10), id("554799254497", "notificacao"));
         assert_eq!(periodos(&db, chip.device_id, "com.whatsapp.w4b", 10).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod detector_tests {
+    use super::*;
+
+    const W: &str = "com.whatsapp";
+    const W4B: &str = "com.whatsapp.w4b";
+
+    fn utc(text: &str) -> chrono::DateTime<chrono::Utc> {
+        chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").unwrap().and_utc()
+    }
+
+    /// Aparelho "10" (ESF-22, ligado como usb22, chip cadastrado à mão como 0366), aparelho "12"
+    /// (ESF-23, usb23) e a campanha TECNOPONTO sem aviso ao negociador (a do detector).
+    struct Fx { db: Database, dev22: i32, dev23: i32, chip22: i32, chip23: i32, c19: i32 }
+
+    fn fixture(tag: &str) -> Fx {
+        let path = std::env::temp_dir().join(format!("esfera_detector_{}_{}.db", tag, std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
+        db.conn().execute("INSERT INTO ESF_Device(AdbDeviceId,DeviceName,CompanyId,EsferaDeviceId) VALUES('usb22','10',1,'ESF-22')", []).unwrap();
+        db.conn().execute("INSERT INTO ESF_Device(AdbDeviceId,DeviceName,CompanyId,EsferaDeviceId) VALUES('usb23','12',1,'ESF-23')", []).unwrap();
+        let devs = db.get_all_devices();
+        let dev22 = devs.iter().find(|d| d.serial == "usb22").unwrap().id;
+        let dev23 = devs.iter().find(|d| d.serial == "usb23").unwrap().id;
+        let chip22 = db.add_chip(dev22, "4799200366", "RESERVA 0366").unwrap();
+        let chip23 = db.add_chip(dev23, "4796977654", "RESERVA 7654").unwrap();
+        let c19 = campanha(&db, "TECNOPONTO", "");
+        Fx { db, dev22, dev23, chip22, chip23, c19 }
+    }
+
+    fn campanha(db: &Database, nome: &str, retorno: &str) -> i32 {
+        db.conn().execute("INSERT INTO ESF_Campaign(CampaignName,MessageBody,CompanyId,Status,ReturnNumber) VALUES(?1,'Oi',1,'running',?2)", params![nome, retorno]).unwrap();
+        db.conn().last_insert_rowid() as i32
+    }
+
+    fn contato(db: &Database, campaign: i32, nome: &str, phone: &str, document: &str) {
+        db.conn().execute("INSERT INTO ESF_Contact(CampaignId,ContactName,Phone,Status,SentAt,Document) VALUES(?1,?2,?3,'sent','2026-11-01 12:00:00',?4)",
+            params![campaign, nome, phone, document]).unwrap();
+    }
+
+    /// Disparo de campanha como `reserve_attempt`, `set_attempt_source` e `finish_chip_attempt` o
+    /// deixam, no horário escolhido. `wa` = (aparelho, pacote, usuário); pacote '' = envio de antes desta versão.
+    fn enviado(fx: &Fx, campaign: i32, wa: (i32, &str, u32), phone: &str, at: &str, source: &str) -> i64 {
+        let chip = if wa.0 == fx.dev22 { fx.chip22 } else { fx.chip23 };
+        fx.db.conn().execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Outcome,CreatedAt,CompletedAt,SourceNumber,SourceDeviceId,TargetNumber,SourcePackage,SourceUser)
+            VALUES(?1,1,?2,?3,'enviado',?4,?4,?5,?6,?7,?8,?9)",
+            params![chip, campaign, Database::opt_out_key(phone), at, source, wa.0, normalize_brazil_phone(phone).unwrap(), wa.1, wa.2]).unwrap();
+        fx.db.conn().last_insert_rowid()
+    }
+
+    /// Resposta de texto captada pela notificação do WhatsApp `wa` = (pacote, usuário) do aparelho `serial`.
+    fn resposta(fx: &Fx, id: &str, serial: &str, phone: &str, at: &str, wa: (&str, u32)) {
+        fx.db.remember_reply_from(id, 1, serial, phone, at, "oi", wa.0, wa.1, "text").unwrap();
+    }
+
+    fn ids(db: &Database, since: &str) -> Vec<String> {
+        db.detected_replies(since).unwrap().into_iter().map(|r| r.event_id).collect()
+    }
+
+    fn chaves(v: serde_json::Value) -> Vec<String> {
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    }
+
+    #[test]
+    fn resposta_do_mesmo_whatsapp_e_detectada() {
+        let fx = fixture("mesmo");
+        let db = &fx.db;
+        // Business do aparelho 10 detectado pela notificação antes do disparo.
+        db.record_wa_identity_at(fx.dev22, W4B, 0, "5547999254497@s.whatsapp.net", "notificacao", utc("2026-11-18 09:00:00")).unwrap();
+        contato(db, fx.c19, "ALFA CAES DE SEGURANCA", "+5527999990001", "12.345.678/0001-90");
+        enviado(&fx, fx.c19, (fx.dev22, W4B, 0), "+5527999990001", "2026-11-18 12:00:00", "554799254497");
+        db.remember_reply_from("e1", 1, "usb22", "Esfera 5527999990001", "2026-11-18 12:03:00", "Quero o boleto", W4B, 0, "text").unwrap();
+        db.remember_reply_from("e2", 1, "ESF-22", "+55 27 99999-0001", "2026-11-18 12:04:00", "📷 Foto", W4B, 0, "media").unwrap();
+        // Mensagem de quem a campanha não disparou (conversa pessoal no mesmo WhatsApp) nunca entra.
+        resposta(&fx, "pessoal", "usb22", "+55 11 98888-7777", "2026-11-18 12:05:00", (W4B, 0));
+        let r = db.detected_replies("2026-11-18 00:00:00").unwrap();
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0], DetectedReply {
+            event_id: "e1".into(), device_id: fx.dev22, device_name: "10".into(), package: W4B.into(), user: 0,
+            source_number: "554799254497".into(), source_kind: "notificacao".into(), campaign_id: fx.c19,
+            campaign_name: "TECNOPONTO".into(), phone: "5527999990001".into(), document: "12.345.678/0001-90".into(),
+            sent_at: "2026-11-18 12:00:00".into(), received_at: "2026-11-18 12:03:00".into(),
+            text: "Quero o boleto".into(), kind: "text".into(),
+        });
+        assert_eq!((r[1].event_id.as_str(), r[1].text.as_str(), r[1].kind.as_str()), ("e2", "📷 Foto", "media"));
+        // Só a partir do "desde".
+        assert_eq!(ids(db, "2026-11-18 12:03:30"), vec!["e2"]);
+        // Tentativa que falhou, envio manual e confirmação de descadastro não são disparo de campanha.
+        for (n, ajuste) in [(2, "Outcome='falhou'"), (3, "Purpose='manual'"), (4, "Purpose='confirmation'")] {
+            let phone = format!("+552799999000{}", n);
+            let attempt = enviado(&fx, fx.c19, (fx.dev22, W4B, 0), &phone, "2026-11-18 12:00:00", "554799254497");
+            db.conn().execute(&format!("UPDATE ESF_ChipAttempt SET {} WHERE AttemptId=?1", ajuste), params![attempt]).unwrap();
+            resposta(&fx, &format!("x{}", n), "usb22", &phone, "2026-11-18 12:10:00", (W4B, 0));
+        }
+        assert_eq!(ids(db, "2026-11-18"), vec!["e1", "e2"]);
+        // A aba Aparelhos lê os campos em snake_case.
+        assert_eq!(chaves(serde_json::to_value(&r[0]).unwrap()), vec!["campaign_id", "campaign_name", "device_id", "device_name", "document",
+            "event_id", "kind", "package", "phone", "received_at", "sent_at", "source_kind", "source_number", "text", "user"]);
+        let w = db.wa_identities().unwrap();
+        assert_eq!(w, vec![WaIdentityRow { device_id: fx.dev22, device_name: "10".into(), esfera_device_id: "ESF-22".into(), package: W4B.into(),
+            user: 0, phone: "554799254497".into(), source: "notificacao".into(), seen_at: "2026-11-18 09:00:00".into() }]);
+        assert_eq!(chaves(serde_json::to_value(&w[0]).unwrap()), vec!["device_id", "device_name", "esfera_device_id", "package", "phone", "seen_at", "source", "user"]);
+    }
+
+    #[test]
+    fn resposta_no_outro_whatsapp_nao_conta() {
+        let fx = fixture("outro");
+        // Disparo pelo WhatsApp normal do aparelho 10.
+        enviado(&fx, fx.c19, (fx.dev22, W, 0), "+5527999990001", "2026-11-18 12:00:00", "554799200366");
+        // O devedor escreve no Business, no clone (usuário 10) e no aparelho 12: nenhum deles disparou para ele.
+        resposta(&fx, "business", "usb22", "Esfera 5527999990001", "2026-11-18 12:03:00", (W4B, 0));
+        resposta(&fx, "clone", "usb22", "Esfera 5527999990001", "2026-11-18 12:04:00", (W, 10));
+        resposta(&fx, "outro_aparelho", "usb23", "Esfera 5527999990001", "2026-11-18 12:05:00", (W, 0));
+        assert!(ids(&fx.db, "2026-11-18").is_empty());
+        // No WhatsApp que disparou, entra.
+        resposta(&fx, "mesmo", "usb22", "Esfera 5527999990001", "2026-11-18 12:06:00", (W, 0));
+        assert_eq!(ids(&fx.db, "2026-11-18"), vec!["mesmo"]);
+    }
+
+    #[test]
+    fn resposta_antes_do_envio_ou_apos_30_dias_nao_conta() {
+        let fx = fixture("prazo");
+        enviado(&fx, fx.c19, (fx.dev22, W4B, 0), "+5527999990001", "2026-10-01 12:00:00", "554799254497");
+        for (id, at) in [("antes", "2026-10-01 11:59:59"), ("no_mesmo_segundo", "2026-10-01 12:00:00"), ("depois", "2026-10-01 12:00:01"),
+                         ("30_dias", "2026-10-31 12:00:00"), ("passou_30_dias", "2026-10-31 12:00:01")] {
+            resposta(&fx, id, "usb22", "Esfera 5527999990001", at, (W4B, 0));
+        }
+        assert_eq!(ids(&fx.db, "2026-09-01"), vec!["depois", "30_dias"]);
+    }
+
+    #[test]
+    fn campanha_com_return_number_fica_fora() {
+        let fx = fixture("retorno");
+        let db = &fx.db;
+        // Campanha com aviso ao negociador (ReturnNumber): a resposta segue só no fluxo antigo.
+        let aviso = campanha(db, "AVISO AO NEGOCIADOR", "*");
+        enviado(&fx, aviso, (fx.dev22, W, 0), "+5527999990001", "2026-11-18 12:00:00", "554799200366");
+        resposta(&fx, "aviso", "usb22", "Esfera 5527999990001", "2026-11-18 12:03:00", (W, 0));
+        assert!(ids(db, "2026-11-18").is_empty());
+        assert_eq!(db.return_replies("2026-11-18").unwrap().len(), 1, "segue no aviso ao negociador");
+        // Disparado pelas duas: vale a campanha do envio mais recente antes da resposta.
+        enviado(&fx, fx.c19, (fx.dev22, W, 0), "+5527999990002", "2026-11-18 10:00:00", "554799200366");
+        enviado(&fx, aviso, (fx.dev22, W, 0), "+5527999990002", "2026-11-18 11:00:00", "554799200366");
+        resposta(&fx, "entre_os_envios", "usb22", "Esfera 5527999990002", "2026-11-18 10:30:00", (W, 0));
+        resposta(&fx, "depois_do_aviso", "usb22", "Esfera 5527999990002", "2026-11-18 11:30:00", (W, 0));
+        assert_eq!(ids(db, "2026-11-18"), vec!["entre_os_envios"]);
+        // Campanha excluída também fica fora.
+        db.conn().execute("UPDATE ESF_Campaign SET ExcluidoEm=datetime('now') WHERE CampaignId=?1", params![fx.c19]).unwrap();
+        assert!(ids(db, "2026-11-18").is_empty());
+    }
+
+    #[test]
+    fn numero_em_duas_campanhas_fica_com_a_mais_recente() {
+        let fx = fixture("duas");
+        let db = &fx.db;
+        let c20 = campanha(db, "OUTRO CREDOR", "");
+        let c21 = campanha(db, "TERCEIRO", "");
+        contato(db, fx.c19, "ALFA", "+5527999990001", "11.111.111/0001-11");
+        contato(db, c20, "ALFA", "27 99999-0001", "22.222.222/0001-22");
+        enviado(&fx, fx.c19, (fx.dev22, W4B, 0), "+5527999990001", "2026-11-10 12:00:00", "554799254497");
+        enviado(&fx, c20, (fx.dev22, W4B, 0), "+5527999990001", "2026-11-15 12:00:00", "554799254497");
+        // Disparo mais novo por outro WhatsApp (aparelho 12) não muda as respostas do aparelho 10.
+        enviado(&fx, c21, (fx.dev23, W, 0), "+5527999990001", "2026-11-16 12:00:00", "554796977654");
+        resposta(&fx, "antes_da_segunda", "usb22", "Esfera 5527999990001", "2026-11-12 09:00:00", (W4B, 0));
+        resposta(&fx, "depois_da_segunda", "usb22", "Esfera 5527999990001", "2026-11-17 09:00:00", (W4B, 0));
+        let r = db.detected_replies("2026-11-01").unwrap();
+        let resumo: Vec<(&str, i32, &str, &str)> = r.iter().map(|x| (x.event_id.as_str(), x.campaign_id, x.sent_at.as_str(), x.document.as_str())).collect();
+        assert_eq!(resumo, vec![
+            ("antes_da_segunda", fx.c19, "2026-11-10 12:00:00", "11.111.111/0001-11"),
+            ("depois_da_segunda", c20, "2026-11-15 12:00:00", "22.222.222/0001-22"),
+        ]);
+    }
+
+    #[test]
+    fn troca_de_numero_invalida_resposta_ao_envio_antigo() {
+        let fx = fixture("troca");
+        let db = &fx.db;
+        // Disparo antes da primeira detecção do Business: só o número do cadastro do chip (com o 9).
+        enviado(&fx, fx.c19, (fx.dev22, W4B, 0), "+5527999990003", "2026-11-18 09:00:00", "5547999200366");
+        // Business detectado às 10:00 com o 4497, disparo às 11:00, chip trocado às 15:00 (0366).
+        db.record_wa_identity_at(fx.dev22, W4B, 0, "5547999254497@s.whatsapp.net", "notificacao", utc("2026-11-18 10:00:00")).unwrap();
+        enviado(&fx, fx.c19, (fx.dev22, W4B, 0), "+5527999990001", "2026-11-18 11:00:00", "554799254497");
+        db.record_wa_identity_at(fx.dev22, W4B, 0, "5547999200366@s.whatsapp.net", "notificacao", utc("2026-11-18 15:00:00")).unwrap();
+        enviado(&fx, fx.c19, (fx.dev22, W4B, 0), "+5527999990002", "2026-11-18 16:00:00", "554799200366");
+        resposta(&fx, "envio_pelo_4497", "usb22", "Esfera 5527999990001", "2026-11-18 15:30:00", (W4B, 0));
+        resposta(&fx, "envio_pelo_0366", "usb22", "Esfera 5527999990002", "2026-11-18 16:05:00", (W4B, 0));
+        resposta(&fx, "envio_sem_deteccao", "usb22", "Esfera 5527999990003", "2026-11-18 16:10:00", (W4B, 0));
+        let r = db.detected_replies("2026-11-18").unwrap();
+        let resumo: Vec<(&str, &str, &str)> = r.iter().map(|x| (x.event_id.as_str(), x.source_number.as_str(), x.source_kind.as_str())).collect();
+        // O Business não é mais o 4497: a resposta ao envio feito por ele não entra. O envio de antes da
+        // primeira detecção entra pelo cadastro, com o número gravado no envio (não é troca de número).
+        assert_eq!(resumo, vec![("envio_pelo_0366", "554799200366", "notificacao"), ("envio_sem_deteccao", "5547999200366", "cadastro")]);
+        // A aba mostra o número atual de cada WhatsApp, não o histórico.
+        let atuais: Vec<(String, u32, String)> = db.wa_identities().unwrap().into_iter().map(|w| (w.package, w.user, w.phone)).collect();
+        assert_eq!(atuais, vec![(W4B.to_string(), 0, "554799200366".to_string())]);
+    }
+
+    #[test]
+    fn envio_antigo_sem_pacote_so_casa_com_whatsapp_normal() {
+        let fx = fixture("antigo");
+        let db = &fx.db;
+        // Disparo de antes desta versão: sem pacote nem usuário gravados.
+        enviado(&fx, fx.c19, (fx.dev22, "", 0), "+5527999990001", "2026-11-17 12:00:00", "554799200366");
+        // Resposta no Business ou no clone não é dele.
+        resposta(&fx, "business", "usb22", "Esfera 5527999990001", "2026-11-17 12:01:00", (W4B, 0));
+        resposta(&fx, "clone", "usb22", "Esfera 5527999990001", "2026-11-17 12:02:00", (W, 10));
+        assert!(ids(db, "2026-11-17").is_empty());
+        // No WhatsApp normal entra: pelo caminho antigo (`remember_reply`) e resposta gravada antes desta versão (pacote vazio).
+        db.remember_reply("normal", 1, "usb22", "Esfera 5527999990001", "2026-11-17 12:03:00", "boa tarde").unwrap();
+        db.conn().execute("INSERT INTO ESF_ReplyInbound(EventId,DeviceId,PhoneDigits,ReceivedAt,Text) VALUES('sem_pacote',?1,'2799990001','2026-11-17 12:04:00','tudo bem')", params![fx.dev22]).unwrap();
+        let r = db.detected_replies("2026-11-17").unwrap();
+        let resumo: Vec<(&str, &str, u32, &str, &str)> = r.iter().map(|x| (x.event_id.as_str(), x.package.as_str(), x.user, x.source_number.as_str(), x.source_kind.as_str())).collect();
+        assert_eq!(resumo, vec![("normal", W, 0, "554799200366", "cadastro"), ("sem_pacote", W, 0, "554799200366", "cadastro")]);
+        // Resposta sem pacote também é do WhatsApp normal: não casa com disparo pelo Business.
+        enviado(&fx, fx.c19, (fx.dev22, W4B, 0), "+5527999990002", "2026-11-17 12:00:00", "554799254497");
+        db.conn().execute("INSERT INTO ESF_ReplyInbound(EventId,DeviceId,PhoneDigits,ReceivedAt,Text) VALUES('sem_pacote_business',?1,'2799990002','2026-11-17 12:05:00','oi')", params![fx.dev22]).unwrap();
+        assert_eq!(ids(db, "2026-11-17"), vec!["normal", "sem_pacote"]);
     }
 }

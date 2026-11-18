@@ -168,6 +168,9 @@ pub fn run() {
             get_network_limits,
             set_network_limits,
             get_network_status,
+            // Detector do WhatsApp do disparo (aba Aparelhos)
+            get_detected_replies,
+            get_wa_identities,
             // Auth
             login,
             logout,

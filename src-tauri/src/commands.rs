@@ -6168,4 +6168,98 @@ pub fn get_network_status(state: State<'_, AppState>, token: String) -> Result<c
     if session.role != "master" && company.is_none() { return Err("Usuário sem empresa vinculada.".into()); }
     state.db.network_status(company)
 }
+
+// ============================================================
+// DETECTOR DO WHATSAPP DO DISPARO (aba Aparelhos; fase 1 só mostra)
+// ============================================================
+
+/// Aparelhos (`ESF_Device.rowid`) que a sessão vê, no critério de `get_network_status`: master vê
+/// todos (None); os demais, só os da própria empresa; sem empresa vinculada, erro.
+fn visible_device_ids(state: &AppState, token: &str) -> Result<Option<std::collections::HashSet<i32>>, String> {
+    let session = validate_session(&state.sessions, token)?;
+    if session.role == "master" { return Ok(None); }
+    let company = session.company_id.ok_or("Usuário sem empresa vinculada.")?;
+    Ok(Some(state.db.get_all_devices().into_iter().filter(|d| d.company_id == company).map(|d| d.id).collect()))
+}
+
+/// Respostas detectadas que chegaram nos últimos `days` dias (padrão 7, no máximo 365).
+fn detected_replies_for(state: &AppState, token: &str, days: Option<u32>) -> Result<Vec<crate::db::DetectedReply>, String> {
+    let visible = visible_device_ids(state, token)?;
+    let days = i64::from(days.unwrap_or(7).min(365));
+    let since = (chrono::Utc::now() - chrono::TimeDelta::days(days)).format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut replies = state.db.detected_replies(&since)?;
+    if let Some(ids) = visible { replies.retain(|r| ids.contains(&r.device_id)); }
+    Ok(replies)
+}
+
+fn wa_identities_for(state: &AppState, token: &str) -> Result<Vec<crate::db::WaIdentityRow>, String> {
+    let visible = visible_device_ids(state, token)?;
+    let mut rows = state.db.wa_identities()?;
+    if let Some(ids) = visible { rows.retain(|r| ids.contains(&r.device_id)); }
+    Ok(rows)
+}
+
+/// Respostas de quem o mesmo WhatsApp (aparelho, pacote, usuário) disparou; ver `Database::detected_replies`.
+#[tauri::command]
+pub fn get_detected_replies(state: State<'_, AppState>, token: String, days: Option<u32>) -> Result<Vec<crate::db::DetectedReply>, String> {
+    detected_replies_for(&state, &token, days)
+}
+
+/// Número atual de cada WhatsApp de cada aparelho (`ESF_WaIdentity`).
+#[tauri::command]
+pub fn get_wa_identities(state: State<'_, AppState>, token: String) -> Result<Vec<crate::db::WaIdentityRow>, String> {
+    wa_identities_for(&state, &token)
+}
+
+#[cfg(test)]
+mod detector_tests {
+    use super::*;
+
+    #[test]
+    fn respostas_e_identidades_so_dos_aparelhos_da_empresa() {
+        let path = std::env::temp_dir().join(format!("esfera_cmd_detector_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Arc::new(Database::init(path.to_string_lossy().as_ref()).unwrap());
+        let outra = db.create_company("Outra", 5).unwrap();
+        let agora = chrono::Utc::now();
+        let ha_minutos = |m: i64| (agora - chrono::TimeDelta::minutes(m)).format("%Y-%m-%d %H:%M:%S").to_string();
+        // Um aparelho por empresa, cada um com o WhatsApp detectado e uma resposta a um disparo dele.
+        let mut aparelhos = Vec::new();
+        for (serial, empresa) in [("det-emp1", 1), ("det-emp2", outra.id)] {
+            let conn = db.pooled_conn().unwrap();
+            conn.execute("INSERT INTO ESF_Device(AdbDeviceId,DeviceName,CompanyId,EsferaDeviceId) VALUES(?1,?1,?2,?1)", rusqlite::params![serial, empresa]).unwrap();
+            let device = db.get_all_devices().into_iter().find(|d| d.serial == serial).unwrap();
+            let chip = db.add_chip(device.id, "4799200366", "A").unwrap();
+            db.record_wa_identity(device.id, "com.whatsapp", 0, "5547999254497", "notificacao").unwrap();
+            conn.execute("INSERT INTO ESF_Campaign(CampaignName,MessageBody,CompanyId,Status) VALUES('C','Oi',?1,'running')", rusqlite::params![empresa]).unwrap();
+            let campaign = conn.last_insert_rowid();
+            conn.execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Outcome,CreatedAt,SourceNumber,SourceDeviceId,TargetNumber,SourcePackage,SourceUser)
+                VALUES(?1,?2,?3,'2799990001','enviado',?4,'554799254497',?5,'5527999990001','com.whatsapp',0)",
+                rusqlite::params![chip, empresa, campaign, ha_minutos(60), device.id]).unwrap();
+            db.remember_reply_from(serial, empresa, serial, "Esfera 5527999990001", &ha_minutos(30), "oi", "com.whatsapp", 0, "text").unwrap();
+            aparelhos.push(device.id);
+        }
+        let mut sessions = SessionManager::new();
+        let master = sessions.create_session(1, "master", "master", None);
+        let colaborador = sessions.create_session(2, "colaborador", "colaborador", Some(1));
+        let sem_empresa = sessions.create_session(3, "solto", "colaborador", None);
+        let state = AppState { db: db.clone(), sessions: Arc::new(Mutex::new(sessions)), hub_client: Arc::new(TokioMutex::new(None)) };
+        let respostas = |token: &str, days: Option<u32>| detected_replies_for(&state, token, days).map(|r| r.into_iter().map(|x| x.device_id).collect::<Vec<_>>());
+        let identidades = |token: &str| wa_identities_for(&state, token).map(|r| r.into_iter().map(|x| x.device_id).collect::<Vec<_>>());
+        // Master vê os aparelhos de todas as empresas; os demais, só os da própria empresa.
+        assert_eq!(respostas(&master, None).unwrap(), aparelhos);
+        assert_eq!(identidades(&master).unwrap(), aparelhos);
+        assert_eq!(respostas(&colaborador, None).unwrap(), vec![aparelhos[0]]);
+        assert_eq!(identidades(&colaborador).unwrap(), vec![aparelhos[0]]);
+        // Sem empresa vinculada ou sem sessão válida: erro, nunca a lista de todos.
+        assert!(respostas(&sem_empresa, None).is_err());
+        assert!(identidades(&sem_empresa).is_err());
+        assert!(respostas("token-invalido", None).is_err());
+        assert!(identidades("token-invalido").is_err());
+        // Janela em dias (padrão 7): com 0 nada do que já chegou; valor enorme não estoura a data.
+        assert!(respostas(&master, Some(0)).unwrap().is_empty());
+        assert_eq!(respostas(&master, Some(u32::MAX)).unwrap(), aparelhos);
+        let _ = std::fs::remove_file(&path);
+    }
+}
 // ref: vpm-517e566c8c
