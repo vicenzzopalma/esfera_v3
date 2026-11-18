@@ -20,7 +20,7 @@ class EsferaOptOutNotificationListener : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
-        if (sbn.packageName != "com.whatsapp") return
+        if (sbn.packageName !in WHATSAPP_PACKAGES) return
         val notification = sbn.notification ?: return
         if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
         val extras = notification.extras ?: return
@@ -29,10 +29,13 @@ class EsferaOptOutNotificationListener : NotificationListenerService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false)) return
         if (!extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE).isNullOrBlank()) return
 
+        val pkg = sbn.packageName
+        val user = sbn.user.hashCode() // UserHandle.hashCode() devolve o id do usuário Android
         val messages = extras.getParcelableArray(Notification.EXTRA_MESSAGES)
         if (messages != null) {
             val self = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
                 extras.getParcelable<android.app.Person>(Notification.EXTRA_MESSAGING_PERSON) else null
+            val ownerNumber = ownerOf(self)
             for (message in Notification.MessagingStyle.Message.getMessagesFromBundleArray(messages)) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     val sender = message.senderPerson ?: continue // null indica envio próprio
@@ -40,25 +43,46 @@ class EsferaOptOutNotificationListener : NotificationListenerService() {
                             (self.name != null && self.name == sender.name))) continue
                 } else if (message.sender == null) continue
                 val text = message.text?.toString()?.trim().orEmpty()
-                recordIfOptOut(sbn.key, title, text, message.timestamp)
+                recordIfOptOut(sbn.key, title, text, message.timestamp, pkg, user, ownerNumber)
             }
         } else {
             // Resumos agregados e texto com prefixo de remetente são ambíguos (grupos/envios próprios).
             if (extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES) != null) return
             val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
             if (':' in text) return
-            recordIfOptOut(sbn.key, title, text, sbn.postTime)
+            recordIfOptOut(sbn.key, title, text, sbn.postTime, pkg, user, null)
         }
     }
 
-    private fun recordIfOptOut(notificationKey: String, title: String, text: String, timestamp: Long) {
+    /** Número do dono da conta, só se parecer WhatsApp (jid ou só dígitos de 10 a 15); senão null. */
+    private fun ownerOf(self: android.app.Person?): String? {
+        if (self == null) return null
+        for (candidate in listOf(self.key, self.uri)) {
+            val value = candidate?.trim().orEmpty()
+            if (value.isEmpty()) continue
+            if ("@s.whatsapp.net" in value || Regex("\\d{10,15}").matches(value)) return value
+        }
+        return null
+    }
+
+    private fun mediaKind(text: String): String {
+        val t = text.trim()
+        if (MEDIA_PREFIXES.any { t.startsWith(it) } || t in MEDIA_LABELS) return "media"
+        return "text"
+    }
+
+    private fun recordIfOptOut(
+        notificationKey: String, title: String, text: String, timestamp: Long,
+        pkg: String, user: Int, self: String?
+    ) {
         if (text.isBlank()) return
-        val key = "$notificationKey\u0000$timestamp\u0000$title\u0000$text"
+        val key = "$pkg\u0000$user\u0000$notificationKey\u0000$timestamp\u0000$title\u0000$text"
         synchronized(recorded) {
             if (key in recorded) return
             try {
                 val row = JSONObject().put("title", title).put("text", text)
-                    .put("ts", timestamp).toString()
+                    .put("ts", timestamp).put("pkg", pkg).put("user", user)
+                    .put("self", self ?: JSONObject.NULL).put("kind", mediaKind(text)).toString()
                 File("/sdcard/esfera_optout.jsonl").appendText("$row\n", Charsets.UTF_8)
                 recorded.add(key)
                 if (recorded.size > 512) recorded.remove(recorded.first())
@@ -101,6 +125,9 @@ class EsferaOptOutNotificationListener : NotificationListenerService() {
 
     companion object {
         private const val TAG = "EsferaOptOut"
+        private val WHATSAPP_PACKAGES = setOf("com.whatsapp", "com.whatsapp.w4b")
+        private val MEDIA_PREFIXES = listOf("\uD83D\uDCF7", "\uD83C\uDFA4", "\uD83C\uDFA5", "\uD83D\uDCC4", "\uD83C\uDFB5")
+        private val MEDIA_LABELS = setOf("Foto", "Áudio", "Vídeo", "Documento", "Figurinha", "Mensagem de voz")
         private val PHRASES = setOf(
             "sair", "parar", "pare", "stop", "cancelar", "descadastrar",
             "nao quero mais receber", "remover meu numero",
