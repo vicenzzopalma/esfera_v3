@@ -2617,13 +2617,15 @@ export function describeProgress(p: ProgressPayload): { level: LogLevel; text: s
       text: status,
       live: { kind: "reply_unavailable", short: "Taxa de resposta indisponível", text: `${status}: o freio por respostas não atua nele.`, tone: "info" },
     };
-  if (/descanso do chip|chip em descanso|^ritmo:/i.test(status))
+  // "descansando": freio de falhas (o aparelho descansa 30/60/120 min ou até amanhã e volta sozinho).
+  if (/descanso do chip|chip em descanso|descansando|^ritmo:/i.test(status))
     return {
       level: "info",
       text: stripCode(status),
       live: { kind: "chip_rest", short: "Chip em descanso", text: `${stripCode(status)}. O próximo envio sai quando o descanso terminar.`, tone: "info" },
     };
-  if (/aparelho temporariamente indispon|aparelho ocupado/i.test(status))
+  // "fora da fila": chip banido ou restrito; só esse aparelho para e a campanha segue com os outros.
+  if (/aparelho temporariamente indispon|aparelho ocupado|fora da fila/i.test(status))
     return {
       level: "warning",
       text: status,
