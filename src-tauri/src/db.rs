@@ -180,6 +180,33 @@ fn network_wait(hourly: i64, daily: i64, usage: (i64, i64, i64, i64), required: 
 /// que nunca descansou não tem linha em ESF_ChipCooldown (sem ela a consulta falhava).
 const CHIP_COOLDOWN_SQL: &str = "SELECT coalesce((SELECT max(0, CAST(strftime('%s',NextAt) AS INTEGER)-CAST(strftime('%s','now') AS INTEGER)) FROM ESF_ChipCooldown WHERE ChipId=?1),0)";
 
+/// Zera o freio de falhas e SAIR do chip: passam a contar só as tentativas feitas daqui em diante.
+const CHIP_BRAKE_RESET_SQL: &str = "INSERT INTO ESF_ChipBrakeReset(ChipId,AfterAttemptId)
+     VALUES (?1, coalesce((SELECT max(AttemptId) FROM ESF_ChipAttempt WHERE ChipId=?1),0))
+     ON CONFLICT(ChipId) DO UPDATE SET AfterAttemptId=excluded.AfterAttemptId";
+
+/// Descanso do freio de falhas pela vez no dia: 30, 60 e 120 min; da 4ª em diante, até o dia
+/// seguinte (meia-noite local, pelo mesmo critério do limite diário do chip).
+fn brake_rest_secs(count: u32, now: chrono::DateTime<chrono::Utc>) -> u64 {
+    match count {
+        0 | 1 => 30 * 60,
+        2 => 60 * 60,
+        3 => 120 * 60,
+        _ => (local_day_bounds(now).1 - now).num_seconds().max(1) as u64,
+    }
+}
+
+/// Descanso do freio em curso do chip em `now` (não encerrado e com o prazo no futuro).
+fn active_brake_rest(conn: &Connection, chip_id: i32, now: chrono::DateTime<chrono::Utc>) -> rusqlite::Result<Option<BrakeRest>> {
+    let row: Option<(u32, String)> = conn.query_row(
+        "SELECT Count,UntilAt FROM ESF_ChipBrakeRest WHERE ChipId=?1 AND Released=0 AND UntilAt>?2 ORDER BY UntilAt DESC LIMIT 1",
+        params![chip_id, sql_utc(now)], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    Ok(row.map(|(count, until)| {
+        let until = chrono::NaiveDateTime::parse_from_str(&until, "%Y-%m-%d %H:%M:%S").map(|t| t.and_utc()).unwrap_or(now);
+        BrakeRest { count, seconds: (until - now).num_seconds().max(1) as u64 }
+    }))
+}
+
 /// Limite do chip por variável de ambiente (do chip ou geral); sem valor válido, o padrão.
 fn chip_config(chip_id: i32, suffix: &str, default: i64) -> i64 {
     std::env::var(format!("ESFERA_CHIP_{}_{}", chip_id, suffix)).ok()
@@ -334,6 +361,13 @@ pub struct Chip {
     pub status: String,
     pub restricted_until: Option<String>,
     pub created_at: String,
+}
+
+/// Descanso do aparelho pelo freio de falhas: vez no dia local (1, 2, 3, 4+) e segundos que faltam.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrakeRest {
+    pub count: u32,
+    pub seconds: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1016,6 +1050,11 @@ impl Database {
         ); CREATE INDEX IF NOT EXISTS idx_chip_attempt ON ESF_ChipAttempt(ChipId, AttemptId DESC);
         CREATE TABLE IF NOT EXISTS ESF_ChipCooldown (ChipId INTEGER PRIMARY KEY, NextAt TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS ESF_ChipBrakeReset (ChipId INTEGER PRIMARY KEY, AfterAttemptId INTEGER NOT NULL);")?;
+        // Freio de falhas vira descanso do aparelho (a campanha não pausa): vezes no dia local de cada
+        // chip e fim do descanso (UTC). Released=1: descanso encerrado e freio zerado.
+        self.conn().execute_batch("CREATE TABLE IF NOT EXISTS ESF_ChipBrakeRest (
+            ChipId INTEGER NOT NULL, Day TEXT NOT NULL, Count INTEGER NOT NULL, UntilAt TEXT NOT NULL,
+            Released INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (ChipId, Day));")?;
 
         let _ = self.conn().execute("ALTER TABLE ESF_Campaign ADD COLUMN ReturnNumber TEXT NOT NULL DEFAULT ''", []);
         let _ = self.conn().execute("ALTER TABLE ESF_ChipAttempt ADD COLUMN Purpose TEXT NOT NULL DEFAULT 'campaign'", []);
@@ -3039,6 +3078,8 @@ impl Database {
         if chip.status != "livre" || chip.restricted_until.is_some() {
             return Err("Chip restrito ou indisponível. Verifique o aparelho antes de retomar.".into());
         }
+        // Descanso do freio já vencido: encerra e zera o freio aqui também (envio manual, campanha concluída).
+        let _ = self.chip_brake_rest_at(chip.id, now);
         let conn = self.conn();
         let (hour_limit, warm_limit, limit_wait) = chip_limit_at(&conn, chip, now)?;
         if limit_wait > 0 {
@@ -3071,11 +3112,66 @@ impl Database {
     /// feitas daqui em diante. Sem isso, as 20 últimas nunca mudam (o freio barra tentativas
     /// novas) e o aparelho fica travado para sempre.
     pub fn reset_chip_brake(&self, chip_id: i32) -> Result<(), String> {
-        self.conn().execute(
-            "INSERT INTO ESF_ChipBrakeReset(ChipId,AfterAttemptId)
-             VALUES (?1, coalesce((SELECT max(AttemptId) FROM ESF_ChipAttempt WHERE ChipId=?1),0))
-             ON CONFLICT(ChipId) DO UPDATE SET AfterAttemptId=excluded.AfterAttemptId",
-            params![chip_id]).map(|_| ()).map_err(|e| e.to_string())
+        // O descanso do freio em curso não acaba aqui (iniciar outra campanha não pode encurtá-lo): ele
+        // vale até o prazo, e o fim dele zera o freio de novo.
+        self.conn().execute(CHIP_BRAKE_RESET_SQL, params![chip_id]).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// Freio de falhas acionado: o aparelho descansa em vez de pausar a campanha. 30 min na 1ª vez do
+    /// dia local, 60 na 2ª, 120 na 3ª e, da 4ª em diante, até o dia seguinte. A vez e o fim do
+    /// descanso ficam no banco (valem depois de reiniciar o app). Com um descanso ainda em curso
+    /// (outra campanha no mesmo aparelho acionou junto), não conta de novo e devolve o que falta.
+    pub fn start_chip_brake_rest(&self, chip_id: i32) -> Result<BrakeRest, String> {
+        self.start_chip_brake_rest_at(chip_id, chrono::Utc::now())
+    }
+
+    fn start_chip_brake_rest_at(&self, chip_id: i32, now: chrono::DateTime<chrono::Utc>) -> Result<BrakeRest, String> {
+        let conn = self.conn();
+        Self::with_busy_retry(|| conn.execute_batch("BEGIN IMMEDIATE")).map_err(|e| e.to_string())?;
+        let result = (|| -> rusqlite::Result<BrakeRest> {
+            if let Some(rest) = active_brake_rest(&conn, chip_id, now)? { return Ok(rest); }
+            let day = now.with_timezone(&chrono::Local).date_naive().format("%Y-%m-%d").to_string();
+            let count: u32 = conn.query_row("SELECT coalesce((SELECT Count FROM ESF_ChipBrakeRest WHERE ChipId=?1 AND Day=?2),0)+1",
+                params![chip_id, day], |r| r.get(0))?;
+            let seconds = brake_rest_secs(count, now);
+            let until = now + chrono::TimeDelta::try_seconds(seconds as i64).unwrap_or_default();
+            conn.execute("INSERT INTO ESF_ChipBrakeRest(ChipId,Day,Count,UntilAt,Released) VALUES(?1,?2,?3,?4,0)
+                 ON CONFLICT(ChipId,Day) DO UPDATE SET Count=excluded.Count,UntilAt=excluded.UntilAt,Released=0",
+                params![chip_id, day, count, sql_utc(until)])?;
+            Ok(BrakeRest { count, seconds })
+        })();
+        match result {
+            Ok(rest) => conn.execute_batch("COMMIT").map(|_| rest).map_err(|e| { let _ = conn.execute_batch("ROLLBACK"); e.to_string() }),
+            Err(e) => { let _ = conn.execute_batch("ROLLBACK"); Err(e.to_string()) }
+        }
+    }
+
+    /// Descanso do freio em curso do chip (None = livre). Terminado o prazo, zera o freio do chip
+    /// uma única vez (como `reset_chip_brake`): o aparelho volta sozinho e só falhas novas contam.
+    pub fn chip_brake_rest(&self, chip_id: i32) -> Result<Option<BrakeRest>, String> {
+        self.chip_brake_rest_at(chip_id, chrono::Utc::now())
+    }
+
+    fn chip_brake_rest_at(&self, chip_id: i32, now: chrono::DateTime<chrono::Utc>) -> Result<Option<BrakeRest>, String> {
+        let conn = self.conn();
+        let pending: Option<String> = conn.query_row("SELECT max(UntilAt) FROM ESF_ChipBrakeRest WHERE ChipId=?1 AND Released=0",
+            params![chip_id], |r| r.get(0)).map_err(|e| e.to_string())?;
+        let Some(until) = pending else { return Ok(None); };
+        if until > sql_utc(now) {
+            return active_brake_rest(&conn, chip_id, now).map_err(|e| e.to_string());
+        }
+        // Só quem encerra o descanso zera o freio: duas campanhas no mesmo aparelho não zeram duas vezes.
+        Self::with_busy_retry(|| conn.execute_batch("BEGIN IMMEDIATE")).map_err(|e| e.to_string())?;
+        let result = (|| -> rusqlite::Result<()> {
+            if conn.execute("UPDATE ESF_ChipBrakeRest SET Released=1 WHERE ChipId=?1 AND Released=0 AND UntilAt<=?2", params![chip_id, sql_utc(now)])? > 0 {
+                conn.execute(CHIP_BRAKE_RESET_SQL, params![chip_id])?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => conn.execute_batch("COMMIT").map(|_| None).map_err(|e| { let _ = conn.execute_batch("ROLLBACK"); e.to_string() }),
+            Err(e) => { let _ = conn.execute_batch("ROLLBACK"); Err(e.to_string()) }
+        }
     }
 
     pub fn extend_chip_cooldown(&self, chip_id: i32, seconds: u64) -> Result<(), String> {
@@ -6054,6 +6150,108 @@ mod freio_retomada_tests {
                 params![format!("1197{:06}", i), if i < 5 { "falhou" } else { "enviado" }]).unwrap();
         }
         assert!(db.reserve_chip_attempt(&chip, 1, 1, "11999990000", false).unwrap_err().contains("Freio automático"));
+    }
+}
+
+#[cfg(test)]
+mod freio_descanso_tests {
+    use super::*;
+
+    /// Horário local do PC (o dia do freio conta pelo relógio local, como o limite diário do chip).
+    fn local(s: &str) -> chrono::DateTime<chrono::Utc> {
+        use chrono::TimeZone;
+        chrono::Local.from_local_datetime(&chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap())
+            .earliest().unwrap().with_timezone(&chrono::Utc)
+    }
+
+    fn banco(nome: &str) -> (std::path::PathBuf, Database) {
+        let path = std::env::temp_dir().join(format!("esfera_{}_{}.db", nome, std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
+        (path, db)
+    }
+
+    #[test]
+    fn descanso_escala_30_60_120_min_e_depois_fora_ate_amanha() {
+        let (_, db) = banco("freio_escala");
+        let min = |m: i64| chrono::TimeDelta::minutes(m);
+        let t = local("2026-11-18 09:00:00");
+        assert_eq!(db.start_chip_brake_rest_at(7, t).unwrap(), BrakeRest { count: 1, seconds: 30 * 60 }, "1ª vez do dia: 30 min");
+        // Outra campanha no mesmo aparelho aciona durante o descanso: não conta de novo, devolve o que falta.
+        assert_eq!(db.start_chip_brake_rest_at(7, t + min(10)).unwrap(), BrakeRest { count: 1, seconds: 20 * 60 });
+        assert_eq!(db.chip_brake_rest_at(7, t + min(10)).unwrap(), Some(BrakeRest { count: 1, seconds: 20 * 60 }));
+        let t2 = t + min(31);
+        assert_eq!(db.chip_brake_rest_at(7, t2).unwrap(), None, "descanso acabou");
+        assert_eq!(db.start_chip_brake_rest_at(7, t2).unwrap(), BrakeRest { count: 2, seconds: 60 * 60 }, "2ª vez: 60 min");
+        let t3 = t2 + min(61);
+        assert_eq!(db.chip_brake_rest_at(7, t3).unwrap(), None);
+        assert_eq!(db.start_chip_brake_rest_at(7, t3).unwrap(), BrakeRest { count: 3, seconds: 120 * 60 }, "3ª vez: 120 min");
+        let t4 = t3 + min(121);
+        assert_eq!(db.chip_brake_rest_at(7, t4).unwrap(), None);
+        // 4ª vez: fora até o dia seguinte (meia-noite local).
+        let meia_noite = local("2026-11-19 00:00:00");
+        assert_eq!(db.start_chip_brake_rest_at(7, t4).unwrap(), BrakeRest { count: 4, seconds: (meia_noite - t4).num_seconds() as u64 });
+        assert_eq!(db.chip_brake_rest_at(7, meia_noite - chrono::TimeDelta::seconds(1)).unwrap(), Some(BrakeRest { count: 4, seconds: 1 }));
+        // No dia seguinte o aparelho volta e a contagem recomeça; cada chip conta o seu.
+        let amanha = local("2026-11-19 09:00:00");
+        assert_eq!(db.chip_brake_rest_at(7, meia_noite).unwrap(), None);
+        assert_eq!(db.start_chip_brake_rest_at(7, amanha).unwrap(), BrakeRest { count: 1, seconds: 30 * 60 });
+        assert_eq!(db.start_chip_brake_rest_at(8, amanha).unwrap(), BrakeRest { count: 1, seconds: 30 * 60 });
+    }
+
+    #[test]
+    fn fim_do_descanso_zera_o_freio_uma_vez_so() {
+        let (_, db) = banco("freio_fim_descanso");
+        let chip = Chip { id: 1, device_id: 1, phone_number: "".into(), chip_name: "".into(), status: "livre".into(), restricted_until: None, created_at: "2020-01-01 00:00:00".into() };
+        for i in 0..20 {
+            db.conn().execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Outcome,CreatedAt) VALUES(1,1,1,?1,?2,datetime('now','-2 days'))",
+                params![format!("1196{:06}", i), if i < 5 { "falhou" } else { "enviado" }]).unwrap();
+        }
+        assert!(db.reserve_chip_attempt(&chip, 1, 1, "11999990000", false).unwrap_err().starts_with("Freio automático"));
+        let agora = chrono::Utc::now();
+        assert_eq!(db.start_chip_brake_rest_at(1, agora).unwrap().count, 1);
+        // Durante o descanso o freio continua valendo.
+        assert!(db.chip_brake_rest_at(1, agora + chrono::TimeDelta::minutes(29)).unwrap().is_some());
+        assert!(db.reserve_chip_attempt(&chip, 1, 1, "11999990000", false).unwrap_err().starts_with("Freio automático"));
+        // Acabou o descanso: o freio zera sozinho e o chip volta a enviar.
+        assert_eq!(db.chip_brake_rest_at(1, agora + chrono::TimeDelta::minutes(31)).unwrap(), None);
+        let id = db.reserve_chip_attempt(&chip, 1, 1, "11999990000", false).unwrap();
+        db.finish_chip_attempt(id, false).unwrap();
+        // Conferir de novo não zera outra vez: a falha nova continua na conta do freio.
+        assert_eq!(db.chip_brake_rest_at(1, agora + chrono::TimeDelta::minutes(32)).unwrap(), None);
+        let after: i64 = db.conn().query_row("SELECT AfterAttemptId FROM ESF_ChipBrakeReset WHERE ChipId=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(after, id - 1, "o freio foi zerado antes da tentativa nova, uma vez só");
+    }
+
+    #[test]
+    fn descanso_vale_depois_de_reiniciar_e_de_iniciar_ou_retomar() {
+        let (path, db) = banco("freio_reinicio");
+        let t = local("2026-11-18 10:00:00");
+        assert_eq!(db.start_chip_brake_rest_at(3, t).unwrap(), BrakeRest { count: 1, seconds: 30 * 60 });
+        drop(db);
+        // App reiniciado: o descanso continua e a vez do dia não se perde.
+        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(db.chip_brake_rest_at(3, t + chrono::TimeDelta::minutes(1)).unwrap(), Some(BrakeRest { count: 1, seconds: 29 * 60 }));
+        // Iniciar/Retomar (de qualquer campanha com o aparelho) zera o freio, mas o descanso vale até o prazo.
+        db.reset_chip_brake(3).unwrap();
+        assert_eq!(db.chip_brake_rest_at(3, t + chrono::TimeDelta::minutes(2)).unwrap(), Some(BrakeRest { count: 1, seconds: 28 * 60 }));
+        assert_eq!(db.chip_brake_rest_at(3, t + chrono::TimeDelta::minutes(31)).unwrap(), None);
+        assert_eq!(db.start_chip_brake_rest_at(3, t + chrono::TimeDelta::minutes(31)).unwrap(), BrakeRest { count: 2, seconds: 60 * 60 });
+    }
+
+    #[test]
+    fn reserva_depois_do_descanso_ja_encontra_o_freio_zerado() {
+        let (_, db) = banco("freio_reserva_vencida");
+        let chip = Chip { id: 1, device_id: 1, phone_number: "".into(), chip_name: "".into(), status: "livre".into(), restricted_until: None, created_at: "2020-01-01 00:00:00".into() };
+        for i in 0..20 {
+            db.conn().execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Outcome,CreatedAt) VALUES(1,1,1,?1,?2,datetime('now','-2 days'))",
+                params![format!("1194{:06}", i), if i < 5 { "falhou" } else { "enviado" }]).unwrap();
+        }
+        assert!(db.reserve_manual_attempt(&chip, 1, "11999990000").unwrap_err().starts_with("Freio automático"));
+        // Descanso que já acabou sem nenhuma campanha conferir a fila (ex.: a campanha concluiu pelos outros
+        // aparelhos): a própria reserva encerra o descanso vencido e zera o freio, também no envio manual.
+        db.start_chip_brake_rest_at(1, chrono::Utc::now() - chrono::TimeDelta::minutes(31)).unwrap();
+        assert!(db.reserve_manual_attempt(&chip, 1, "11999990000").is_ok());
     }
 }
 

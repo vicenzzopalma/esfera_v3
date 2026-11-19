@@ -71,6 +71,29 @@ fn chip_limit_seconds(error: &str) -> Option<u64> {
 /// confere de novo (um chip trocado no aparelho volta a enviar sem esperar o prazo do anterior).
 const CHIP_WAIT_RECHECK_SECS: u64 = 300;
 
+/// Trava do aparelho que não é do chip (respostas não lidas, linha do aparelho, leitura do banco):
+/// ele sai da fila por este tempo e tenta de novo; a campanha não pausa.
+const DEVICE_TRAVA_RETRY_SECS: u64 = 60;
+
+/// Trava que só o operador corrige (linha do aparelho no cadastro): tenta de novo a cada 10 min.
+const DEVICE_SETUP_RETRY_SECS: u64 = 600;
+const CHIP_CADASTRO: &str = "TRAVA: Cadastre exatamente um chip";
+
+/// Falha ao gravar depois que a mensagem pode ter saído: o banco precisa de revisão, então pausa a
+/// campanha, como a falha ao registrar o envio.
+const REGISTRO_FALHOU: &str = "TRAVA: Falha ao registrar";
+
+/// Recusa da reserva da tentativa no banco (dentro do envio): o freio de falhas vira "FREIO:" (o
+/// aparelho descansa e volta sozinho); o resto (chip banido ou restrito, banco) vira "TRAVA:" do aparelho.
+fn reserve_refusal(e: String) -> String {
+    if e.starts_with("Freio automático") { format!("FREIO: {}", e) } else { format!("TRAVA: {}", e) }
+}
+
+/// Chip fora do envio no cadastro (banido, restrito, em pausa): a mesma regra de `reserve_attempt`.
+fn chip_out_of_queue(chip: &crate::db::Chip) -> bool {
+    chip.status != "livre" || chip.restricted_until.is_some()
+}
+
 /// Mensagem com mais partes que o teto nunca cabe numa janela: devolve o motivo para pausar.
 pub(crate) fn parts_over_network_limit(parts: usize, hourly: i64, daily: i64) -> Option<String> {
     let (limit, period) = if hourly <= daily { (hourly, "por hora") } else { (daily, "por dia") };
@@ -1408,6 +1431,182 @@ fn pause_campaign_with_reason(db: &Database, campaign: &crate::db::Campaign, app
     }
 }
 
+/// Mensagem que não pode sair como está pausa a campanha com o motivo, porque alguém precisa mudar
+/// o texto: link para contato novo ou mais partes que o teto da rede. Devolve se pausou.
+fn pause_for_message(db: &Database, campaign: &crate::db::Campaign, app_handle: &Option<AppHandle>, message: &str) -> bool {
+    // Sem prova confiável de conversa anterior, tratar o contato como novo.
+    if contains_link(message) {
+        pause_campaign_with_reason(db, campaign, app_handle, "Remova links da primeira mensagem para contatos novos.", None);
+        return true;
+    }
+    // Mensagem com mais partes que o teto nunca cabe numa janela: pausa em vez de repetir sem fim.
+    if let Ok((hourly, daily)) = db.network_limits() {
+        if let Some(reason) = parts_over_network_limit(AdbManager::split_human_parts(message).len(), hourly, daily) {
+            pause_campaign_with_reason(db, campaign, app_handle, &reason, None);
+            return true;
+        }
+    }
+    false
+}
+
+/// Envio feito sem registro no banco: o contato vai para revisão (nunca reenvia) e a campanha pausa,
+/// porque alguém precisa olhar o banco.
+fn pause_unrecorded_send(db: &Database, campaign: &crate::db::Campaign, app_handle: &Option<AppHandle>, contact_id: i32, device: Option<&str>) {
+    let _ = db.update_contact_status(contact_id, "partial");
+    pause_campaign_with_reason(db, campaign, app_handle, "Falha ao registrar envio; contato requer revisão.", device);
+}
+
+/// Aparelhos da campanha que podem enviar agora: online e fora de qualquer espera (descanso do freio,
+/// chip banido, trava...). Lista vazia: a campanha segue `running` e espera um aparelho voltar.
+fn devices_ready_for(campaign: &crate::db::Campaign, devices: Vec<crate::db::Device>) -> Vec<crate::db::Device> {
+    devices.into_iter().filter(|d| {
+        let serial = d.current_adb_address.as_deref().filter(|a| !a.trim().is_empty()).unwrap_or(&d.serial);
+        let cooling_down = DEVICE_UNAVAILABLE_UNTIL.lock().map(|m| m.get(serial).map(|t| *t > Instant::now()).unwrap_or(false)).unwrap_or(true);
+        !cooling_down && d.status == "online" && campaign.device_ids.iter().any(|id| {
+            d.esfera_device_id.as_deref() == Some(id.as_str()) || d.serial == *id
+        })
+    }).collect()
+}
+
+/// Como terminou o tratamento do erro de um envio que não saiu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    /// Campanha pausada com o motivo: alguém precisa mudar o texto ou o banco.
+    Paused,
+    /// Só o aparelho saiu da fila; a campanha segue `running` e o contato continua pendente.
+    Benched,
+    /// Erro do contato ou do envio: segue o tratamento de sempre (falha, parcial, sem WhatsApp...).
+    Open,
+}
+
+/// Tira só o aparelho da fila por `seconds` e avisa a tela; a campanha não pausa e o contato
+/// continua pendente, sem contar falha.
+fn bench_device(campaign: &crate::db::Campaign, app_handle: &Option<AppHandle>, serial: &str, seconds: u64, notice: WaitNotice) {
+    mark_device_unavailable(serial, seconds);
+    emit_network_warning(campaign, app_handle, notice);
+}
+
+/// Erro de um envio que não saiu, pelo que ele pede. Pausa a campanha só quando alguém precisa mudar
+/// o texto ou o banco (mensagem maior que o teto, falha ao gravar depois do envio). Freio de falhas,
+/// chip banido ou restrito e trava do aparelho tiram só o aparelho da fila: a campanha segue com os
+/// outros e, sem nenhum, continua `running` esperando um aparelho voltar.
+fn settle_send_error(db: &Database, campaign: &crate::db::Campaign, app_handle: &Option<AppHandle>, serial: &str, device_id: i32, device_name: Option<&str>, error: &str) -> Settled {
+    if let Some(reason) = error.strip_prefix("PARTES:") {
+        pause_campaign_with_reason(db, campaign, app_handle, reason.trim(), device_name);
+        return Settled::Paused;
+    }
+    if error.starts_with(REGISTRO_FALHOU) {
+        pause_campaign_with_reason(db, campaign, app_handle, error, device_name);
+        return Settled::Paused;
+    }
+    if !["FREIO:", "TRAVA:", "CONTA_RESTRITA:"].iter().any(|code| error.starts_with(code)) {
+        return Settled::Open;
+    }
+    let name = device_name.map(str::trim).filter(|n| !n.is_empty()).unwrap_or(serial);
+    let chip = db.get_chips(device_id).into_iter().next();
+    if error.starts_with("FREIO:") {
+        // Descanso de 30, 60 ou 120 min (ou até amanhã) gravado no banco; a fila confere de novo a cada
+        // 5 min e o aparelho volta sozinho quando ele acaba (o freio zera nessa hora).
+        match chip.as_ref().map(|c| db.start_chip_brake_rest(c.id)) {
+            Some(Ok(rest)) => {
+                let notice = brake_rest_notice(name, rest);
+                db.queue_add_log(campaign.company_id, "warning", "Disparador", &format!("Campanha \"{}\": {} ({}ª vez hoje). {}",
+                    campaign.name, notice.status, rest.count, error.trim_start_matches("FREIO:").trim()));
+                bench_device(campaign, app_handle, serial, rest.seconds.min(CHIP_WAIT_RECHECK_SECS), notice);
+            }
+            // Sem gravar o descanso, o aparelho tenta de novo em 1 min (o freio continua barrando o chip).
+            other => {
+                eprintln!("[DISPATCHER] Descanso do freio não gravado para o aparelho {}: {:?}", name, other.map(|r| r.err()));
+                bench_device(campaign, app_handle, serial, DEVICE_TRAVA_RETRY_SECS, device_trava_notice(name, "TRAVA: freio de falhas acionado"));
+            }
+        }
+        return Settled::Benched;
+    }
+    if error.starts_with("CONTA_RESTRITA:") {
+        // O chip precisa ficar marcado como banido (regravar é idempotente): sem a marca, o aparelho
+        // voltaria à fila numa conta restrita. Sem conseguir gravar, falha fechada: pausa a campanha.
+        let marked = match chip.as_ref() {
+            Some(c) => db.set_chip_restriction(c.id, "banido", "9999-12-31 23:59:59"),
+            None => Err("aparelho sem linha cadastrada".to_string()),
+        };
+        if let Err(e) = marked {
+            pause_campaign_with_reason(db, campaign, app_handle, &format!(
+                "CONTA_RESTRITA: o WhatsApp indica conta restrita ou banida e não foi possível marcar o chip como banido ({}); confira o aparelho antes de retomar", e), Some(name));
+            return Settled::Paused;
+        }
+        db.queue_add_log(campaign.company_id, "warning", "Disparador", &format!(
+            "Campanha \"{}\": aparelho {} fora da fila; o WhatsApp indica conta restrita ou banida (chip marcado como banido). A campanha segue com os outros aparelhos.",
+            campaign.name, name));
+        bench_device(campaign, app_handle, serial, CHIP_WAIT_RECHECK_SECS, chip_out_notice(name, "o WhatsApp indica conta restrita ou banida"));
+        return Settled::Benched;
+    }
+    match chip.filter(chip_out_of_queue) {
+        Some(c) => bench_device(campaign, app_handle, serial, CHIP_WAIT_RECHECK_SECS, chip_out_notice(name, &chip_block_reason(&c))),
+        None => {
+            let seconds = if error.starts_with(CHIP_CADASTRO) { DEVICE_SETUP_RETRY_SECS } else { DEVICE_TRAVA_RETRY_SECS };
+            bench_device(campaign, app_handle, serial, seconds, device_trava_notice(name, error))
+        }
+    }
+    Settled::Benched
+}
+
+/// Antes da vez na rede: aparelho com o chip banido ou restrito no cadastro, ou descansando pelo freio
+/// de falhas, sai da fila (a campanha segue). O fim do descanso zera o freio do chip e o aparelho volta
+/// sozinho; o chip banido só volta quando for liberado no cadastro. Devolve se o aparelho saiu.
+fn bench_before_send(db: &Database, campaign: &crate::db::Campaign, app_handle: &Option<AppHandle>, serial: &str, device_id: i32, device_name: &str) -> bool {
+    let Some(chip) = db.get_chips(device_id).into_iter().next() else { return false; };
+    if chip_out_of_queue(&chip) {
+        bench_device(campaign, app_handle, serial, CHIP_WAIT_RECHECK_SECS, chip_out_notice(device_name, &chip_block_reason(&chip)));
+        return true;
+    }
+    match db.chip_brake_rest(chip.id) {
+        Ok(Some(rest)) => {
+            bench_device(campaign, app_handle, serial, rest.seconds.min(CHIP_WAIT_RECHECK_SECS), brake_rest_notice(device_name, rest));
+            true
+        }
+        // Erro ao ler segue para o envio: o freio em `reserve_attempt` continua barrando o chip.
+        Ok(None) | Err(_) => false,
+    }
+}
+
+/// Freio de falhas: o aparelho descansa e volta sozinho, sem pausar a campanha.
+fn brake_rest_notice(device_name: &str, rest: crate::db::BrakeRest) -> WaitNotice {
+    let (until, label) = release_at(chrono::Local::now(), rest.seconds);
+    let status = if rest.count >= 4 {
+        format!("Aparelho {} descansando até amanhã pelo freio de falhas ({}ª vez hoje); volta sozinho amanhã", device_name, rest.count)
+    } else {
+        format!("Aparelho {} descansando {} min pelo freio de falhas; volta sozinho {}", device_name, rest.seconds.div_ceil(60), label)
+    };
+    WaitNotice { until: Some(until), ..WaitNotice::new(status, "chip_rest").on_device(device_name) }
+}
+
+/// Situação do chip no cadastro, para o aviso (nunca "chip pausado": a tela lê esse texto como o
+/// aviso do freio por respostas).
+fn chip_block_reason(chip: &crate::db::Chip) -> String {
+    match chip.status.as_str() {
+        "banido" => "chip banido no cadastro".to_string(),
+        s if s.starts_with("restrito") => "chip restrito no cadastro".to_string(),
+        "pausado" => "chip em pausa no cadastro".to_string(),
+        "livre" => "chip com restrição no cadastro".to_string(),
+        s => format!("chip indisponível no cadastro ({})", s),
+    }
+}
+
+/// Chip banido ou restrito: só este aparelho sai da fila e volta quando o chip for liberado.
+fn chip_out_notice(device_name: &str, reason: &str) -> WaitNotice {
+    WaitNotice::new(format!(
+        "Aparelho {} fora da fila: {}. Os outros aparelhos continuam; ele volta sozinho quando o chip for liberado na tela Aparelhos.",
+        device_name, reason), "device_unavailable").on_device(device_name)
+}
+
+/// Trava do aparelho que não é do chip: ele tenta de novo em 1 min; o contato continua pendente.
+fn device_trava_notice(device_name: &str, error: &str) -> WaitNotice {
+    let reason = error.trim_start_matches("TRAVA:").trim().trim_end_matches('.');
+    WaitNotice::new(format!(
+        "Aparelho temporariamente indisponível: {}. Tentando outro aparelho; o contato continua pendente.", reason),
+        "device_unavailable").on_device(device_name)
+}
+
 /// Acorda o worker sem esperar o ciclo de polling (clique em iniciar/retomar campanha).
 static WORKER_WAKE: std::sync::LazyLock<tokio::sync::Notify> = std::sync::LazyLock::new(tokio::sync::Notify::new);
 
@@ -1573,18 +1772,9 @@ impl Dispatcher {
                         built.text
                     };
 
-                    // Sem prova confiável de conversa anterior, tratar o contato como novo.
-                    if contains_link(&message_to_send) {
-                        pause_campaign_with_reason(&db_arc, &campaign, &app_handle, "Remova links da primeira mensagem para contatos novos.", None);
+                    // Link para contato novo ou mais partes que o teto: pausa, alguém precisa mudar o texto.
+                    if pause_for_message(&db_arc, &campaign, &app_handle, &message_to_send) {
                         return;
-                    }
-
-                    // Mensagem com mais partes que o teto nunca cabe numa janela: pausa em vez de repetir sem fim.
-                    if let Ok((hourly, daily)) = db_arc.network_limits() {
-                        if let Some(reason) = parts_over_network_limit(AdbManager::split_human_parts(&message_to_send).len(), hourly, daily) {
-                            pause_campaign_with_reason(&db_arc, &campaign, &app_handle, &reason, None);
-                            return;
-                        }
                     }
 
                     let db2 = db_arc.clone();
@@ -1592,13 +1782,7 @@ impl Dispatcher {
                         Ok(v) => v,
                         Err(_) => return,
                     };
-                    let online_devices: Vec<_> = active_devices.into_iter().filter(|d| {
-                        let serial = d.current_adb_address.as_deref().filter(|a| !a.trim().is_empty()).unwrap_or(&d.serial);
-                        let cooling_down = DEVICE_UNAVAILABLE_UNTIL.lock().map(|m| m.get(serial).map(|t| *t > Instant::now()).unwrap_or(false)).unwrap_or(true);
-                        !cooling_down && d.status == "online" && campaign.device_ids.iter().any(|id| {
-                            d.esfera_device_id.as_deref() == Some(id.as_str()) || d.serial == *id
-                        })
-                    }).collect();
+                    let online_devices = devices_ready_for(&campaign, active_devices);
 
                     let preparation_ms = preparation_started.elapsed().as_millis();
                     let send_started = Instant::now();
@@ -1693,6 +1877,12 @@ impl Dispatcher {
                                 Err(e) => { eprintln!("[DISPATCHER REDE] {}", e); sleep(Duration::from_secs(10)).await; return; }
                             }
                         }
+                        // Chip banido ou restrito no cadastro, ou descansando pelo freio de falhas: só este
+                        // aparelho sai da fila, sem pegar a vez na rede; a campanha segue com os outros.
+                        if bench_before_send(&db_arc, &campaign, &app_handle, &serial, device_id, &target_device.name) {
+                            sleep(Duration::from_secs(1)).await;
+                            return;
+                        }
 
                         // Portão: dedicado ao aparelho com rota isolada verificada; compartilhado
                         // e conservador para quem está em modo direto (comportamento antigo).
@@ -1783,7 +1973,7 @@ impl Dispatcher {
                             }
                             let chips = db_last.get_chips(device_id);
                             if chips.len() != 1 {
-                                return Err("TRAVA: Cadastre exatamente um chip no aparelho para aplicar os limites de envio.".into());
+                                return Err(format!("{} no aparelho para aplicar os limites de envio.", CHIP_CADASTRO));
                             }
                             let chip = &chips[0];
                             // Descanso do chip não é cumprido aqui, com o portão pego: o contato volta depois.
@@ -1801,7 +1991,7 @@ impl Dispatcher {
                                 .map_err(|e| if e.starts_with("Limite do chip atingido") {
                                     chip_limit_error(db_last.chip_limit_wait_seconds(chip).unwrap_or(60).max(1))
                                 } else {
-                                    format!("TRAVA: {}", e)
+                                    reserve_refusal(e)
                                 })?;
                             if let Err(e) = db_last.reserve_network_extra(attempt, parts.len()) {
                                 let _ = db_last.finish_chip_attempt(attempt, false);
@@ -1835,13 +2025,13 @@ impl Dispatcher {
                                 let seconds = (base_delay_ms as u64 * 2 + 999) / 1000;
                                 if let Err(e) = db_last.extend_chip_cooldown(chip.id, seconds) {
                                     let _ = db_last.update_contact_status(contact_id_for_safety, "partial");
-                                    return Err(format!("TRAVA: Falha ao registrar ritmo reduzido: {}", e));
+                                    return Err(format!("{} ritmo reduzido: {}", REGISTRO_FALHOU, e));
                                 }
                             }
                             if let Err(e) = db_last.finish_chip_attempt(attempt, result.is_ok()) {
                                 // A mensagem pode ter saído: não deixe este contato elegível para reenvio.
                                 let _ = db_last.update_contact_status(contact_id_for_safety, "partial");
-                                return Err(format!("TRAVA: Falha ao registrar tentativa; contato enviado para revisão: {}", e));
+                                return Err(format!("{} tentativa; contato enviado para revisão: {}", REGISTRO_FALHOU, e));
                             }
                             result
                         }).await;
@@ -1879,11 +2069,6 @@ impl Dispatcher {
                             sleep(Duration::from_secs(1)).await;
                             return;
                         }
-                        // Mensagem maior que o teto: pausa com o motivo, em vez de tentar sem fim.
-                        if let Some(reason) = error.strip_prefix("PARTES:") {
-                            pause_campaign_with_reason(&db_arc, &campaign, &app_handle, reason.trim(), attempt_device.as_deref());
-                            return;
-                        }
                         if error.starts_with("REDE:") {
                             if let Ok(mut limited) = NETWORK_LIMITED_CAMPAIGNS.lock() { limited.insert(campaign.id); }
                             let reason = error.trim_start_matches("REDE: ");
@@ -1905,9 +2090,15 @@ impl Dispatcher {
                             }
                             return;
                         }
-                        if error.starts_with("TRAVA:") || error.starts_with("CONTA_RESTRITA:") {
-                            pause_campaign_with_reason(&db_arc, &campaign, &app_handle, error, attempt_device.as_deref());
-                            return;
+                        // Mensagem maior que o teto ou falha ao gravar depois do envio: pausa com o motivo.
+                        // Freio de falhas, chip banido ou restrito e trava do aparelho: só ele sai da fila.
+                        match settle_send_error(&db_arc, &campaign, &app_handle, &send_serial, send_device_id, attempt_device.as_deref(), error) {
+                            Settled::Paused => return,
+                            Settled::Benched => {
+                                sleep(Duration::from_secs(1)).await;
+                                return;
+                            }
+                            Settled::Open => {}
                         }
                     }
                     // Envio parcial/incerto: grava "partial" AGORA (antes da pausa), para nunca reenviar.
@@ -1934,8 +2125,7 @@ impl Dispatcher {
                         let contact_id = next_contact.id;
                         let persisted = spawn_blocking(move || db3.complete_send_now(&phone3, cid, contact_id)).await;
                         if !matches!(persisted, Ok(Ok(()))) {
-                            let _ = db_arc.update_contact_status(contact_id, "partial");
-                            pause_campaign_with_reason(&db_arc, &campaign, &app_handle, "Falha ao registrar envio; contato requer revisão.", attempt_device.as_deref());
+                            pause_unrecorded_send(&db_arc, &campaign, &app_handle, contact_id, attempt_device.as_deref());
                             return;
                         }
                         // Texto exato que saiu, para o relatório de enviados (falha aqui não afeta o envio).
@@ -3137,5 +3327,326 @@ mod rede_tests {
         let error = send_manual_message(db.clone(), device.clone(), "usb-manual".into(), "75988052539".into(), vec!["Oi".into()]).await.unwrap_err();
         assert_eq!(error, "Aparelho ocupado. Tente novamente.");
         drop(installing);
+    }
+}
+
+/// Pedido do dono (18/11): a campanha não precisa mais ser retomada à mão. Freio de falhas, chip
+/// banido ou restrito e trava do aparelho tiram só o aparelho da fila; continuam pausando apenas
+/// os casos que pedem alguém mudar o texto ou o banco.
+#[cfg(test)]
+mod retomada_automatica_tests {
+    use super::*;
+    use crate::db::{BrakeRest, Campaign, Device};
+
+    fn banco(nome: &str) -> (std::path::PathBuf, Database) {
+        let path = std::env::temp_dir().join(format!("esfera_{}_{}.db", nome, std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
+        (path, db)
+    }
+
+    /// Aparelho online da empresa 1. Serial único por teste: a fila de aparelhos é global.
+    fn aparelho(db: &Database, serial: &str, nome: &str) -> Device {
+        db.pooled_conn().unwrap().execute("INSERT INTO ESF_Device(AdbDeviceId,DeviceName,CompanyId,Status) VALUES(?1,?2,1,'online')", rusqlite::params![serial, nome]).unwrap();
+        db.get_all_devices().into_iter().find(|d| d.serial == serial).unwrap()
+    }
+
+    /// Campanha rodando com um contato pendente. Id único por teste: o último aviso fica por campanha.
+    fn campanha_rodando(db: &Database, id: i32, aparelhos: &[&str]) -> Campaign {
+        db.pooled_conn().unwrap().execute("INSERT INTO ESF_Campaign(CampaignId,CampaignName,CompanyId,Status,SelectedDevices) VALUES(?1,?2,1,'running',?3)",
+            rusqlite::params![id, format!("Teste {}", id), serde_json::to_string(aparelhos).unwrap()]).unwrap();
+        db.import_contacts(id, vec![("Fulano".into(), "75988052539".into())]).unwrap();
+        db.get_running_campaigns().unwrap().into_iter().find(|c| c.id == id).unwrap()
+    }
+
+    /// (status, motivo da pausa) da campanha no banco.
+    fn situacao(db: &Database, campanha: i32) -> (String, Option<String>) {
+        db.pooled_conn().unwrap().query_row("SELECT Status,nullif(PauseReason,'') FROM ESF_Campaign WHERE CampaignId=?1", [campanha], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+    }
+
+    /// (status, falhas contadas) do contato da campanha.
+    fn contato(db: &Database, campanha: i32) -> (String, i64) {
+        db.pooled_conn().unwrap().query_row("SELECT Status,RetryCount FROM ESF_Contact WHERE CampaignId=?1 AND ExcluidoEm IS NULL", [campanha], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+    }
+
+    /// Segundos até o aparelho voltar para a fila (None = está na fila).
+    fn fora_da_fila(serial: &str) -> Option<u64> {
+        DEVICE_UNAVAILABLE_UNTIL.lock().unwrap().get(serial).and_then(|t| t.checked_duration_since(Instant::now())).map(|d| d.as_secs())
+    }
+
+    /// Fim da espera na memória da fila (o prazo gravado no banco continua valendo).
+    fn passou_a_espera(serial: &str) {
+        mark_device_unavailable(serial, 0);
+    }
+
+    /// Último aviso de espera enviado à tela para a campanha.
+    fn aviso(campanha: i32) -> WaitNotice {
+        LAST_NETWORK_WARNING.lock().unwrap().get(&campanha).cloned().expect("aviso para a tela")
+    }
+
+    /// 20 tentativas com 5 falhas (25%): o freio de falhas (acima de 15%) aciona.
+    fn freio_acionado(db: &Database, chip: i32) {
+        for i in 0..20 {
+            db.pooled_conn().unwrap().execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Outcome,CreatedAt) VALUES(?1,1,1,?2,?3,datetime('now','-2 days'))",
+                rusqlite::params![chip, format!("1195{:06}", i), if i < 5 { "falhou" } else { "enviado" }]).unwrap();
+        }
+    }
+
+    fn prontos(campaign: &Campaign, db: &Database) -> Vec<String> {
+        devices_ready_for(campaign, db.get_devices(1)).into_iter().map(|d| d.serial).collect()
+    }
+
+    #[test]
+    fn freio_de_falhas_vira_descanso_e_a_campanha_segue() {
+        let (_, db) = banco("retomada_freio");
+        let a = aparelho(&db, "usb-retomada-freio", "Celular Freio");
+        let campaign = campanha_rodando(&db, 9101, &["usb-retomada-freio"]);
+        let chip = db.get_chips(a.id).remove(0);
+        freio_acionado(&db, chip.id);
+        // A reserva da tentativa (dentro do envio) recusa pelo freio: vira FREIO, não TRAVA.
+        let error = reserve_refusal(db.reserve_chip_attempt(&chip, 1, campaign.id, "75988052539", false).unwrap_err());
+        assert!(error.starts_with("FREIO: Freio automático"), "{}", error);
+        assert_eq!(settle_send_error(&db, &campaign, &None, &a.serial, a.id, Some(&a.name), &error), Settled::Benched);
+        // A campanha não pausa e o contato continua pendente, sem contar falha.
+        assert_eq!(situacao(&db, campaign.id), ("running".to_string(), None));
+        assert_eq!(contato(&db, campaign.id), ("pending".to_string(), 0));
+        // 1ª vez do dia: 30 min de descanso gravados no banco; o aparelho sai da fila na hora.
+        let rest = db.chip_brake_rest(chip.id).unwrap().expect("descanso gravado no banco");
+        assert_eq!(rest.count, 1);
+        assert!((29 * 60..=30 * 60).contains(&rest.seconds), "{:?}", rest);
+        assert!(fora_da_fila(&a.serial).is_some_and(|s| s + 5 >= CHIP_WAIT_RECHECK_SECS), "{:?}", fora_da_fila(&a.serial));
+        assert!(prontos(&campaign, &db).is_empty());
+        let notice = aviso(campaign.id);
+        assert_eq!((notice.kind, notice.device_name.as_deref()), ("chip_rest", Some("Celular Freio")));
+        assert!(notice.status.starts_with("Aparelho Celular Freio descansando 30 min pelo freio de falhas; volta sozinho "), "{}", notice.status);
+        // A fila confere de novo a cada 5 min: o descanso gravado mantém o aparelho fora até o fim.
+        passou_a_espera(&a.serial);
+        assert!(bench_before_send(&db, &campaign, &None, &a.serial, a.id, &a.name));
+        assert!(fora_da_fila(&a.serial).is_some());
+        assert_eq!(situacao(&db, campaign.id).0, "running");
+    }
+
+    #[test]
+    fn descansos_do_dia_escalam_e_o_freio_zera_sozinho_ao_fim_de_cada_um() {
+        let (_, db) = banco("retomada_escala");
+        let a = aparelho(&db, "usb-retomada-escala", "Celular Escala");
+        let campaign = campanha_rodando(&db, 9102, &["usb-retomada-escala"]);
+        let chip = db.get_chips(a.id).remove(0);
+        for (vez, texto) in [(1, "descansando 30 min"), (2, "descansando 60 min"), (3, "descansando 120 min"), (4, "descansando até amanhã")] {
+            freio_acionado(&db, chip.id);
+            let error = reserve_refusal(db.reserve_chip_attempt(&chip, 1, campaign.id, "75988052539", false).unwrap_err());
+            assert_eq!(settle_send_error(&db, &campaign, &None, &a.serial, a.id, Some(&a.name), &error), Settled::Benched, "{}ª vez", vez);
+            assert_eq!(db.chip_brake_rest(chip.id).unwrap().map(|r| r.count), Some(vez));
+            assert!(aviso(campaign.id).status.contains(texto), "{}ª vez: {}", vez, aviso(campaign.id).status);
+            assert!(prontos(&campaign, &db).is_empty());
+            // Fim do descanso: na conferência da fila o freio zera sozinho e o aparelho volta a enviar.
+            db.pooled_conn().unwrap().execute("UPDATE ESF_ChipBrakeRest SET UntilAt=datetime('now','-1 minute') WHERE ChipId=?1 AND Released=0", [chip.id]).unwrap();
+            passou_a_espera(&a.serial);
+            assert!(!bench_before_send(&db, &campaign, &None, &a.serial, a.id, &a.name), "{}ª vez: o aparelho volta sozinho", vez);
+            assert_eq!(prontos(&campaign, &db), vec![a.serial.clone()]);
+            let id = db.reserve_chip_attempt(&chip, 1, campaign.id, "75988052539", false).expect("freio zerado ao fim do descanso");
+            db.finish_chip_attempt(id, true).unwrap();
+            db.pooled_conn().unwrap().execute("DELETE FROM ESF_ChipCooldown", []).unwrap();
+        }
+        assert_eq!(situacao(&db, campaign.id), ("running".to_string(), None), "a campanha nunca pausou");
+    }
+
+    #[test]
+    fn chip_banido_sai_da_fila_e_a_campanha_segue_com_o_outro_aparelho() {
+        let (_, db) = banco("retomada_banido");
+        let a = aparelho(&db, "usb-retomada-ban-a", "Celular A");
+        let b = aparelho(&db, "usb-retomada-ban-b", "Celular B");
+        let campaign = campanha_rodando(&db, 9103, &["usb-retomada-ban-a", "usb-retomada-ban-b"]);
+        let chip_a = db.get_chips(a.id).remove(0);
+        // O WhatsApp do aparelho A mostrou conta restrita: o envio marca o chip como banido (como no laço).
+        db.set_chip_restriction(chip_a.id, "banido", "9999-12-31 23:59:59").unwrap();
+        let error = "CONTA_RESTRITA: WhatsApp indica conta restrita ou banida";
+        assert_eq!(settle_send_error(&db, &campaign, &None, &a.serial, a.id, Some(&a.name), error), Settled::Benched);
+        assert_eq!(situacao(&db, campaign.id), ("running".to_string(), None));
+        assert_eq!(contato(&db, campaign.id), ("pending".to_string(), 0));
+        let notice = aviso(campaign.id);
+        assert_eq!((notice.kind, notice.device_name.as_deref()), ("device_unavailable", Some("Celular A")));
+        assert!(notice.status.starts_with("Aparelho Celular A fora da fila: o WhatsApp indica conta restrita ou banida."), "{}", notice.status);
+        // A campanha segue só com o aparelho B.
+        assert_eq!(prontos(&campaign, &db), vec![b.serial.clone()]);
+        assert!(!bench_before_send(&db, &campaign, &None, &b.serial, b.id, &b.name));
+        // Banido não volta sozinho: a cada conferência da fila ele sai de novo.
+        passou_a_espera(&a.serial);
+        assert!(bench_before_send(&db, &campaign, &None, &a.serial, a.id, &a.name));
+        assert!(fora_da_fila(&a.serial).is_some_and(|s| s + 5 >= CHIP_WAIT_RECHECK_SECS));
+        assert!(aviso(campaign.id).status.starts_with("Aparelho Celular A fora da fila: chip banido no cadastro."), "{}", aviso(campaign.id).status);
+        assert_eq!(prontos(&campaign, &db), vec![b.serial.clone()]);
+        // Chip liberado na tela Aparelhos: na conferência seguinte o aparelho volta sozinho.
+        db.confirm_chip_release(chip_a.id).unwrap();
+        passou_a_espera(&a.serial);
+        assert!(!bench_before_send(&db, &campaign, &None, &a.serial, a.id, &a.name));
+        assert_eq!(prontos(&campaign, &db).len(), 2);
+        assert_eq!(situacao(&db, campaign.id).0, "running");
+    }
+
+    #[test]
+    fn conta_restrita_sem_conseguir_gravar_banido_pausa_a_campanha() {
+        let (_, db) = banco("retomada_banido_falha");
+        let a = aparelho(&db, "usb-retomada-ban-falha", "Celular F");
+        let campaign = campanha_rodando(&db, 9114, &["usb-retomada-ban-falha"]);
+        let chip = db.get_chips(a.id).remove(0);
+        // Banco recusa gravar o chip (ocupado/disco): sem a marca "banido" o aparelho voltaria à fila.
+        db.pooled_conn().unwrap().execute_batch("CREATE TRIGGER chip_travado BEFORE UPDATE ON ESF_Chip BEGIN SELECT RAISE(ABORT,'disco cheio'); END;").unwrap();
+        assert!(db.set_chip_restriction(chip.id, "banido", "9999-12-31 23:59:59").is_err());
+        let error = "CONTA_RESTRITA: WhatsApp indica conta restrita ou banida";
+        assert_eq!(settle_send_error(&db, &campaign, &None, &a.serial, a.id, Some(&a.name), error), Settled::Paused);
+        let (status, motivo) = situacao(&db, campaign.id);
+        assert_eq!(status, "paused");
+        assert!(motivo.as_deref().is_some_and(|m| m.contains("conta restrita") && m.contains("banido")), "{:?}", motivo);
+        assert_eq!(contato(&db, campaign.id), ("pending".to_string(), 0));
+        // Com a gravação funcionando, regravar "banido" é idempotente e só o aparelho sai.
+        db.pooled_conn().unwrap().execute_batch("DROP TRIGGER chip_travado;").unwrap();
+        db.set_campaign_status(campaign.id, "running").unwrap();
+        assert_eq!(settle_send_error(&db, &campaign, &None, &a.serial, a.id, Some(&a.name), error), Settled::Benched);
+        assert_eq!(db.get_chips(a.id)[0].status, "banido");
+        assert_eq!(situacao(&db, campaign.id).0, "running");
+    }
+
+    #[test]
+    fn trava_que_so_o_operador_corrige_espera_10_min() {
+        let (_, db) = banco("retomada_cadastro");
+        let a = aparelho(&db, "usb-retomada-cadastro", "Celular C");
+        let campaign = campanha_rodando(&db, 9115, &["usb-retomada-cadastro"]);
+        let error = format!("{} no aparelho para aplicar os limites de envio.", CHIP_CADASTRO);
+        assert_eq!(settle_send_error(&db, &campaign, &None, &a.serial, a.id, Some(&a.name), &error), Settled::Benched);
+        assert!(fora_da_fila(&a.serial).is_some_and(|s| s <= DEVICE_SETUP_RETRY_SECS && s + 5 >= DEVICE_SETUP_RETRY_SECS), "{:?}", fora_da_fila(&a.serial));
+        assert_eq!(situacao(&db, campaign.id).0, "running");
+    }
+
+    #[test]
+    fn chip_restrito_sai_da_fila_ate_ser_liberado() {
+        let (_, db) = banco("retomada_restrito");
+        let a = aparelho(&db, "usb-retomada-restrito", "Celular R");
+        let campaign = campanha_rodando(&db, 9104, &["usb-retomada-restrito"]);
+        let chip = db.get_chips(a.id).remove(0);
+        // Restrito por 24 h na tela Aparelhos entre a conferência da fila e o envio: a reserva recusa (TRAVA).
+        db.set_chip_restriction(chip.id, "restrito_24h", "1 day").unwrap();
+        let restrito = db.get_chips(a.id).remove(0);
+        let error = reserve_refusal(db.reserve_chip_attempt(&restrito, 1, campaign.id, "75988052539", false).unwrap_err());
+        assert!(error.starts_with("TRAVA: Chip restrito"), "{}", error);
+        assert_eq!(settle_send_error(&db, &campaign, &None, &a.serial, a.id, Some(&a.name), &error), Settled::Benched);
+        assert_eq!(situacao(&db, campaign.id), ("running".to_string(), None));
+        assert!(fora_da_fila(&a.serial).is_some_and(|s| s + 5 >= CHIP_WAIT_RECHECK_SECS));
+        assert!(aviso(campaign.id).status.starts_with("Aparelho Celular R fora da fila: chip restrito no cadastro."), "{}", aviso(campaign.id).status);
+        passou_a_espera(&a.serial);
+        assert!(bench_before_send(&db, &campaign, &None, &a.serial, a.id, &a.name), "continua fora enquanto restrito");
+        db.confirm_chip_release(chip.id).unwrap();
+        passou_a_espera(&a.serial);
+        assert!(!bench_before_send(&db, &campaign, &None, &a.serial, a.id, &a.name));
+        assert_eq!(prontos(&campaign, &db), vec![a.serial.clone()]);
+    }
+
+    #[test]
+    fn sem_aparelho_livre_a_campanha_fica_rodando_esperando() {
+        let (_, db) = banco("retomada_sem_aparelho");
+        let a = aparelho(&db, "usb-retomada-unico", "Celular Único");
+        let campaign = campanha_rodando(&db, 9105, &["usb-retomada-unico"]);
+        // Trava do aparelho que não é do chip (respostas não lidas): só ele sai da fila, por um minuto.
+        let trava = "TRAVA: Não foi possível ler ou registrar as respostas do aparelho; verifique a conexão e o banco.";
+        assert_eq!(settle_send_error(&db, &campaign, &None, &a.serial, a.id, Some(&a.name), trava), Settled::Benched);
+        assert!(fora_da_fila(&a.serial).is_some_and(|s| s <= DEVICE_TRAVA_RETRY_SECS && s + 5 >= DEVICE_TRAVA_RETRY_SECS), "{:?}", fora_da_fila(&a.serial));
+        assert!(aviso(campaign.id).status.starts_with("Aparelho temporariamente indisponível: Não foi possível ler ou registrar as respostas do aparelho"), "{}", aviso(campaign.id).status);
+        // Nenhum aparelho livre: a campanha continua rodando, com o contato pendente esperando.
+        assert!(prontos(&campaign, &db).is_empty());
+        assert!(db.get_running_campaigns().unwrap().iter().any(|c| c.id == campaign.id));
+        assert_eq!(situacao(&db, campaign.id), ("running".to_string(), None));
+        assert_eq!(contato(&db, campaign.id), ("pending".to_string(), 0));
+        assert_eq!(db.try_get_next_pending_contact(campaign.id).unwrap().map(|c| c.phone), Some("75988052539".to_string()));
+        // A espera acaba e o aparelho volta sozinho, sem ninguém retomar.
+        passou_a_espera(&a.serial);
+        assert!(!bench_before_send(&db, &campaign, &None, &a.serial, a.id, &a.name));
+        assert_eq!(prontos(&campaign, &db), vec![a.serial.clone()]);
+    }
+
+    #[test]
+    fn link_partes_e_falha_ao_registrar_continuam_pausando() {
+        let (_, db) = banco("retomada_pausas");
+        let a = aparelho(&db, "usb-retomada-pausas", "Celular P");
+        let ids = ["usb-retomada-pausas"];
+        // Link na 1ª mensagem para contato novo.
+        let campaign = campanha_rodando(&db, 9106, &ids);
+        assert!(pause_for_message(&db, &campaign, &None, "Olá\n\nAcesse www.exemplo.com.br\n\nPara sair, responda SAIR"));
+        assert_eq!(situacao(&db, campaign.id), ("paused".to_string(), Some("Remova links da primeira mensagem para contatos novos.".to_string())));
+        // Mais partes que o teto da rede: pausa ao montar a mensagem e também na hora do envio (PARTES).
+        db.set_network_limits(2, 10).unwrap();
+        let campaign = campanha_rodando(&db, 9107, &ids);
+        assert!(pause_for_message(&db, &campaign, &None, "Olá\n\nCorpo\n\nPara sair, responda SAIR"));
+        assert!(situacao(&db, campaign.id).1.unwrap().starts_with("A mensagem tem 3 partes"));
+        let campaign = campanha_rodando(&db, 9108, &ids);
+        let partes = format!("PARTES: {}", parts_over_network_limit(3, 2, 10).unwrap());
+        assert_eq!(settle_send_error(&db, &campaign, &None, &a.serial, a.id, Some(&a.name), &partes), Settled::Paused);
+        let (status, motivo) = situacao(&db, campaign.id);
+        assert_eq!(status, "paused");
+        assert!(motivo.as_deref().is_some_and(|m| m.starts_with("A mensagem tem 3 partes") && m.ends_with("(aparelho Celular P)")), "{:?}", motivo);
+        // Falha ao gravar a tentativa ou o ritmo depois do envio: o banco precisa de revisão.
+        for (id, erro) in [(9109, format!("{} tentativa; contato enviado para revisão: disk I/O error", REGISTRO_FALHOU)),
+                           (9110, format!("{} ritmo reduzido: disk I/O error", REGISTRO_FALHOU))] {
+            let campaign = campanha_rodando(&db, id, &ids);
+            assert_eq!(settle_send_error(&db, &campaign, &None, &a.serial, a.id, Some(&a.name), &erro), Settled::Paused, "{}", erro);
+            assert_eq!(situacao(&db, campaign.id).0, "paused", "{}", erro);
+        }
+        // Falha ao registrar o envio: contato para revisão (nunca reenvia) e campanha pausada.
+        let campaign = campanha_rodando(&db, 9111, &ids);
+        let contato_id = db.try_get_next_pending_contact(campaign.id).unwrap().unwrap().id;
+        pause_unrecorded_send(&db, &campaign, &None, contato_id, Some("Celular P"));
+        assert_eq!(situacao(&db, campaign.id), ("paused".to_string(), Some("Falha ao registrar envio; contato requer revisão. (aparelho Celular P)".to_string())));
+        assert_eq!(contato(&db, campaign.id).0, "partial");
+        // Essas pausas não tiram o aparelho da fila.
+        assert_eq!(fora_da_fila(&a.serial), None);
+    }
+
+    #[test]
+    fn pausadas_antes_desta_versao_e_pausa_manual_nao_voltam_sozinhas() {
+        let (path, db) = banco("retomada_ja_pausadas");
+        let a = aparelho(&db, "usb-retomada-ja-pausadas", "Celular M");
+        let ids = ["usb-retomada-ja-pausadas"];
+        // Pausada pelo sistema na versão anterior (o freio virava TRAVA e pausava).
+        let antiga = campanha_rodando(&db, 9112, &ids);
+        assert!(db.pause_campaign_auto(antiga.id, "TRAVA: Freio automático: nas últimas 20 tentativas, 5 falhas e 0 pedidos de SAIR. (aparelho Celular M)").unwrap());
+        // Pausada pelo operador.
+        let manual = campanha_rodando(&db, 9113, &ids);
+        db.set_campaign_status(manual.id, "paused").unwrap();
+        // O aparelho descansa pelo freio, o descanso acaba e o freio zera: nada disso mexe nas pausadas.
+        let chip = db.get_chips(a.id).remove(0);
+        freio_acionado(&db, chip.id);
+        let error = reserve_refusal(db.reserve_chip_attempt(&chip, 1, antiga.id, "75988052539", false).unwrap_err());
+        assert_eq!(settle_send_error(&db, &antiga, &None, &a.serial, a.id, Some(&a.name), &error), Settled::Benched);
+        db.pooled_conn().unwrap().execute("UPDATE ESF_ChipBrakeRest SET UntilAt=datetime('now','-1 minute')", []).unwrap();
+        passou_a_espera(&a.serial);
+        assert!(!bench_before_send(&db, &manual, &None, &a.serial, a.id, &a.name));
+        // Nem depois de reiniciar o app (a versão nova lendo o banco de antes).
+        drop(db);
+        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
+        assert!(db.get_running_campaigns().unwrap().iter().all(|c| c.id != antiga.id && c.id != manual.id));
+        let (status, motivo) = situacao(&db, antiga.id);
+        assert_eq!(status, "paused");
+        assert!(motivo.unwrap().starts_with("TRAVA: Freio automático"), "o motivo antigo fica para o operador ver");
+        assert_eq!(situacao(&db, manual.id), ("paused".to_string(), None));
+    }
+
+    #[test]
+    fn avisos_dizem_o_tempo_e_que_o_aparelho_volta_sozinho() {
+        let n = brake_rest_notice("Celular 2", BrakeRest { count: 2, seconds: 3600 });
+        assert_eq!((n.kind, n.device_name.as_deref()), ("chip_rest", Some("Celular 2")));
+        assert!(n.status.starts_with("Aparelho Celular 2 descansando 60 min pelo freio de falhas; volta sozinho "), "{}", n.status);
+        assert!(n.until.is_some());
+        let n = brake_rest_notice("Celular 2", BrakeRest { count: 4, seconds: 5 * 3600 });
+        assert_eq!(n.status, "Aparelho Celular 2 descansando até amanhã pelo freio de falhas (4ª vez hoje); volta sozinho amanhã");
+        let chip = |status: &str| crate::db::Chip { id: 1, device_id: 1, phone_number: String::new(), chip_name: String::new(), status: status.into(), restricted_until: None, created_at: String::new() };
+        let n = chip_out_notice("Celular 3", &chip_block_reason(&chip("banido")));
+        assert_eq!((n.kind, n.device_name.as_deref()), ("device_unavailable", Some("Celular 3")));
+        assert!(n.status.starts_with("Aparelho Celular 3 fora da fila: chip banido no cadastro. Os outros aparelhos continuam"), "{}", n.status);
+        assert!(chip_block_reason(&chip("restrito_7d")).starts_with("chip restrito"));
+        // A tela classifica o aviso pelo texto: "chip pausado" é o do freio por respostas e não pode aparecer aqui.
+        assert!(!chip_out_notice("Celular 3", &chip_block_reason(&chip("pausado"))).status.to_lowercase().contains("chip pausado"));
+        let n = device_trava_notice("Celular 4", "TRAVA: Cadastre exatamente um chip no aparelho para aplicar os limites de envio.");
+        assert_eq!(n.kind, "device_unavailable");
+        assert!(n.status.starts_with("Aparelho temporariamente indisponível: Cadastre exatamente um chip"), "{}", n.status);
+        assert!(reserve_refusal("Chip restrito ou indisponível. Verifique o aparelho antes de retomar.".into()).starts_with("TRAVA: "));
     }
 }
