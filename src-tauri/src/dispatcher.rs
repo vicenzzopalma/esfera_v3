@@ -75,6 +75,10 @@ const CHIP_WAIT_RECHECK_SECS: u64 = 300;
 /// ele sai da fila por este tempo e tenta de novo; a campanha não pausa.
 const DEVICE_TRAVA_RETRY_SECS: u64 = 60;
 
+/// Trava que só o operador corrige (linha do aparelho no cadastro): tenta de novo a cada 10 min.
+const DEVICE_SETUP_RETRY_SECS: u64 = 600;
+const CHIP_CADASTRO: &str = "TRAVA: Cadastre exatamente um chip";
+
 /// Falha ao gravar depois que a mensagem pode ter saído: o banco precisa de revisão, então pausa a
 /// campanha, como a falha ao registrar o envio.
 const REGISTRO_FALHOU: &str = "TRAVA: Falha ao registrar";
@@ -1507,7 +1511,17 @@ fn settle_send_error(db: &Database, campaign: &crate::db::Campaign, app_handle: 
         return Settled::Benched;
     }
     if error.starts_with("CONTA_RESTRITA:") {
-        // O envio já marcou o chip como banido: ele fica fora até ser liberado no cadastro.
+        // O chip precisa ficar marcado como banido (regravar é idempotente): sem a marca, o aparelho
+        // voltaria à fila numa conta restrita. Sem conseguir gravar, falha fechada: pausa a campanha.
+        let marked = match chip.as_ref() {
+            Some(c) => db.set_chip_restriction(c.id, "banido", "9999-12-31 23:59:59"),
+            None => Err("aparelho sem linha cadastrada".to_string()),
+        };
+        if let Err(e) = marked {
+            pause_campaign_with_reason(db, campaign, app_handle, &format!(
+                "CONTA_RESTRITA: o WhatsApp indica conta restrita ou banida e não foi possível marcar o chip como banido ({}); confira o aparelho antes de retomar", e), Some(name));
+            return Settled::Paused;
+        }
         db.queue_add_log(campaign.company_id, "warning", "Disparador", &format!(
             "Campanha \"{}\": aparelho {} fora da fila; o WhatsApp indica conta restrita ou banida (chip marcado como banido). A campanha segue com os outros aparelhos.",
             campaign.name, name));
@@ -1516,7 +1530,10 @@ fn settle_send_error(db: &Database, campaign: &crate::db::Campaign, app_handle: 
     }
     match chip.filter(chip_out_of_queue) {
         Some(c) => bench_device(campaign, app_handle, serial, CHIP_WAIT_RECHECK_SECS, chip_out_notice(name, &chip_block_reason(&c))),
-        None => bench_device(campaign, app_handle, serial, DEVICE_TRAVA_RETRY_SECS, device_trava_notice(name, error)),
+        None => {
+            let seconds = if error.starts_with(CHIP_CADASTRO) { DEVICE_SETUP_RETRY_SECS } else { DEVICE_TRAVA_RETRY_SECS };
+            bench_device(campaign, app_handle, serial, seconds, device_trava_notice(name, error))
+        }
     }
     Settled::Benched
 }
@@ -1944,7 +1961,7 @@ impl Dispatcher {
                             }
                             let chips = db_last.get_chips(device_id);
                             if chips.len() != 1 {
-                                return Err("TRAVA: Cadastre exatamente um chip no aparelho para aplicar os limites de envio.".into());
+                                return Err(format!("{} no aparelho para aplicar os limites de envio.", CHIP_CADASTRO));
                             }
                             let chip = &chips[0];
                             // Descanso do chip não é cumprido aqui, com o portão pego: o contato volta depois.
@@ -3410,6 +3427,40 @@ mod retomada_automatica_tests {
         passou_a_espera(&a.serial);
         assert!(!bench_before_send(&db, &campaign, &None, &a.serial, a.id, &a.name));
         assert_eq!(prontos(&campaign, &db).len(), 2);
+        assert_eq!(situacao(&db, campaign.id).0, "running");
+    }
+
+    #[test]
+    fn conta_restrita_sem_conseguir_gravar_banido_pausa_a_campanha() {
+        let (_, db) = banco("retomada_banido_falha");
+        let a = aparelho(&db, "usb-retomada-ban-falha", "Celular F");
+        let campaign = campanha_rodando(&db, 9114, &["usb-retomada-ban-falha"]);
+        let chip = db.get_chips(a.id).remove(0);
+        // Banco recusa gravar o chip (ocupado/disco): sem a marca "banido" o aparelho voltaria à fila.
+        db.pooled_conn().unwrap().execute_batch("CREATE TRIGGER chip_travado BEFORE UPDATE ON ESF_Chip BEGIN SELECT RAISE(ABORT,'disco cheio'); END;").unwrap();
+        assert!(db.set_chip_restriction(chip.id, "banido", "9999-12-31 23:59:59").is_err());
+        let error = "CONTA_RESTRITA: WhatsApp indica conta restrita ou banida";
+        assert_eq!(settle_send_error(&db, &campaign, &None, &a.serial, a.id, Some(&a.name), error), Settled::Paused);
+        let (status, motivo) = situacao(&db, campaign.id);
+        assert_eq!(status, "paused");
+        assert!(motivo.as_deref().is_some_and(|m| m.contains("conta restrita") && m.contains("banido")), "{:?}", motivo);
+        assert_eq!(contato(&db, campaign.id), ("pending".to_string(), 0));
+        // Com a gravação funcionando, regravar "banido" é idempotente e só o aparelho sai.
+        db.pooled_conn().unwrap().execute_batch("DROP TRIGGER chip_travado;").unwrap();
+        db.set_campaign_status(campaign.id, "running").unwrap();
+        assert_eq!(settle_send_error(&db, &campaign, &None, &a.serial, a.id, Some(&a.name), error), Settled::Benched);
+        assert_eq!(db.get_chips(a.id)[0].status, "banido");
+        assert_eq!(situacao(&db, campaign.id).0, "running");
+    }
+
+    #[test]
+    fn trava_que_so_o_operador_corrige_espera_10_min() {
+        let (_, db) = banco("retomada_cadastro");
+        let a = aparelho(&db, "usb-retomada-cadastro", "Celular C");
+        let campaign = campanha_rodando(&db, 9115, &["usb-retomada-cadastro"]);
+        let error = format!("{} no aparelho para aplicar os limites de envio.", CHIP_CADASTRO);
+        assert_eq!(settle_send_error(&db, &campaign, &None, &a.serial, a.id, Some(&a.name), &error), Settled::Benched);
+        assert!(fora_da_fila(&a.serial).is_some_and(|s| s <= DEVICE_SETUP_RETRY_SECS && s + 5 >= DEVICE_SETUP_RETRY_SECS), "{:?}", fora_da_fila(&a.serial));
         assert_eq!(situacao(&db, campaign.id).0, "running");
     }
 

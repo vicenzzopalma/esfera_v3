@@ -3106,11 +3106,9 @@ impl Database {
     /// feitas daqui em diante. Sem isso, as 20 últimas nunca mudam (o freio barra tentativas
     /// novas) e o aparelho fica travado para sempre.
     pub fn reset_chip_brake(&self, chip_id: i32) -> Result<(), String> {
-        let conn = self.conn();
-        conn.execute(CHIP_BRAKE_RESET_SQL, params![chip_id]).map_err(|e| e.to_string())?;
-        // A revisão do operador também encerra o descanso do freio em curso; a vez do dia continua.
-        conn.execute("UPDATE ESF_ChipBrakeRest SET Released=1 WHERE ChipId=?1 AND Released=0", params![chip_id])
-            .map(|_| ()).map_err(|e| e.to_string())
+        // O descanso do freio em curso não acaba aqui (iniciar outra campanha não pode encurtá-lo): ele
+        // vale até o prazo, e o fim dele zera o freio de novo.
+        self.conn().execute(CHIP_BRAKE_RESET_SQL, params![chip_id]).map(|_| ()).map_err(|e| e.to_string())
     }
 
     /// Freio de falhas acionado: o aparelho descansa em vez de pausar a campanha. 30 min na 1ª vez do
@@ -6220,7 +6218,7 @@ mod freio_descanso_tests {
     }
 
     #[test]
-    fn descanso_vale_depois_de_reiniciar_e_retomar_encerra() {
+    fn descanso_vale_depois_de_reiniciar_e_de_iniciar_ou_retomar() {
         let (path, db) = banco("freio_reinicio");
         let t = local("2026-11-18 10:00:00");
         assert_eq!(db.start_chip_brake_rest_at(3, t).unwrap(), BrakeRest { count: 1, seconds: 30 * 60 });
@@ -6228,10 +6226,11 @@ mod freio_descanso_tests {
         // App reiniciado: o descanso continua e a vez do dia não se perde.
         let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
         assert_eq!(db.chip_brake_rest_at(3, t + chrono::TimeDelta::minutes(1)).unwrap(), Some(BrakeRest { count: 1, seconds: 29 * 60 }));
-        // Iniciar/Retomar (revisão do operador) zera o freio e também encerra o descanso; a vez do dia continua.
+        // Iniciar/Retomar (de qualquer campanha com o aparelho) zera o freio, mas o descanso vale até o prazo.
         db.reset_chip_brake(3).unwrap();
-        assert_eq!(db.chip_brake_rest_at(3, t + chrono::TimeDelta::minutes(2)).unwrap(), None);
-        assert_eq!(db.start_chip_brake_rest_at(3, t + chrono::TimeDelta::minutes(2)).unwrap(), BrakeRest { count: 2, seconds: 60 * 60 });
+        assert_eq!(db.chip_brake_rest_at(3, t + chrono::TimeDelta::minutes(2)).unwrap(), Some(BrakeRest { count: 1, seconds: 28 * 60 }));
+        assert_eq!(db.chip_brake_rest_at(3, t + chrono::TimeDelta::minutes(31)).unwrap(), None);
+        assert_eq!(db.start_chip_brake_rest_at(3, t + chrono::TimeDelta::minutes(31)).unwrap(), BrakeRest { count: 2, seconds: 60 * 60 });
     }
 
     #[test]
