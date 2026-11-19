@@ -3072,6 +3072,8 @@ impl Database {
         if chip.status != "livre" || chip.restricted_until.is_some() {
             return Err("Chip restrito ou indisponível. Verifique o aparelho antes de retomar.".into());
         }
+        // Descanso do freio já vencido: encerra e zera o freio aqui também (envio manual, campanha concluída).
+        let _ = self.chip_brake_rest_at(chip.id, now);
         let conn = self.conn();
         let (hour_limit, warm_limit, limit_wait) = chip_limit_at(&conn, chip, now)?;
         if limit_wait > 0 {
@@ -6230,6 +6232,21 @@ mod freio_descanso_tests {
         db.reset_chip_brake(3).unwrap();
         assert_eq!(db.chip_brake_rest_at(3, t + chrono::TimeDelta::minutes(2)).unwrap(), None);
         assert_eq!(db.start_chip_brake_rest_at(3, t + chrono::TimeDelta::minutes(2)).unwrap(), BrakeRest { count: 2, seconds: 60 * 60 });
+    }
+
+    #[test]
+    fn reserva_depois_do_descanso_ja_encontra_o_freio_zerado() {
+        let (_, db) = banco("freio_reserva_vencida");
+        let chip = Chip { id: 1, device_id: 1, phone_number: "".into(), chip_name: "".into(), status: "livre".into(), restricted_until: None, created_at: "2020-01-01 00:00:00".into() };
+        for i in 0..20 {
+            db.conn().execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Outcome,CreatedAt) VALUES(1,1,1,?1,?2,datetime('now','-2 days'))",
+                params![format!("1194{:06}", i), if i < 5 { "falhou" } else { "enviado" }]).unwrap();
+        }
+        assert!(db.reserve_manual_attempt(&chip, 1, "11999990000").unwrap_err().starts_with("Freio automático"));
+        // Descanso que já acabou sem nenhuma campanha conferir a fila (ex.: a campanha concluiu pelos outros
+        // aparelhos): a própria reserva encerra o descanso vencido e zera o freio, também no envio manual.
+        db.start_chip_brake_rest_at(1, chrono::Utc::now() - chrono::TimeDelta::minutes(31)).unwrap();
+        assert!(db.reserve_manual_attempt(&chip, 1, "11999990000").is_ok());
     }
 }
 
