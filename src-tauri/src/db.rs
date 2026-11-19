@@ -2944,7 +2944,10 @@ impl Database {
         self.record_wa_identity_at(device_id, package, user, phone, source, chrono::Utc::now())
     }
 
-    fn record_wa_identity_at(&self, device_id: i32, package: &str, user: u32, phone: &str, source: &str, now: chrono::DateTime<chrono::Utc>) -> Result<bool, String> {
+    /// Como `record_wa_identity`, com a hora da observação (a da notificação que mostrou o número).
+    /// Observação mais antiga que a identidade vigente (`SeenAt`) é ignorada com Ok(false): uma
+    /// notificação de antes da troca de chip, lida depois, não volta ao número antigo nem abre período.
+    pub fn record_wa_identity_at(&self, device_id: i32, package: &str, user: u32, phone: &str, source: &str, now: chrono::DateTime<chrono::Utc>) -> Result<bool, String> {
         let rank = |s: &str| WA_IDENTITY_SOURCES.iter().position(|known| *known == s);
         let new_rank = rank(source).ok_or_else(|| format!("Fonte desconhecida para o número do WhatsApp: '{}'.", source))?;
         let Some(phone) = Self::wa_identity_phone(phone) else { return Ok(false); };
@@ -2952,9 +2955,10 @@ impl Database {
         let conn = self.conn();
         Self::with_busy_retry(|| conn.execute_batch("BEGIN IMMEDIATE")).map_err(|e| e.to_string())?;
         let result = (|| -> rusqlite::Result<bool> {
-            let current: Option<(String, String)> = conn.query_row("SELECT Phone,Source FROM ESF_WaIdentity WHERE DeviceId=?1 AND Package=?2 AND User=?3",
-                params![device_id, package, user], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-            if let Some((old_phone, old_source)) = current {
+            let current: Option<(String, String, String)> = conn.query_row("SELECT Phone,Source,SeenAt FROM ESF_WaIdentity WHERE DeviceId=?1 AND Package=?2 AND User=?3",
+                params![device_id, package, user], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            if let Some((old_phone, old_source, seen_at)) = current {
+                if now < seen_at { return Ok(false); }
                 let old_rank = rank(&old_source).unwrap_or(0);
                 if new_rank < old_rank { return Ok(false); }
                 if old_phone == phone {
@@ -7330,6 +7334,20 @@ mod wa_identity_tests {
         db.conn().prepare("SELECT EventId,DeviceId,PhoneDigits,Text,Package,User,Kind FROM ESF_ReplyInbound ORDER BY EventId").unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))).unwrap()
             .map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn observacao_mais_antiga_que_a_vigente_e_ignorada() {
+        let db = temp_db("antiga");
+        assert!(db.record_wa_identity_at(22, "com.whatsapp.w4b", 0, "5547999200366", "notificacao", utc("2026-11-18 15:00:00")).unwrap());
+        // Notificação de antes da troca de chip lida depois: não volta ao número antigo.
+        assert!(!db.record_wa_identity_at(22, "com.whatsapp.w4b", 0, "5547999254497", "notificacao", utc("2026-11-18 10:00:00")).unwrap());
+        assert_eq!(db.wa_identity(22, "com.whatsapp.w4b", 0), id("554799200366", "notificacao"));
+        assert_eq!(periodos(&db, 22, "com.whatsapp.w4b", 0), vec![("554799200366".to_string(), "notificacao".to_string(), "2026-11-18 15:00:00".to_string(), None)]);
+        // Mesmo número com hora antiga também não recua o SeenAt.
+        assert!(!db.record_wa_identity_at(22, "com.whatsapp.w4b", 0, "5547999200366", "notificacao", utc("2026-11-18 09:00:00")).unwrap());
+        let seen: String = db.conn().query_row("SELECT SeenAt FROM ESF_WaIdentity WHERE DeviceId=22", [], |r| r.get(0)).unwrap();
+        assert_eq!(seen, "2026-11-18 15:00:00");
     }
 
     #[test]

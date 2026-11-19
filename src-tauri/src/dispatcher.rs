@@ -214,8 +214,18 @@ fn stable_device_serial(db: &Database, serial: &str, company: i32) -> String {
 }
 
 fn persist_device_batch(db: &Database, serial: &str, company: i32, lines: &str) -> Result<(), String> {
-    if !process_opt_out_jsonl(db, serial, company, lines, None) { return Err("Não foi possível registrar as respostas".into()); }
-    db.enqueue_device_batch(company, &stable_device_serial(db, serial, company), lines)
+    import_device_opt_out(db, serial, company, lines, "")
+}
+
+/// Registra o lote em leitura (`older`, o `.reading`) e o arquivo novo (`newer`, o `.jsonl`) e
+/// enfileira só o lote em leitura: o arquivo novo pode estar sendo escrito.
+fn import_device_opt_out(db: &Database, serial: &str, company: i32, older: &str, newer: &str) -> Result<(), String> {
+    // O lote antigo primeiro: as linhas seguem a ordem em que chegaram ao aparelho. As falhas
+    // continuam como antes: arquivo novo antes do lote, e o lote só é enfileirado se tudo gravou.
+    let older_saved = process_opt_out_jsonl(db, serial, company, older, None);
+    if !process_opt_out_jsonl(db, serial, company, newer, None) { return Err("Não foi possível registrar os pedidos de descadastro".into()); }
+    if !older_saved { return Err("Não foi possível registrar as respostas".into()); }
+    db.enqueue_device_batch(company, &stable_device_serial(db, serial, company), older)
 }
 
 fn flush_device_outbox_at(db: &Database, token: &str, endpoint: &str) -> bool {
@@ -238,8 +248,7 @@ fn read_device_opt_out(db: &Database, serial: &str, company_id: i32) -> Result<S
         "if [ ! -s /sdcard/esfera_optout.reading ] && [ -s /sdcard/esfera_optout.jsonl ]; then mv /sdcard/esfera_optout.jsonl /sdcard/esfera_optout.reading; fi; if [ -f /sdcard/esfera_optout.reading ]; then cat /sdcard/esfera_optout.reading; fi", 6)?;
     let newer = AdbManager::execute_shell(serial, "if [ -f /sdcard/esfera_optout.jsonl ]; then cat /sdcard/esfera_optout.jsonl; fi", 6)?;
     // O arquivo novo pode estar sendo escrito: ele ainda não é removido nem enfileirado.
-    if !process_opt_out_jsonl(db, serial, company_id, &newer, None) { return Err("Não foi possível registrar os pedidos de descadastro".into()); }
-    persist_device_batch(db, serial, company_id, &out)?;
+    import_device_opt_out(db, serial, company_id, &out, &newer)?;
     if !out.trim().is_empty() {
         let current = AdbManager::execute_shell(serial, "if [ -f /sdcard/esfera_optout.reading ]; then cat /sdcard/esfera_optout.reading; fi", 6)?;
         if current == out { AdbManager::execute_shell(serial, "rm -f /sdcard/esfera_optout.reading", 4)?; }
@@ -397,7 +406,10 @@ pub fn process_opt_out_jsonl(
         // WhatsApp do disparo). Falha aqui vai só para o log: não trava a importação nem o envio.
         let owner = field("self").and_then(owner_number_digits).filter(|_| AdbManager::WHATSAPP_PACKAGES.contains(&pkg));
         if let (Some(device_id), Some(owner)) = (device_id, owner) {
-            if let Err(e) = db.record_wa_identity(device_id, pkg, user, &owner, "notificacao") {
+            // Vale a hora da notificação (campo ts), não a da importação; sem ts, a de agora.
+            use chrono::TimeZone;
+            let seen = v.get("ts").and_then(|t| t.as_i64()).and_then(|ms| chrono::Utc.timestamp_millis_opt(ms).single()).unwrap_or_else(chrono::Utc::now);
+            if let Err(e) = db.record_wa_identity_at(device_id, pkg, user, &owner, "notificacao", seen) {
                 eprintln!("[RESPOSTAS] Número do {} (usuário {}) em {} não gravado: {}", pkg, user, serial, e);
             }
         }
@@ -2972,6 +2984,48 @@ mod rede_tests {
         assert_eq!(db.wa_identity(device.id, "com.whatsapp.w4b", 0), Some(("554799254497".to_string(), "notificacao".to_string())));
         assert_eq!(db.wa_identity(device.id, "com.whatsapp", 10), Some(("557588052539".to_string(), "notificacao".to_string())));
         assert_eq!(db.wa_identity(device.id, "com.whatsapp", 0), None, "self nulo ou LID não vira número");
+    }
+    fn aparelho_com_business(tag: &str) -> (Database, i32) {
+        let path = std::env::temp_dir().join(format!("esfera_identidade_{}_{}.db", tag, std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
+        db.pooled_conn().unwrap().execute("INSERT INTO ESF_Device(AdbDeviceId,DeviceName,CompanyId,EsferaDeviceId) VALUES('usb-troca','Teste',1,'ESF-TROCA')", []).unwrap();
+        let device = db.get_all_devices().into_iter().find(|d| d.serial == "usb-troca").unwrap();
+        (db, device.id)
+    }
+    /// Notificação do Business com o dono da conta `owner` na hora `ts` (ms).
+    fn linha_business(ts: i64, owner: &str) -> String {
+        format!(r#"{{"title":"Esfera 11999999999","text":"Oi","ts":{},"pkg":"com.whatsapp.w4b","user":0,"self":"{}@s.whatsapp.net","kind":"text"}}"#, ts, owner)
+    }
+    fn historico_business(db: &Database, device: i32) -> Vec<String> {
+        db.pooled_conn().unwrap().prepare("SELECT Phone FROM ESF_WaIdentityHistory WHERE DeviceId=?1 AND Package='com.whatsapp.w4b' AND User=0 ORDER BY rowid").unwrap()
+            .query_map([device], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    }
+    #[test]
+    fn identidade_segue_hora_da_notificacao_com_linhas_invertidas() {
+        let (db, device) = aparelho_com_business("invertidas");
+        // Chip trocado: a notificação nova (0366) chega antes da antiga (4497) na importação.
+        let lines = format!("{}
+{}
+", linha_business(1763485200000, "5547999200366"), linha_business(1763463600000, "5547999254497"));
+        assert!(process_opt_out_jsonl(&db, "usb-troca", 1, &lines, None));
+        assert_eq!(db.wa_identity(device, "com.whatsapp.w4b", 0), Some(("554799200366".to_string(), "notificacao".to_string())));
+        // A observação antiga não abre período no histórico.
+        assert_eq!(historico_business(&db, device), vec!["554799200366".to_string()]);
+    }
+    #[test]
+    fn importacao_le_o_lote_antigo_antes_do_arquivo_novo() {
+        let (db, device) = aparelho_com_business("ordem");
+        // `.reading` (antigo) com o 4497 e `.jsonl` (novo) com o 0366: fica o 0366.
+        let older = linha_business(1763463600000, "5547999254497");
+        let newer = linha_business(1763485200000, "5547999200366");
+        assert!(import_device_opt_out(&db, "usb-troca", 1, &older, &newer).is_ok());
+        assert_eq!(db.wa_identity(device, "com.whatsapp.w4b", 0), Some(("554799200366".to_string(), "notificacao".to_string())));
+        assert_eq!(historico_business(&db, device), vec!["554799254497".to_string(), "554799200366".to_string()]);
+        // O lote antigo de novo (`.reading` que não foi apagado) não regrava o número antigo.
+        assert!(import_device_opt_out(&db, "usb-troca", 1, &older, "").is_ok());
+        assert_eq!(db.wa_identity(device, "com.whatsapp.w4b", 0), Some(("554799200366".to_string(), "notificacao".to_string())));
+        assert_eq!(historico_business(&db, device).len(), 2);
     }
     #[test]
     fn intervalo_se_aplica_na_troca_de_aparelho() {
