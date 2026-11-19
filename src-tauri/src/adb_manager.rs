@@ -7812,7 +7812,7 @@ mod agent_apk_version_tests {
     use super::*;
     #[test]
     fn versao_esperada_vem_do_gradle_e_apk_tem_manifesto_valido() {
-        assert_eq!(expected_agent_version().unwrap(), 3);
+        assert_eq!(expected_agent_version().unwrap(), 4); // 1.0.3 (19/11): ouvinte lê WhatsApp e Business
         let file=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries/Esfera_Agent_ADB.apk");
         assert_eq!(apk_agent_version(&file).unwrap(), expected_agent_version().unwrap());
     }
