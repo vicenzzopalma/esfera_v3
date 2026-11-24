@@ -7,6 +7,7 @@
 mod adb_manager;
 mod adb_tcp;
 mod ai_engine;
+mod body_vars;
 pub mod checkin_server;
 mod commands;
 pub mod contact_backup;
