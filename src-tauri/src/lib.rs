@@ -232,6 +232,7 @@ pub fn run() {
             // Contatos
             get_campaign_contacts,
             import_campaign_contacts,
+            inspect_campaign_variables,
             get_campaign_sent_report,
             get_konfiansa_histories,
             // Números de disparo (Evolution + repasse, via hub)
