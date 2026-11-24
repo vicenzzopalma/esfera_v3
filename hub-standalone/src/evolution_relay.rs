@@ -1103,6 +1103,104 @@ pub async fn central_devedor(
     Ok(reply(StatusCode::OK, data))
 }
 
+// ---- Régua ao vivo: supressões por CNPJ/telefone (proxy para a Marcela) ----
+
+pub const REGUA_JANELA_MAX: i64 = 30;
+pub const REGUA_ITENS_MAX: usize = 500;
+pub const REGUA_TELEFONES_MAX: usize = 20;
+const MARCELA_URL_PADRAO: &str = "http://127.0.0.1:18791";
+
+/// Valida e normaliza o lote da régua: `janela_dias` 1..=30, `itens` 1..=500,
+/// cada item com `documento` e `telefones` (só dígitos). Erro em português, sem eco do conteúdo.
+pub fn regua_supressoes_validar(body: &Value) -> Result<Value, String> {
+    let janela = body.get("janela_dias").and_then(Value::as_i64)
+        .filter(|d| (1..=REGUA_JANELA_MAX).contains(d))
+        .ok_or_else(|| format!("janela_dias deve ser um inteiro entre 1 e {}.", REGUA_JANELA_MAX))?;
+    let itens = body.get("itens").and_then(Value::as_array)
+        .ok_or_else(|| "itens deve ser uma lista.".to_string())?;
+    if itens.is_empty() || itens.len() > REGUA_ITENS_MAX {
+        return Err(format!("itens deve ter entre 1 e {} entradas.", REGUA_ITENS_MAX));
+    }
+    let mut saida = Vec::with_capacity(itens.len());
+    for (i, item) in itens.iter().enumerate() {
+        let n = i + 1;
+        let documento = item.get("documento").and_then(Value::as_str).map(digits)
+            .filter(|d| !d.is_empty() && d.len() <= 20)
+            .ok_or_else(|| format!("item {}: documento ausente ou inválido.", n))?;
+        let tels = item.get("telefones").and_then(Value::as_array)
+            .filter(|t| !t.is_empty() && t.len() <= REGUA_TELEFONES_MAX)
+            .ok_or_else(|| format!("item {}: telefones deve ter entre 1 e {} números.", n, REGUA_TELEFONES_MAX))?;
+        let mut telefones = Vec::with_capacity(tels.len());
+        for t in tels {
+            let d = t.as_str().map(digits).filter(|d| (8..=15).contains(&d.len()))
+                .ok_or_else(|| format!("item {}: telefone inválido.", n))?;
+            telefones.push(Value::String(d));
+        }
+        saida.push(serde_json::json!({ "documento": documento, "telefones": telefones }));
+    }
+    Ok(serde_json::json!({ "janela_dias": janela, "itens": saida }))
+}
+
+/// Base da Marcela interna (sem barra final); padrão `http://127.0.0.1:18791`.
+pub fn regua_marcela_url(configurada: Option<String>) -> String {
+    configurada.unwrap_or_else(|| MARCELA_URL_PADRAO.to_string()).trim_end_matches('/').to_string()
+}
+
+/// POST /api/desktop/regua/supressoes — repassa o lote à Marcela (`/internal/esfera/supressoes`).
+/// Falha fechado: sem token 503, Marcela fora/recusando 502, fonte da Marcela com falha 503.
+pub async fn regua_supressoes(
+    State((db, _)): State<(Arc<Database>, u16)>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Response, Response> {
+    let url = regua_marcela_url(env_value("MARCELA_INTERNAL_URL"));
+    regua_supressoes_com(&db, &headers, body, url, env_value("MARCELA_TOKEN")).await
+}
+
+/// Núcleo do proxy com URL e token explícitos (testável sem mexer no ambiente do processo).
+/// O token nunca aparece em log nem em resposta.
+pub async fn regua_supressoes_com(
+    db: &Database,
+    headers: &HeaderMap,
+    body: Value,
+    base: String,
+    token: Option<String>,
+) -> Result<Response, Response> {
+    let (company_id, role) = authorize_manage(db, headers)?;
+    let lote = regua_supressoes_validar(&body).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    let token = token.ok_or_else(|| fail(StatusCode::SERVICE_UNAVAILABLE,
+        "Supressões da régua indisponíveis: MARCELA_TOKEN não configurado no hub."))?;
+    let qtd = lote["itens"].as_array().map(Vec::len).unwrap_or(0);
+    let client = http_client(20)?;
+    let resp = client.post(format!("{}/internal/esfera/supressoes", base))
+        .header("x-marcela-token", token)
+        .json(&lote)
+        .send().await
+        .map_err(|_| {
+            eprintln!("[REGUA] supressões: Marcela não respondeu (empresa {}, {} itens)", company_id, qtd);
+            fail(StatusCode::BAD_GATEWAY, "A Marcela não respondeu à consulta de supressões.")
+        })?;
+    let status = resp.status();
+    let data = resp.json::<Value>().await.unwrap_or(Value::Null);
+    println!("[REGUA] supressões: {} itens pedidos por empresa {} ({}) -> Marcela HTTP {}", qtd, company_id, role, status.as_u16());
+    regua_resposta_marcela(status, data)
+}
+
+/// Só 200 com `ok: true` passa. 503 da Marcela (fonte ilegível) e 200 sem `ok: true` viram 503;
+/// qualquer outro código vira 502. O texto de erro da Marcela não é repassado.
+fn regua_resposta_marcela(status: reqwest::StatusCode, data: Value) -> Result<Response, Response> {
+    let ok = data.get("ok").and_then(Value::as_bool) == Some(true);
+    match status.as_u16() {
+        200 if ok => Ok(reply(StatusCode::OK, data)),
+        200 | 503 => Err(fail(StatusCode::SERVICE_UNAVAILABLE,
+            "A Marcela não conseguiu confirmar as supressões (fonte indisponível): não dispare.")),
+        401 | 403 => Err(fail(StatusCode::BAD_GATEWAY,
+            "A Marcela recusou o acesso do hub (confira MARCELA_TOKEN).")),
+        code => Err(fail(StatusCode::BAD_GATEWAY,
+            format!("A Marcela recusou a consulta de supressões (HTTP {}).", code))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1819,5 +1917,174 @@ mod retorno_tests {
         for ruim in ["", "@g.us", "abc@g.us", "47999990101", "5501999991049", "1415555123456", "5547999990101@s.whatsapp.net"] {
             assert!(!retorno_destino_ok(ruim), "{}", ruim);
         }
+    }
+}
+
+#[cfg(test)]
+mod regua_tests {
+    use super::*;
+
+    // ---- Régua: supressões (proxy para a Marcela) ----
+
+    fn regua_item(doc: &str, tels: &[&str]) -> Value {
+        serde_json::json!({"documento": doc, "telefones": tels})
+    }
+
+    #[test]
+    fn regua_supressoes_validar_aceita_lote_e_normaliza_digitos() {
+        let body = serde_json::json!({"janela_dias": 7, "itens": [
+            regua_item("12.345.678/0001-90", &["+55 (11) 90000-0001", "5511900000002"]),
+        ]});
+        let v = regua_supressoes_validar(&body).unwrap();
+        assert_eq!(v, serde_json::json!({"janela_dias": 7, "itens": [
+            {"documento": "12345678000190", "telefones": ["5511900000001", "5511900000002"]}
+        ]}));
+        for dias in [1, 30] {
+            let b = serde_json::json!({"janela_dias": dias, "itens": [regua_item("12345678000190", &["5511900000001"])]});
+            assert!(regua_supressoes_validar(&b).is_ok(), "{}", dias);
+        }
+        let itens: Vec<Value> = (0..500).map(|_| regua_item("12345678000190", &["5511900000001"])).collect();
+        assert!(regua_supressoes_validar(&serde_json::json!({"janela_dias": 7, "itens": itens})).is_ok());
+    }
+
+    #[test]
+    fn regua_supressoes_validar_rejeita_limites_e_itens_incompletos() {
+        let ok_item = regua_item("12345678000190", &["5511900000001"]);
+        let muitos: Vec<Value> = (0..501).map(|_| ok_item.clone()).collect();
+        let casos = vec![
+            serde_json::json!({"janela_dias": 7, "itens": []}),
+            serde_json::json!({"janela_dias": 7, "itens": muitos}),
+            serde_json::json!({"janela_dias": 7}),
+            serde_json::json!({"janela_dias": 0, "itens": [ok_item.clone()]}),
+            serde_json::json!({"janela_dias": 31, "itens": [ok_item.clone()]}),
+            serde_json::json!({"janela_dias": -1, "itens": [ok_item.clone()]}),
+            serde_json::json!({"janela_dias": 7.5, "itens": [ok_item.clone()]}),
+            serde_json::json!({"janela_dias": "7", "itens": [ok_item.clone()]}),
+            serde_json::json!({"itens": [ok_item.clone()]}),
+            serde_json::json!({"janela_dias": 7, "itens": [{"telefones": ["5511900000001"]}]}),
+            serde_json::json!({"janela_dias": 7, "itens": [{"documento": "abc", "telefones": ["5511900000001"]}]}),
+            serde_json::json!({"janela_dias": 7, "itens": [{"documento": "12345678000190"}]}),
+            serde_json::json!({"janela_dias": 7, "itens": [{"documento": "12345678000190", "telefones": []}]}),
+            serde_json::json!({"janela_dias": 7, "itens": [{"documento": "12345678000190", "telefones": ["sem-digito"]}]}),
+            serde_json::json!({"janela_dias": 7, "itens": [{"documento": "12345678000190", "telefones": [5511900000001i64]}]}),
+            serde_json::json!({"janela_dias": 7, "itens": ["texto"]}),
+            serde_json::json!([]),
+        ];
+        for c in casos {
+            assert!(regua_supressoes_validar(&c).is_err(), "{}", c);
+        }
+    }
+
+    #[test]
+    fn regua_marcela_url_tem_padrao_local() {
+        assert_eq!(regua_marcela_url(None), "http://127.0.0.1:18791");
+        assert_eq!(regua_marcela_url(Some("http://marcela:8791/".into())), "http://marcela:8791");
+    }
+
+    fn regua_db(nome: &str) -> (Arc<Database>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("esfera-regua-{}-{}", nome, uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::init(dir.join("test.db").to_str().unwrap()).unwrap());
+        db.ensure_company(77, "Teste local").unwrap();
+        db.upsert_company_token(77, "token-hub-apenas-teste", "gestor").unwrap();
+        (db, dir)
+    }
+
+    fn regua_headers() -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(axum::http::header::AUTHORIZATION, "Bearer token-hub-apenas-teste".parse().unwrap());
+        h
+    }
+
+    fn regua_body_ok() -> Value {
+        serde_json::json!({"janela_dias": 7, "itens": [regua_item("12345678000190", &["5511900000001"])]})
+    }
+
+    async fn corpo_texto(r: Response) -> String {
+        let bytes = axum::body::to_bytes(r.into_body(), 64 * 1024).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn regua_supressoes_exige_auth_valida_corpo_e_falha_fechado_sem_token() {
+        let (db, dir) = regua_db("auth");
+        let url = "http://127.0.0.1:9".to_string();
+        let segredo = Some("segredo-marcela-de-teste".to_string());
+        let r = regua_supressoes_com(&db, &HeaderMap::new(), regua_body_ok(), url.clone(), segredo.clone()).await.unwrap_err();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        let r = regua_supressoes_com(&db, &regua_headers(), serde_json::json!({"janela_dias": 0, "itens": []}), url.clone(), segredo.clone()).await.unwrap_err();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let r = regua_supressoes_com(&db, &regua_headers(), regua_body_ok(), url.clone(), None).await.unwrap_err();
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let texto = corpo_texto(r).await;
+        assert!(texto.contains("MARCELA_TOKEN"));
+        assert!(!texto.contains("segredo-marcela-de-teste"));
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Marcela de mentira em 127.0.0.1: devolve (status, corpo) e guarda o x-marcela-token e o corpo recebidos.
+    async fn marcela_falsa(status: StatusCode, resposta: Value) -> (String, Arc<std::sync::Mutex<Vec<(String, Value)>>>) {
+        let vistos: Arc<std::sync::Mutex<Vec<(String, Value)>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let v2 = vistos.clone();
+        let app = axum::Router::new().route("/internal/esfera/supressoes", axum::routing::post(
+            move |h: HeaderMap, Json(b): Json<Value>| {
+                let v2 = v2.clone();
+                let resposta = resposta.clone();
+                async move {
+                    let tok = h.get("x-marcela-token").and_then(|x| x.to_str().ok()).unwrap_or("").to_string();
+                    v2.lock().unwrap().push((tok, b));
+                    (status, Json(resposta))
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        (format!("http://{}", addr), vistos)
+    }
+
+    #[tokio::test]
+    async fn regua_supressoes_repassa_200_com_token_da_marcela() {
+        let (db, dir) = regua_db("ok");
+        let resposta = serde_json::json!({"ok": true, "janela_dias": 7, "resultados": {"12345678000190": {"cnpj_suprimido": false}}});
+        let (url, vistos) = marcela_falsa(StatusCode::OK, resposta.clone()).await;
+        let r = regua_supressoes_com(&db, &regua_headers(), regua_body_ok(), url, Some("segredo-marcela-de-teste".into())).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(serde_json::from_str::<Value>(&corpo_texto(r).await).unwrap(), resposta);
+        let vistos = vistos.lock().unwrap();
+        assert_eq!(vistos.len(), 1);
+        assert_eq!(vistos[0].0, "segredo-marcela-de-teste");
+        assert_eq!(vistos[0].1, regua_supressoes_validar(&regua_body_ok()).unwrap());
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn regua_supressoes_falha_fechado_em_erro_da_marcela() {
+        let (db, dir) = regua_db("falha");
+        for (status, corpo, esperado) in [
+            (StatusCode::SERVICE_UNAVAILABLE, serde_json::json!({"ok": false, "erro": "fonte ilegivel"}), StatusCode::SERVICE_UNAVAILABLE),
+            (StatusCode::OK, serde_json::json!({"ok": false, "erro": "fonte ilegivel"}), StatusCode::SERVICE_UNAVAILABLE),
+            (StatusCode::OK, serde_json::json!({"sem": "ok"}), StatusCode::SERVICE_UNAVAILABLE),
+            (StatusCode::UNAUTHORIZED, serde_json::json!({"erro": "token"}), StatusCode::BAD_GATEWAY),
+            (StatusCode::BAD_REQUEST, serde_json::json!({"ok": false}), StatusCode::BAD_GATEWAY),
+            (StatusCode::INTERNAL_SERVER_ERROR, Value::Null, StatusCode::BAD_GATEWAY),
+        ] {
+            let (url, _) = marcela_falsa(status, corpo).await;
+            let r = regua_supressoes_com(&db, &regua_headers(), regua_body_ok(), url, Some("segredo-marcela-de-teste".into())).await.unwrap_err();
+            assert_eq!(r.status(), esperado, "{}", status);
+            let texto = corpo_texto(r).await;
+            assert!(!texto.contains("segredo-marcela-de-teste"));
+            assert!(!texto.contains("\"ok\":true"));
+        }
+        // Marcela fora do ar: porta fechada.
+        let fechada = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", fechada.local_addr().unwrap());
+        drop(fechada);
+        let r = regua_supressoes_com(&db, &regua_headers(), regua_body_ok(), url, Some("segredo-marcela-de-teste".into())).await.unwrap_err();
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+        assert!(!corpo_texto(r).await.contains("segredo-marcela-de-teste"));
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
