@@ -89,7 +89,7 @@ export function countsFromContacts(c: Campaign, contacts: Contact[]): CampaignCo
     const s = x.status as string;
     if (s === "sent" || s === "replied") sent++;
     else if (s === "failed") failed++;
-    else if (s === "partial") review++;
+    else if (s === "partial" || s === "blocked_missing_var") review++;
     else if (s === "opt_out" || s === "no_whatsapp" || s === "already_sent") skipped++;
     else pending++;
   }
@@ -247,6 +247,8 @@ export interface ParsedRow {
   reason?: string;
   /** Pulado por regra (outro número do devedor, repetido, fixo), não por erro na lista. */
   skipped?: boolean;
+  /** Demais colunas da linha (fora nome e telefones), para os marcadores [COLUNA] do corpo. */
+  fields?: Record<string, string>;
 }
 
 export interface ParsedColumn {
@@ -463,6 +465,8 @@ export function parseContactsText(text: string, opts: ImportOptions = { phoneMod
     .map((st, j) => ({ index: j, label: label(j), sample: st.sample }))
     .filter((c) => stats[c.index].filled > 0);
   const ignored = stats.map((st, j) => (st.filled && j !== nameCol && j !== docCol && !phoneCols.includes(j) ? label(j) : "")).filter(Boolean);
+  // Colunas extras (sem nome, CNPJ e telefones) viajam com o contato: preenchem [COLUNA] no corpo.
+  const extraCols = stats.map((st, j) => (st.filled && j !== nameCol && j !== docCol && !phoneCols.includes(j) ? j : -1)).filter((j) => j >= 0);
   const columns = [
     nameCol >= 0 ? `Nome: ${label(nameCol)}` : "Nome: nenhuma coluna (a mensagem sai sem o nome)",
     phoneCols.length ? `Telefone: ${listLabels(phoneCols.map(label))}` : "Telefone: nenhuma coluna reconhecida",
@@ -484,6 +488,7 @@ export function parseContactsText(text: string, opts: ImportOptions = { phoneMod
     const single = r.cells.length === 1;
     const name = (!single && nameCol >= 0 ? r.cells[nameCol] ?? "" : "").trim();
     const document = (!single && docCol >= 0 ? r.cells[docCol] ?? "" : "").trim();
+    const fields = single ? undefined : Object.fromEntries(extraCols.map((j) => [label(j), (r.cells[j] ?? "").trim()]));
     const values = (single ? [r.cells[0]] : phoneCols.map((j) => (r.cells[j] ?? "").trim()))
       .filter(Boolean)
       .flatMap((v) => phoneCandidates(v, ddd));
@@ -511,7 +516,7 @@ export function parseContactsText(text: string, opts: ImportOptions = { phoneMod
     const pool = usable.filter((c) => (c.kind !== "landline" || opts.includeLandlines) && !seen.has(optOutKey(c.phone)));
     const chosen = opts.phoneMode === "one" ? pool.find((c) => c.kind === "mobile") ?? pool[0] : undefined;
     for (const c of found) {
-      const base = { line: r.line, raw: r.raw, name, document, phone: c.phone || c.v };
+      const base = { line: r.line, raw: r.raw, name, document, phone: c.phone || c.v, fields };
       if (c.kind === "invalid") {
         rows.push({ ...base, valid: false, reason: "Número inválido" });
         continue;
@@ -763,6 +768,7 @@ export function spintaxCombinations(text: string): number {
 const NAME_ALIASES = new Set([
   "nome", "name", "nomedevedor", "nomedodevedor", "devedor", "razaosocial", "razao", "nomefantasia",
   "cliente", "nomecliente", "nomedocliente", "contato", "nomecontato", "nomedocontato", "nomecompleto", "destinatario",
+  "primeironome",
 ]);
 const BRACE_BLOCK = /\{([^{}|]+)\}/g;
 
@@ -781,6 +787,89 @@ export function fillSampleName(text: string, sample = "Maria") {
 // {X} sem "|" que não é variável conhecida: o spintax devolveria o texto "X" (ex.: {PROCESSO} sai "PROCESSO").
 export function unknownVariables(text: string): string[] {
   return Array.from(new Set(Array.from(text.matchAll(BRACE_BLOCK)).filter((m) => !isNameVariable(m[1])).map((m) => m[0])));
+}
+
+// ---------- Identificador de corpo ----------
+// Mesma gramática do backend (body_vars.rs): [X], {X} (fora do spintax {a|b}), {{X}} e <X>. Parênteses
+// do português — "Prezado(a)", "(SPC/Serasa)" — nunca são variável.
+const VAR_DELIMS = /[[\]{}<>]/;
+
+export function varKey(name: string) {
+  return plainText(name).replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function validVarInner(inner: string, angle: boolean) {
+  const t = inner.trim();
+  const n = Array.from(t).length;
+  if (n < 2 || n > 60 || /[\r\n]/.test(inner) || !/\p{L}/u.test(t) || VAR_DELIMS.test(inner)) return false;
+  // <X> colado e só com letras/números/espaço/_/-: "a < 5 e b > 3" não conta.
+  if (angle) return t.length === inner.length && /^[\p{L}\p{N} _-]+$/u.test(t);
+  return true;
+}
+
+export function templateVariables(text: string, useSpintax: boolean): string[] {
+  const out: string[] = [];
+  const push = (raw: string) => {
+    if (!out.includes(raw)) out.push(raw);
+  };
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "{" && text[i + 1] === "{") {
+      const end = text.indexOf("}}", i + 2);
+      if (end >= 0) {
+        const inner = text.slice(i + 2, end);
+        if (validVarInner(inner, false) && !inner.includes("|")) {
+          push(text.slice(i, end + 2));
+          i = end + 2;
+          continue;
+        }
+      }
+    }
+    const close = c === "[" ? "]" : c === "{" ? "}" : c === "<" ? ">" : "";
+    if (close) {
+      const after = text.slice(i + 1);
+      const rel = after.search(VAR_DELIMS);
+      if (rel >= 0 && after[rel] === close) {
+        const inner = after.slice(0, rel);
+        const spin = c === "{" && inner.includes("|");
+        if (validVarInner(inner, c === "<") && !(spin && useSpintax)) {
+          push(text.slice(i, i + rel + 2));
+          i = i + rel + 2;
+          continue;
+        }
+      }
+    }
+    i++;
+  }
+  return out;
+}
+
+export type VariableOriginKind = "contact_name" | "sheet_column" | "konfiansa" | "unknown";
+export interface VariableOrigin {
+  raw: string;
+  origin: VariableOriginKind;
+  sourceLabel: string;
+  /** Contatos pendentes sem valor (vem do backend, inspect_campaign_variables). */
+  missingContacts?: number;
+}
+
+// Origem de cada marcador: coluna da planilha (prioridade) ou nome do contato; o resto não tem origem.
+export function classifyVariables(text: string, useSpintax: boolean, sheetColumns: string[]): VariableOrigin[] {
+  return templateVariables(text, useSpintax).map((raw) => {
+    const key = varKey(raw.replace(/^[[{<]+|[\]}>]+$/g, ""));
+    const col = sheetColumns.find((c) => varKey(c) === key);
+    if (col) return { raw, origin: "sheet_column", sourceLabel: `Planilha: ${col}` };
+    if (isNameVariable(key)) return { raw, origin: "contact_name", sourceLabel: "Nome do contato" };
+    return { raw, origin: "unknown", sourceLabel: "Sem origem configurada" };
+  });
+}
+
+// Colunas extras da planilha presentes nos contatos da campanha.
+export function sheetColumnsOf(contacts: Contact[]): string[] {
+  const set = new Set<string>();
+  for (const c of contacts) for (const k of Object.keys(c.extraFields ?? {})) if (k.trim()) set.add(k);
+  return Array.from(set).sort((a, b) => a.localeCompare(b));
 }
 
 // ---------- Regras da mensagem ----------
@@ -905,7 +994,9 @@ export interface FieldIssue {
 export type MessageIssues = Partial<Record<MessageField, FieldIssue>>;
 
 // partLimit: teto da rede (o menor entre hora e dia). Mensagem com mais partes nunca caberia numa janela.
-export function messageIssues(v: MessageValue, partLimit?: number): MessageIssues {
+// sheetColumns: colunas da planilha já importada. Sem a lista (campanha nova, ainda sem contatos), marcador
+// sem origem não bloqueia aqui: aparece como "aguardando planilha" e o início confere de novo no backend.
+export function messageIssues(v: MessageValue, partLimit?: number, sheetColumns?: string[]): MessageIssues {
   const out: MessageIssues = {};
   const set = (f: MessageField, issue: FieldIssue) => {
     if (!out[f]) out[f] = issue;
@@ -928,11 +1019,11 @@ export function messageIssues(v: MessageValue, partLimit?: number): MessageIssue
         text: "Há variações entre chaves, mas as variações automáticas estão desligadas: o contato receberia as chaves. Ative as variações ou fique com uma opção.",
         fix: "firstOption",
       });
-    const unknown = unknownVariables(text);
+    const unknown = sheetColumns ? classifyVariables(text, v.useSpintax, sheetColumns).filter((x) => x.origin === "unknown").map((x) => x.raw) : [];
     if (unknown.length)
       set(f, {
-        text: `${unknown.join(", ")} sairia como texto: o sistema só preenche o nome do contato ({nome} ou o nome da coluna, como {NOME DEVEDOR}).`,
-        fix: "stripBraces",
+        text: `${unknown.join(", ")} sairia como texto: não há de onde preencher. Use o nome do contato ({nome} ou [NOME]), importe a planilha com uma coluna de mesmo nome ou corrija o marcador.`,
+        fix: unknown.every((u) => u.startsWith("{") && !u.startsWith("{{")) ? "stripBraces" : undefined,
       });
     if (text.replace(/\r\n/g, "\n").split("\n\n").some((p) => p.length > WHATSAPP_LIMIT))
       set(f, { text: `Uma parte passa de ${formatNumber(WHATSAPP_LIMIT)} caracteres, o limite de uma mensagem do WhatsApp.` });
@@ -950,8 +1041,8 @@ export function messageIssues(v: MessageValue, partLimit?: number): MessageIssue
 }
 
 // Primeiro problema, com o nome do campo (para avisos fora do formulário).
-export function messageError(v: MessageValue, partLimit?: number): string | undefined {
-  const issues = messageIssues(v, partLimit);
+export function messageError(v: MessageValue, partLimit?: number, sheetColumns?: string[]): string | undefined {
+  const issues = messageIssues(v, partLimit, sheetColumns);
   const f = MESSAGE_FIELDS.find((k) => issues[k]);
   return f ? `${FIELD_LABEL[f]}: ${issues[f]?.text}` : undefined;
 }
@@ -1765,6 +1856,68 @@ function Counter({ value, limit }: { value: number; limit?: number }) {
   return <span className={`tabular-nums ${over ? "text-red-500 dark:text-red-400" : ""}`}>{limit ? `${value} / ${limit}` : value}</span>;
 }
 
+// Marcadores das 3 partes com a origem; numa campanha salva, o backend soma os contatos sem valor.
+function useBodyVariables(value: MessageValue, sheetColumns: string[] | undefined, campaignId: number | undefined): VariableOrigin[] {
+  const text = buildMessageText(value.greeting, value.body, value.closing);
+  const local = useMemo(() => classifyVariables(text, value.useSpintax, sheetColumns ?? []), [text, value.useSpintax, sheetColumns]);
+  const [remote, setRemote] = useState<VariableOrigin[] | null>(null);
+  useEffect(() => {
+    setRemote(null);
+    if (campaignId === undefined || sheetColumns === undefined || local.length === 0) return;
+    let alive = true;
+    const t = setTimeout(() => {
+      api<VariableOrigin[]>("inspect_campaign_variables", {
+        campaignId,
+        greeting: value.greeting,
+        message: value.body,
+        closing: value.closing,
+        useSpintax: value.useSpintax,
+      })
+        .then((r) => alive && setRemote(r))
+        .catch(() => undefined);
+    }, 400);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+  }, [campaignId, sheetColumns, local.length, value.greeting, value.body, value.closing, value.useSpintax]);
+  if (!remote) return local;
+  return local.map((v) => {
+    const r = remote.find((x) => x.raw === v.raw);
+    return r ? { ...v, missingContacts: r.missingContacts } : v;
+  });
+}
+
+// Selos por marcador: verde (com origem), âmbar (alguns contatos sem valor ou planilha ainda não importada),
+// vermelho (sem origem: bloqueia salvar e iniciar).
+function VariableBadges({ variables, columnsKnown }: { variables: VariableOrigin[]; columnsKnown: boolean }) {
+  if (!variables.length) return null;
+  return (
+    <div className="-mt-2 space-y-1.5" aria-label="Variáveis da mensagem">
+      <p className="text-[0.75rem] text-tertiary">Variáveis da mensagem e de onde vem cada valor:</p>
+      <div className="flex flex-wrap gap-1.5">
+        {variables.map((v) => {
+          const missing = v.missingContacts ?? 0;
+          let variant: "success" | "warning" | "danger" = "success";
+          let label = v.sourceLabel;
+          if (v.origin === "unknown") {
+            variant = columnsKnown ? "danger" : "warning";
+            label = columnsKnown ? "Sem origem configurada: preencha pela planilha ou corrija o marcador" : "Aguardando planilha com esta coluna";
+          } else if (missing > 0) {
+            variant = "warning";
+            label = `${v.sourceLabel} (${missing} contato${missing === 1 ? "" : "s"} vazio${missing === 1 ? "" : "s"}: bloqueado${missing === 1 ? "" : "s"} no disparo)`;
+          }
+          return (
+            <Badge key={v.raw} variant={variant} dot title={label}>
+              <span className="font-mono">{v.raw}</span>&nbsp;· {label}
+            </Badge>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 const FIX_LABEL: Record<NonNullable<FieldIssue["fix"]>, string> = {
   firstOption: "Ficar com a 1ª opção de cada bloco",
   stripBraces: "Tirar as chaves",
@@ -1776,12 +1929,18 @@ function MessageFields({
   onChange,
   showErrors = true,
   partLimit,
+  sheetColumns,
+  campaignId,
 }: {
   value: MessageValue;
   onChange: (patch: Partial<MessageValue>) => void;
   /** false: esconde só os avisos de campo vazio (aparecem ao tentar avançar). */
   showErrors?: boolean;
   partLimit?: number;
+  /** Colunas da planilha importada (sem a lista: campanha ainda sem contatos). */
+  sheetColumns?: string[];
+  /** Campanha salva: o backend conta os contatos pendentes sem valor em cada marcador. */
+  campaignId?: number;
 }) {
   const uid = useId();
   const [helpOpen, setHelpOpen] = useState(false);
@@ -1789,8 +1948,9 @@ function MessageFields({
   const bodyRef = useRef<HTMLTextAreaElement>(null);
   const closingRef = useRef<HTMLInputElement>(null);
   const lastField = useRef<MessageField>("body");
-  const issues = messageIssues(value, partLimit);
+  const issues = messageIssues(value, partLimit, sheetColumns);
   const shown = (f: MessageField) => (showErrors || value[f].trim() ? issues[f] : undefined);
+  const variables = useBodyVariables(value, sheetColumns, campaignId);
 
   // Insere {nome} no campo em que o operador estava (a saudação é o lugar mais comum).
   const insertName = () => {
@@ -1916,6 +2076,8 @@ function MessageFields({
           aria-invalid={Boolean(shown("closing"))}
         />
       </Field>
+
+      <VariableBadges variables={variables} columnsKnown={sheetColumns !== undefined} />
 
       <div className="rounded-lg border border-border">
         <div className="flex items-center justify-between gap-3 px-3.5 py-3">
@@ -2892,6 +3054,7 @@ const contactStatus: Record<string, { variant: "success" | "danger" | "neutral" 
   partial: { variant: "warning", label: "Envio parcial (revisar)" },
   already_sent: { variant: "neutral", label: "Já recebeu" },
   no_whatsapp: { variant: "neutral", label: "Sem WhatsApp (não disparar)" },
+  blocked_missing_var: { variant: "warning", label: "Bloqueado: variável sem valor" },
 };
 
 const SKIPPED_STATUSES = new Set(["opt_out", "no_whatsapp", "already_sent"]);
@@ -2899,7 +3062,7 @@ const SKIPPED_STATUSES = new Set(["opt_out", "no_whatsapp", "already_sent"]);
 function contactBucket(status: string): Exclude<ContactFilter, "all"> {
   if (status === "sent" || status === "replied") return "sent";
   if (status === "failed") return "failed";
-  if (status === "partial") return "review";
+  if (status === "partial" || status === "blocked_missing_var") return "review";
   if (SKIPPED_STATUSES.has(status)) return "skipped";
   return "pending";
 }
@@ -3358,17 +3521,20 @@ function ContactImportModal({
     try {
       // A importação do sistema troca os pendentes pela lista enviada: para somar, a fila atual vai junto.
       let keep: [string, string][] = [];
+      let keepFields: Record<string, string>[] = [];
       if (mode === "add") {
         const current = await api<Contact[]>("get_campaign_contacts", { campaignId: campaign.id });
         const freshKeys = new Set(toImport.map((r) => optOutKey(r.phone)));
-        keep = current
-          .filter((c) => c.status === "pending" && !freshKeys.has(optOutKey(c.phone)))
-          .map((c) => [c.contactName || c.name || "", c.phone]);
+        const kept = current.filter((c) => c.status === "pending" && !freshKeys.has(optOutKey(c.phone)));
+        keep = kept.map((c) => [c.contactName || c.name || "", c.phone]);
+        // Os pendentes mantidos voltam com as colunas que já tinham.
+        keepFields = kept.map((c) => c.extraFields ?? {});
       }
       const fresh = toImport.map((r) => [showName(r.name), r.phone] as [string, string]);
       // CNPJ na mesma ordem; a fila mantida vai sem documento e o sistema conserva o que já tinha.
       const documents = [...keep.map(() => ""), ...toImport.map((r) => r.document || "")];
-      await api("import_campaign_contacts", { campaignId: campaign.id, contacts: [...keep, ...fresh], documents });
+      const extraFields = [...keepFields, ...toImport.map((r) => r.fields ?? {})];
+      await api("import_campaign_contacts", { campaignId: campaign.id, contacts: [...keep, ...fresh], documents, extraFields });
       onImported({
         imported: fresh.length,
         mode,
@@ -4986,7 +5152,9 @@ function CampaignDetail({
     draft.aiProvider !== base.aiProvider ||
     draft.aiModel !== base.aiModel ||
     draft.aiPrompt !== base.aiPrompt;
-  const msgError = messageError(draft, partLimit);
+  // Colunas da planilha importada (enquanto os contatos carregam, ainda não se sabe).
+  const sheetColumns = useMemo(() => (contactsLoading ? undefined : sheetColumnsOf(contacts)), [contactsLoading, contacts]);
+  const msgError = messageError(draft, partLimit, sheetColumns);
 
   // Ritmo real: intervalo, teto da rede por parte, limite dos chips e janela de envio.
   const parts = messagePartCount(draft);
@@ -5596,7 +5764,7 @@ function CampaignDetail({
             <div className="space-y-10">
               <ReturnNumberSelector companyId={campaign.companyId} devices={devices} selected={draft.deviceIds} value={draft.returnNumber} onChange={(returnNumber) => patch({ returnNumber })} />
               <FormSection title="Mensagem" description="Saudação, corpo e encerramento saem como mensagens seguidas, nesta ordem.">
-                <MessageFields value={draft} onChange={(p) => patch(p)} partLimit={partLimit} />
+                <MessageFields value={draft} onChange={(p) => patch(p)} partLimit={partLimit} sheetColumns={sheetColumns} campaignId={campaign.id} />
               </FormSection>
               <FormSection title="Personalização com IA" description="Opcional. Usa a configuração de IA da empresa quando o provedor fica no padrão.">
                 <AiFields value={draft} onChange={(p) => patch(p)} companyId={campaign.companyId} message={draft} />

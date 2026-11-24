@@ -227,7 +227,8 @@ export type ContactStatus =
   | "partial"
   | "opt_out"
   | "no_whatsapp"
-  | "already_sent";
+  | "already_sent"
+  | "blocked_missing_var";
 
 export interface Contact {
   id: number;
@@ -240,6 +241,8 @@ export interface Contact {
   retryCount?: number;
   customMessage?: string;
   sentAt?: string;
+  /** Colunas extras da planilha (nome da coluna -> valor), para os marcadores do corpo. */
+  extraFields?: Record<string, string>;
 }
 
 export type LogType = "info" | "warning" | "error" | "success" | "dispatch" | "ban" | "ai" | "system" | "device";
