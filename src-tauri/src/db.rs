@@ -379,6 +379,14 @@ pub struct Contact {
     pub phone: String,
     pub status: String,
     pub sent_at: Option<String>,
+    /// Colunas extras da planilha (nome original da coluna -> valor), para os marcadores do corpo.
+    #[serde(default)]
+    pub extra_fields: std::collections::HashMap<String, String>,
+}
+
+/// Lê o JSON de colunas extras; vazio, NULL ou inválido vira mapa vazio.
+fn parse_extra_fields(json: Option<String>) -> std::collections::HashMap<String, String> {
+    json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
 }
 
 /// Linha do relatório de enviados (planilha).
@@ -1194,6 +1202,7 @@ impl Database {
                 CustomMessage TEXT DEFAULT '',
                 SentAt TEXT,
                 ExcluidoEm TEXT DEFAULT NULL,
+                ExtraFieldsJson TEXT DEFAULT '{}',
                 CreatedAt TEXT NOT NULL DEFAULT (datetime('now'))
             );",
             [],
@@ -1641,6 +1650,7 @@ impl Database {
         // Histórico externo (visível ao credor): texto formal do resultado e o tipo do Konfiansa.
         let _ = self.conn().execute("ALTER TABLE ESF_KonfiansaHistory ADD COLUMN TextoExterno TEXT NOT NULL DEFAULT '';", []);
         let _ = self.conn().execute("ALTER TABLE ESF_KonfiansaHistory ADD COLUMN TipoExterno INTEGER NOT NULL DEFAULT 0;", []);
+        let _ = self.conn().execute("ALTER TABLE ESF_Contact ADD COLUMN ExtraFieldsJson TEXT DEFAULT '{}';", []);
         // Limpeza APENAS de dispositivos mockados de testes 'adb-dev-%' (NUNCA deletar conexões reais Wi-Fi/IP)
         let _ = self.conn().execute("DELETE FROM ESF_Device WHERE AdbDeviceId LIKE 'adb-dev-%';", []);
         let _ = self.conn().execute("DELETE FROM ESF_AuditLog WHERE Message LIKE '%adb-dev-%';", []);
@@ -3493,7 +3503,7 @@ impl Database {
     pub fn get_contacts(&self, campaign_id: i32) -> Vec<Contact> {
         let conn = self.conn();
         let mut stmt = match conn.prepare_cached(
-            "SELECT ContactId, CampaignId, ContactName, Phone, Status, SentAt
+            "SELECT ContactId, CampaignId, ContactName, Phone, Status, SentAt, ExtraFieldsJson
              FROM ESF_Contact WHERE CampaignId = ?1 AND ExcluidoEm IS NULL ORDER BY ContactId ASC"
         ) {
             Ok(s) => s,
@@ -3508,6 +3518,7 @@ impl Database {
                 phone: row.get(3)?,
                 status: row.get(4)?,
                 sent_at: row.get(5)?,
+                extra_fields: parse_extra_fields(row.get(6)?),
             })
         });
 
@@ -3520,7 +3531,7 @@ impl Database {
     pub fn get_pending_contacts(&self, campaign_id: i32, limit: i32) -> Vec<Contact> {
         let conn = self.conn();
         let mut stmt = match conn.prepare_cached(
-            "SELECT ContactId, CampaignId, ContactName, Phone, Status, SentAt
+            "SELECT ContactId, CampaignId, ContactName, Phone, Status, SentAt, ExtraFieldsJson
              FROM ESF_Contact WHERE CampaignId = ?1 AND Status = 'pending' AND ExcluidoEm IS NULL
              ORDER BY ContactId ASC LIMIT ?2"
         ) {
@@ -3536,6 +3547,7 @@ impl Database {
                 phone: row.get(3)?,
                 status: row.get(4)?,
                 sent_at: row.get(5)?,
+                extra_fields: parse_extra_fields(row.get(6)?),
             })
         });
 
@@ -3546,12 +3558,30 @@ impl Database {
     }
 
     pub fn import_contacts(&self, campaign_id: i32, contacts_list: Vec<(String, String)>) -> Result<(), String> {
-        self.import_contacts_with_documents(campaign_id, contacts_list.into_iter().map(|(n, p)| (n, p, String::new())).collect())
+        self.import_contacts_full(campaign_id, contacts_list.into_iter().map(|(n, p)| (n, p, String::new(), std::collections::HashMap::new())).collect())
     }
 
     /// Importa (nome, telefone, CNPJ/documento). Documento vazio herda o que o mesmo número já
     /// tinha nesta campanha: somar contatos reenvia a fila pendente sem o documento.
     pub fn import_contacts_with_documents(&self, campaign_id: i32, contacts_list: Vec<(String, String, String)>) -> Result<(), String> {
+        self.import_contacts_full(campaign_id, contacts_list.into_iter().map(|(n, p, d)| (n, p, d, std::collections::HashMap::new())).collect())
+    }
+
+    /// Importa os contatos com as colunas extras da planilha (nome, telefone, colunas).
+    pub fn import_contacts_with_fields(
+        &self,
+        campaign_id: i32,
+        contacts_list: Vec<(String, String, std::collections::HashMap<String, String>)>,
+    ) -> Result<(), String> {
+        self.import_contacts_full(campaign_id, contacts_list.into_iter().map(|(n, p, f)| (n, p, String::new(), f)).collect())
+    }
+
+    /// Importa (nome, telefone, CNPJ/documento, colunas extras da planilha).
+    pub fn import_contacts_full(
+        &self,
+        campaign_id: i32,
+        contacts_list: Vec<(String, String, String, std::collections::HashMap<String, String>)>,
+    ) -> Result<(), String> {
         let conn = self.conn();
         conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
         let result = (|| -> Result<()> {
@@ -3559,11 +3589,17 @@ impl Database {
                 "UPDATE ESF_Contact SET ExcluidoEm=datetime('now') WHERE CampaignId=?1 AND Status='pending' AND ExcluidoEm IS NULL;",
                 params![campaign_id],
             )?;
-            for (name, phone, document) in contacts_list {
+            for (name, phone, document, fields) in contacts_list {
+                let fields: std::collections::HashMap<String, String> = fields
+                    .into_iter()
+                    .filter(|(k, _)| !k.trim().is_empty())
+                    .map(|(k, v)| (k.trim().to_string(), v))
+                    .collect();
+                let json = serde_json::to_string(&fields).unwrap_or_else(|_| "{}".to_string());
                 conn.execute(
-                    "INSERT INTO ESF_Contact (CampaignId, ContactName, Phone, Status, Document) VALUES (?1, ?2, ?3, 'pending',
-                        coalesce(nullif(trim(?4),''), (SELECT Document FROM ESF_Contact WHERE CampaignId=?1 AND Phone=?3 AND Document<>'' ORDER BY ContactId DESC LIMIT 1), ''));",
-                    params![campaign_id, name, phone, document],
+                    "INSERT INTO ESF_Contact (CampaignId, ContactName, Phone, Status, Document, ExtraFieldsJson) VALUES (?1, ?2, ?3, 'pending',
+                        coalesce(nullif(trim(?4),''), (SELECT Document FROM ESF_Contact WHERE CampaignId=?1 AND Phone=?3 AND Document<>'' ORDER BY ContactId DESC LIMIT 1), ''), ?5);",
+                    params![campaign_id, name, phone, document, json],
                 )?;
             }
             // Reimportação não ressuscita descadastrados: aplica a lista da empresa na hora.
@@ -3621,6 +3657,42 @@ impl Database {
             out.push(row);
         }
         Ok(out)
+    }
+
+    /// Colunas da planilha presentes nos contatos ativos da campanha (união, em ordem alfabética).
+    pub fn campaign_sheet_columns(&self, campaign_id: i32) -> Result<Vec<String>, String> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare("SELECT ExtraFieldsJson FROM ESF_Contact WHERE CampaignId=?1 AND ExcluidoEm IS NULL")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![campaign_id], |r| r.get::<_, Option<String>>(0))
+            .map_err(|e| e.to_string())?;
+        let mut cols = std::collections::BTreeSet::new();
+        for row in rows {
+            cols.extend(parse_extra_fields(row.map_err(|e| e.to_string())?).into_keys());
+        }
+        Ok(cols.into_iter().collect())
+    }
+
+    /// Trava final do corpo: o contato sai da fila como 'blocked_missing_var' (motivo em
+    /// CustomMessage), sem passar pelo chip. Só age em contato ainda pendente.
+    pub fn mark_contact_blocked_missing_var(&self, contact_id: i32, campaign_id: i32, reason: &str) -> Result<(), String> {
+        let conn = self.conn();
+        conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+        let result = (|| -> Result<()> {
+            conn.execute(
+                "UPDATE ESF_Contact SET Status='blocked_missing_var', CustomMessage=?1, SentAt=datetime('now')
+                 WHERE ContactId=?2 AND CampaignId=?3 AND Status='pending' AND ExcluidoEm IS NULL",
+                params![reason, contact_id, campaign_id],
+            )?;
+            conn.execute("UPDATE ESF_Campaign SET UpdatedAt=datetime('now') WHERE CampaignId=?1", params![campaign_id])?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => conn.execute_batch("COMMIT;").map_err(|e| e.to_string()),
+            Err(e) => { let _ = conn.execute_batch("ROLLBACK;"); Err(e.to_string()) }
+        }
     }
 
     pub fn update_contact_status(&self, contact_id: i32, status: &str) -> Result<(), String> {
@@ -3705,7 +3777,7 @@ impl Database {
     /// Próximo contato pendente com id maior que `after_id` (pré-carregamento da mensagem).
     pub fn try_get_pending_contact_after(&self, campaign_id: i32, after_id: i32) -> Result<Option<Contact>> {
         self.pooled_conn()?.query_row(
-            "SELECT ContactId, CampaignId, ContactName, Phone, Status, SentAt
+            "SELECT ContactId, CampaignId, ContactName, Phone, Status, SentAt, ExtraFieldsJson
              FROM ESF_Contact WHERE CampaignId = ?1 AND Status = 'pending' AND ExcluidoEm IS NULL AND ContactId > ?2
              ORDER BY ContactId ASC LIMIT 1",
             params![campaign_id, after_id],
@@ -3717,6 +3789,7 @@ impl Database {
                     phone: row.get(3)?,
                     status: row.get(4)?,
                     sent_at: row.get(5)?,
+                    extra_fields: parse_extra_fields(row.get(6)?),
                 })
             },
         ).optional()
@@ -3724,7 +3797,7 @@ impl Database {
 
     pub fn try_get_next_pending_contact(&self, campaign_id: i32) -> Result<Option<Contact>> {
         self.pooled_conn()?.query_row(
-            "SELECT ContactId, CampaignId, ContactName, Phone, Status, SentAt
+            "SELECT ContactId, CampaignId, ContactName, Phone, Status, SentAt, ExtraFieldsJson
              FROM ESF_Contact WHERE CampaignId = ?1 AND Status = 'pending' AND ExcluidoEm IS NULL
              ORDER BY ContactId ASC LIMIT 1",
             params![campaign_id],
@@ -3736,6 +3809,7 @@ impl Database {
                     phone: row.get(3)?,
                     status: row.get(4)?,
                     sent_at: row.get(5)?,
+                    extra_fields: parse_extra_fields(row.get(6)?),
                 })
             },
         ).optional()
@@ -6352,7 +6426,11 @@ mod teto_por_envios_tests {
     }
 }
 
-// ============================================================
+// =====================================================
+    }
+}
+
+#[cfg(test)]
 // Histórico do WhatsApp do disparo -> Konfiansa (registro de prova)
 // ============================================================
 
@@ -7871,5 +7949,92 @@ mod detector_tests {
         enviado(&fx, fx.c19, (fx.dev22, W4B, 0), "+5527999990002", "2026-11-17 12:00:00", "554799254497");
         db.conn().execute("INSERT INTO ESF_ReplyInbound(EventId,DeviceId,PhoneDigits,ReceivedAt,Text) VALUES('sem_pacote_business',?1,'2799990002','2026-11-17 12:05:00','oi')", params![fx.dev22]).unwrap();
         assert_eq!(ids(db, "2026-11-17"), vec!["normal", "sem_pacote"]);
+=======
+mod extra_fields_tests {
+    use super::{Campaign, Database};
+    use rusqlite::params;
+    use std::collections::HashMap;
+
+    fn temp_db(tag: &str) -> Database {
+        let path = std::env::temp_dir().join(format!("esfera_extra_fields_{}_{}.db", tag, std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Database::init(path.to_string_lossy().as_ref()).expect("db")
+    }
+
+    fn campanha(db: &Database) -> i32 {
+        db.create_campaign(&Campaign { id: 0, name: "Teste".into(), greeting: "Olá".into(), message: "Corpo".into(), closing: "SAIR".into(), delay_min: 30, delay_max: 60, use_spintax: false, use_ai: false, ai_model: String::new(), ai_provider: String::new(), ai_prompt: String::new(), device_ids: vec![], status: "draft".into(), contacts_count: 0, sent_count: 0, failed_count: 0, company_id: 1, updated_at: String::new(), pause_reason: None }).unwrap()
+    }
+
+    fn campos(pares: &[(&str, &str)]) -> HashMap<String, String> {
+        pares.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn extra_fields_migracao_preserva_contatos_antigos() {
+        let path = std::env::temp_dir().join(format!("esfera_extra_fields_old_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            // Esquema da versão anterior: tudo menos ExtraFieldsJson.
+            conn.execute_batch("CREATE TABLE ESF_Contact (ContactId INTEGER PRIMARY KEY AUTOINCREMENT, CampaignId INTEGER NOT NULL, ContactName TEXT DEFAULT '', Phone TEXT NOT NULL, Status TEXT NOT NULL DEFAULT 'pending', DeviceId TEXT DEFAULT '', RetryCount INTEGER NOT NULL DEFAULT 0, CustomMessage TEXT DEFAULT '', SentAt TEXT, ExcluidoEm TEXT DEFAULT NULL, CreatedAt TEXT NOT NULL DEFAULT (datetime('now')));
+                INSERT INTO ESF_Contact (CampaignId, ContactName, Phone) VALUES (7, 'Contato Antigo', '5500000000001');").unwrap();
+        }
+        let db = Database::init(path.to_string_lossy().as_ref()).expect("db");
+        let contatos = db.get_contacts(7);
+        assert_eq!(contatos.len(), 1);
+        assert!(contatos[0].extra_fields.is_empty());
+        // NULL e texto vazio também viram mapa vazio.
+        db.conn().execute("UPDATE ESF_Contact SET ExtraFieldsJson=NULL", []).unwrap();
+        assert!(db.get_contacts(7)[0].extra_fields.is_empty());
+        db.conn().execute("UPDATE ESF_Contact SET ExtraFieldsJson=''", []).unwrap();
+        assert!(db.get_contacts(7)[0].extra_fields.is_empty());
+        assert_eq!(db.campaign_sheet_columns(7).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn extra_fields_importa_e_devolve_as_colunas() {
+        let db = temp_db("import");
+        let id = campanha(&db);
+        db.import_contacts_with_fields(id, vec![
+            ("Contato A".into(), "5500000000001".into(), campos(&[("Data Convidada", "10/12"), ("Razão Social", "Empresa Teste A")])),
+            ("Contato B".into(), "5500000000002".into(), campos(&[("Data Convidada", ""), ("Unidade", "Centro")])),
+        ]).unwrap();
+        let contatos = db.get_contacts(id);
+        assert_eq!(contatos[0].extra_fields.get("Data Convidada").map(String::as_str), Some("10/12"));
+        assert_eq!(contatos[1].extra_fields.get("Unidade").map(String::as_str), Some("Centro"));
+        assert_eq!(db.try_get_next_pending_contact(id).unwrap().unwrap().extra_fields.get("Razão Social").map(String::as_str), Some("Empresa Teste A"));
+        assert_eq!(db.get_pending_contacts(id, 10)[1].extra_fields.len(), 2);
+        assert_eq!(db.try_get_pending_contact_after(id, contatos[0].id).unwrap().unwrap().extra_fields.get("Unidade").map(String::as_str), Some("Centro"));
+        assert_eq!(db.campaign_sheet_columns(id).unwrap(), vec!["Data Convidada", "Razão Social", "Unidade"]);
+        // A importação antiga (nome, telefone) segue funcionando, sem colunas.
+        db.import_contacts(id, vec![("Contato C".into(), "5500000000003".into())]).unwrap();
+        let pendentes = db.get_pending_contacts(id, 10);
+        assert_eq!(pendentes.len(), 1);
+        assert!(pendentes[0].extra_fields.is_empty());
+        assert_eq!(db.campaign_sheet_columns(id).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn extra_fields_bloqueio_sai_da_fila_sem_gastar_chip() {
+        let db = temp_db("blocked");
+        let id = campanha(&db);
+        db.import_contacts_with_fields(id, vec![
+            ("Contato A".into(), "5500000000001".into(), campos(&[("Data Convidada", "")])),
+        ]).unwrap();
+        let c = db.try_get_next_pending_contact(id).unwrap().unwrap();
+        let tentativas = |db: &Database| db.conn().query_row("SELECT COUNT(*) FROM ESF_ChipAttempt", [], |r| r.get::<_, i64>(0)).unwrap();
+        let antes = tentativas(&db);
+        db.mark_contact_blocked_missing_var(c.id, id, "variável sem valor: [DATA CONVIDADA]").unwrap();
+        assert_eq!(tentativas(&db), antes);
+        assert!(!db.has_pending_contact(id));
+        assert!(db.try_get_next_pending_contact(id).unwrap().is_none());
+        let (status, motivo): (String, String) = db.conn().query_row(
+            "SELECT Status, CustomMessage FROM ESF_Contact WHERE ContactId=?1", params![c.id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(status, "blocked_missing_var");
+        assert!(motivo.contains("[DATA CONVIDADA]"));
+        // Contato já enviado não é rebaixado.
+        db.update_contact_status(c.id, "sent").unwrap();
+        db.mark_contact_blocked_missing_var(c.id, id, "outro").unwrap();
+        assert_eq!(db.get_contacts(id)[0].status, "sent");
     }
 }
