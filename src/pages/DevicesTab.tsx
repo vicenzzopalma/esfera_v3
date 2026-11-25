@@ -92,8 +92,9 @@ function ipOf(value?: string | null) {
 function requestMatchesDevice(r: DevicePermissionRequest, d: Device) {
   if (!r.adbDeviceId) return false;
   if (r.adbDeviceId === d.serial || r.adbDeviceId === d.currentAdbAddress || r.adbDeviceId === d.esferaDeviceId) return true;
+  // Item #40: IP só conta pelo endereço ATUAL (um cadastro por vez); IP/serial "ip:porta" antigos não.
   const rip = ipOf(r.adbDeviceId);
-  return !!rip && (rip === ipOf(d.currentAdbAddress) || rip === ipOf(d.serial) || rip === d.ip);
+  return !!rip && rip === ipOf(d.currentAdbAddress);
 }
 
 // Mensagens do backend vêm com emoji e tempo em ms: mostra só o que interessa.
@@ -149,7 +150,7 @@ function ManagerDevicesView() {
   const [connectingTimestamps, setConnectingTimestamps] = useState<Record<string, number>>({});
 
   // USB Device Scanning & Linking Status
-  const [usbDevices, setUsbDevices] = useState<{ serial: string; state: string; model: string }[]>([]);
+  const [usbDevices, setUsbDevices] = useState<{ serial: string; state: string; model: string; esferaDeviceId?: string | null; sameDeviceAs?: string | null }[]>([]);
   const [loadingUsb, setLoadingUsb] = useState(false);
   const [linkingSerial, setLinkingSerial] = useState<string | null>(null);
   const [linkingStatus, setLinkingStatus] = useState<string | null>(null);
@@ -436,7 +437,7 @@ function ManagerDevicesView() {
       setLinkingStatus(null);
     }
     try {
-      const data = await api<{ serial: string; state: string; model: string }[]>("list_usb_devices");
+      const data = await api<{ serial: string; state: string; model: string; esferaDeviceId?: string | null; sameDeviceAs?: string | null }[]>("list_usb_devices");
       setUsbDevices(Array.isArray(data) ? data : []);
     } catch (err) {
       console.warn("Falha ao buscar dispositivos ADB nativos:", err);

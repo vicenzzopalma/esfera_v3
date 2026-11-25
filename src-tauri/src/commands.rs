@@ -419,6 +419,42 @@ fn device_id_from_serial(serial: &str) -> String {
     }
 }
 
+/// Serial ADB de rede (`ip:porta`): volátil, nunca identifica aparelho sozinho.
+fn is_network_transport(serial: &str) -> bool {
+    !crate::db::lan_ip_of(serial).is_empty() || (serial.contains(':') && serial.contains('.'))
+}
+
+/// Item #40: este transporte ADB pertence ao cartão `dev`?
+/// 1. ID físico lido no transporte (`adb_hw`) é a única prova: casa só se for o ID do cartão.
+/// 2. Sem ID lido: serial USB é físico e vale pelo valor exato (inclusive o ID legado "ESF-<8>").
+/// 3. Sem ID lido em `ip:porta`: falha fechado. Transporte "device" sem ID nunca liga ninguém pelo
+///    IP; só o pedido de permissão ("unauthorized") no endereço EXATO aparece como "conectando".
+fn transport_matches_device(dev: &Device, adb_serial: &str, adb_state: &str, adb_hw: Option<&str>) -> bool {
+    let dev_hw = dev.esfera_device_id.as_deref().unwrap_or("").trim();
+    if let Some(hw) = adb_hw.map(str::trim).filter(|h| !h.is_empty()) {
+        return !dev_hw.is_empty() && hw.eq_ignore_ascii_case(dev_hw);
+    }
+    if !is_network_transport(adb_serial) {
+        return adb_serial == dev.serial
+            || dev.current_adb_address.as_deref() == Some(adb_serial)
+            || (!dev_hw.is_empty() && device_id_from_serial(adb_serial).eq_ignore_ascii_case(dev_hw));
+    }
+    adb_state == "unauthorized" && dev.current_adb_address.as_deref() == Some(adb_serial)
+}
+
+/// Item #40: o cartão está online no ADB local? Só pelo ID físico lido em um transporte "device"
+/// (ou pelo serial USB físico quando o ID ainda não foi lido). IP salvo no banco não conta.
+fn adb_local_online_by_id(
+    dev: &Device,
+    active: &[AdbDeviceInfo],
+    hw_ids: &std::collections::HashMap<String, String>,
+) -> bool {
+    active.iter().any(|adb_d| {
+        adb_d.state == "device"
+            && transport_matches_device(dev, &adb_d.serial, &adb_d.state, hw_ids.get(&adb_d.serial).map(String::as_str))
+    })
+}
+
 /// Cruzamento determinístico entre um cartão local (`d`) e um registro VPS (`live`).
 /// Retorna `true` se pertencerem ao MESMO celular físico, testando em ordem de
 /// precedência (subtarefa 2):
@@ -437,10 +473,14 @@ fn device_matches_live(d: &Device, live: &serde_json::Value) -> bool {
     }
     let esfera_id_up = esfera_id.to_uppercase();
 
-    // (a) esfera_device_id exato
+    // (a) esfera_device_id exato. Item #40: cartão com OUTRO ID físico nunca casa pelos
+    // critérios de serial/IP abaixo (o IP é volátil).
     if let Some(ref local_id) = d.esfera_device_id {
         if local_id.eq_ignore_ascii_case(&esfera_id) {
             return true;
+        }
+        if !local_id.trim().is_empty() {
+            return false;
         }
     }
 
@@ -799,17 +839,7 @@ pub async fn get_devices(state: State<'_, AppState>, token: String, company_id: 
                 .filter(|adb_d| {
                     let dev_hw = dev.esfera_device_id.as_deref().unwrap_or("");
                     let adb_hw = adb_hw_ids.get(&adb_d.serial).map(String::as_str);
-                    // Âncora: ID de hardware resolvido do aparelho conectado (USB ou TCP)
-                    if !dev_hw.is_empty() {
-                        if let Some(hw) = adb_hw {
-                            return hw.eq_ignore_ascii_case(dev_hw);
-                        }
-                    }
-                    // Sem ID resolvido (ex.: unauthorized): casa por transporte
-                    adb_d.serial == dev.serial
-                        || dev.current_adb_address.as_deref() == Some(&adb_d.serial)
-                        || (!dev.ip.is_empty() && (adb_d.serial == dev.ip || adb_d.serial.starts_with(&format!("{}:", dev.ip))))
-                        || (!dev_hw.is_empty() && device_id_from_serial(&adb_d.serial).eq_ignore_ascii_case(dev_hw))
+                    transport_matches_device(dev, &adb_d.serial, &adb_d.state, adb_hw)
                 })
                 .max_by_key(|adb_d| match adb_d.state.as_str() {
                     "device" => 2,
@@ -928,14 +958,8 @@ pub async fn get_devices(state: State<'_, AppState>, token: String, company_id: 
                 .position(|d| device_matches_live(d, live));
 
             if let Some(pos) = existing_pos {
-                let adb_local_online = active_adb_list.iter().any(|adb_d| {
-                    adb_d.state == "device"
-                        && (adb_d.serial == refreshed_db[pos].serial
-                            || refreshed_db[pos].current_adb_address.as_deref() == Some(&adb_d.serial)
-                            || (!refreshed_db[pos].ip.is_empty()
-                                && (adb_d.serial == refreshed_db[pos].ip
-                                    || adb_d.serial.starts_with(&format!("{}:", refreshed_db[pos].ip)))))
-                });
+                // Item #40: "online no ADB local" só pelo ID físico lido no transporte, nunca pelo IP salvo.
+                let adb_local_online = adb_local_online_by_id(&refreshed_db[pos], &active_adb_list, &adb_hw_ids);
                 if adb_local_online {
                     refreshed_db[pos].status = "online".to_string();
                 } else if is_vps_active {
@@ -1006,14 +1030,7 @@ pub async fn get_devices(state: State<'_, AppState>, token: String, company_id: 
                 if let Some(ref id) = dev.esfera_device_id {
                     let local_tunnel_up = crate::tunnel_server::is_tunnel_active(id);
                     if !local_tunnel_up && !live_ids.contains(id) {
-                        let adb_local_online = active_adb_list.iter().any(|adb_d| {
-                            adb_d.state == "device"
-                                && (adb_d.serial == dev.serial
-                                    || dev.current_adb_address.as_deref() == Some(&adb_d.serial)
-                                    || (!dev.ip.is_empty()
-                                        && (adb_d.serial == dev.ip
-                                            || adb_d.serial.starts_with(&format!("{}:", dev.ip)))))
-                        });
+                        let adb_local_online = adb_local_online_by_id(dev, &active_adb_list, &adb_hw_ids);
                         if !adb_local_online {
                             dev.status = "offline".to_string();
                             dev.via_tunnel = false;
@@ -1041,6 +1058,12 @@ pub async fn get_devices(state: State<'_, AppState>, token: String, company_id: 
         let mut final_deduped: Vec<Device> = Vec::new();
         for dev in refreshed_db {
             if let Some(pos) = final_deduped.iter().position(|existing| {
+                // Item #40: dois IDs físicos diferentes são dois aparelhos, mesmo dividindo IP/endereço velho.
+                if let (Some(a), Some(b)) = (existing.esfera_device_id.as_deref(), dev.esfera_device_id.as_deref()) {
+                    if !a.trim().is_empty() && !b.trim().is_empty() {
+                        return a.eq_ignore_ascii_case(b);
+                    }
+                }
                 // Match prioritário por EsferaDeviceId
                 (existing.esfera_device_id.is_some() && dev.esfera_device_id.is_some() && existing.esfera_device_id == dev.esfera_device_id)
                 // Match por serial exato
@@ -1300,11 +1323,12 @@ pub async fn connect_adb_device(
             let all_devs = state_db.get_devices(company_id);
             log_connect(&format!("[CONNECT] get_devices_end count={}", all_devs.len()));
 
+            // Item #40: IP / ip:porta é volátil e não aponta cadastro; só o ID físico (ou serial USB).
+            let target_is_network = is_network_transport(&target_ip) || target_ip.parse::<std::net::Ipv4Addr>().is_ok();
             let existing_dev = all_devs.into_iter().find(|d| {
-                d.ip == target_ip
-                    || d.serial == target_ip
-                    || d.current_adb_address.as_deref() == Some(&target_ip)
-                    || d.esfera_device_id.as_deref() == Some(&target_ip)
+                d.esfera_device_id.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(&target_ip))
+                    || (!target_is_network
+                        && (d.serial == target_ip || d.current_adb_address.as_deref() == Some(&target_ip)))
             });
             log_connect(&format!("[CONNECT] existing_lookup_end found={}", existing_dev.is_some()));
 
@@ -1379,6 +1403,12 @@ pub async fn connect_adb_device(
 
             let serial = format!("{}:{}", target_ip, target_port);
 
+            // Item #40: sem resposta não há ID físico para ler; nada é vinculado pelo IP
+            // (antes criava "ESF-<ip>" ou herdava o cadastro de quem teve esse IP).
+            if !is_local_tcp_open && target_is_network {
+                log_connect("[CONNECT] local_adb_unreachable — nada vinculado (sem ID físico)");
+                return Err(format!("{} não respondeu. Nada foi vinculado: o aparelho só é ligado ao cadastro depois de ler o ID físico dele. Confira a rede e a depuração Wi-Fi.", serial));
+            }
             // Se o TCP local NÃO responder em 1.5s: NENHUM COMANDO ADB É EXECUTADO!
             if !is_local_tcp_open {
                 log_connect("[CONNECT] local_adb_unreachable — bypassing all adb commands");
@@ -1563,7 +1593,8 @@ pub async fn pair_and_connect_adb_device(
             company_id,
             device_number,
             sector,
-            esfera_device_id: None,
+            // Item #40: grava pelo ID físico lido (sem ele o upsert cairia no casamento por endereço).
+            esfera_device_id: Some(persistent_id),
             current_adb_address: Some(wireless_serial),
             last_seen_utc: Some(chrono::Utc::now().to_rfc3339()),
             via_tunnel: false,
@@ -1616,12 +1647,16 @@ pub fn update_device(state: State<'_, AppState>, token: String, mut device: Devi
         device.current_adb_address.clone().unwrap_or_default()
     };
 
-    let actual_esfera_id = if !target_serial.is_empty() {
-        AdbManager::get_persistent_device_id(&target_serial)
-            .or_else(|| device.esfera_device_id.clone())
-            .unwrap_or_else(|| target_serial.clone())
+    // Item #40: o ID físico já cadastrado manda. Ler o ID pelo serial/endereço salvo só quando o
+    // cadastro ainda não tem ID: o "ip:porta" velho pode estar com OUTRO celular agora, e o nome
+    // iria para a identidade errada.
+    let stored_id = device.esfera_device_id.clone().filter(|e| !e.trim().is_empty());
+    let actual_esfera_id = if let Some(id) = stored_id {
+        id
+    } else if !target_serial.is_empty() {
+        AdbManager::get_persistent_device_id(&target_serial).unwrap_or_else(|| target_serial.clone())
     } else {
-        device.esfera_device_id.clone().unwrap_or_default()
+        String::new()
     };
 
     if !actual_esfera_id.is_empty() {
@@ -3372,11 +3407,48 @@ pub fn update_device_package_status(
 // USB / PAIRING
 // ============================================================
 
+/// Entrada do ADB para o modal Conectar, com o ID físico lido nela (Item #40). O modal casa o
+/// cadastro por esse ID, nunca pelo IP; e avisa quando a mesma entrada física aparece no cabo e no Wi-Fi.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsbDeviceView {
+    pub serial: String,
+    pub state: String,
+    pub model: String,
+    pub esfera_device_id: Option<String>,
+    /// Serial de outra entrada (cabo x Wi-Fi) do MESMO aparelho físico, quando há.
+    pub same_device_as: Option<String>,
+}
+
+/// Item #40: marca entradas do mesmo aparelho físico. Wi-Fi e cabo com o mesmo ID físico se
+/// apontam; cabo "offline"/"unauthorized" (sem ID lido) aponta para o Wi-Fi cujo ID legado
+/// ("ESF-" + 8 primeiros do serial USB) é o dele.
+fn link_same_physical(views: &mut [UsbDeviceView]) {
+    let snapshot: Vec<(String, Option<String>)> = views.iter().map(|v| (v.serial.clone(), v.esfera_device_id.clone())).collect();
+    for v in views.iter_mut() {
+        let mine = v.esfera_device_id.clone().filter(|e| !e.trim().is_empty());
+        let usb_legacy = if is_network_transport(&v.serial) { String::new() } else { device_id_from_serial(&v.serial) };
+        v.same_device_as = snapshot.iter().find(|(serial, id)| {
+            serial != &v.serial
+                && id.as_deref().is_some_and(|id| {
+                    mine.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(id))
+                        || (mine.is_none() && !usb_legacy.is_empty() && usb_legacy.eq_ignore_ascii_case(id))
+                })
+        }).map(|(serial, _)| serial.clone());
+    }
+}
+
 #[tauri::command]
-pub async fn list_usb_devices(state: State<'_, AppState>, token: String) -> Result<Vec<AdbDeviceInfo>, String> {
+pub async fn list_usb_devices(state: State<'_, AppState>, token: String) -> Result<Vec<UsbDeviceView>, String> {
     validate_session(&state.sessions, &token)?;
     tauri::async_runtime::spawn_blocking(move || {
-        AdbManager::list_devices()
+        let list = AdbManager::list_devices()?;
+        let mut views: Vec<UsbDeviceView> = list.into_iter().map(|d| {
+            let esfera_device_id = if d.state == "device" { resolve_hw_id_cached(&d.serial) } else { None };
+            UsbDeviceView { serial: d.serial, state: d.state, model: d.model, esfera_device_id, same_device_as: None }
+        }).collect();
+        link_same_physical(&mut views);
+        Ok(views)
     }).await.map_err(|e| e.to_string())?
 }
 
@@ -3595,11 +3667,12 @@ pub async fn force_enable_wireless_adb(
             let all_devs = state_db.get_devices(company_id);
             log_connect(&format!("[CONNECT] get_devices_end count={}", all_devs.len()));
 
+            // Item #40: IP / ip:porta é volátil e não aponta cadastro; só o ID físico (ou serial USB).
+            let serial_is_network = is_network_transport(&serial) || serial.parse::<std::net::Ipv4Addr>().is_ok();
             let existing_dev = all_devs.into_iter().find(|d| {
-                d.serial == serial
-                    || d.esfera_device_id.as_deref() == Some(&serial)
-                    || d.ip == serial
-                    || d.current_adb_address.as_deref() == Some(&serial)
+                d.esfera_device_id.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(&serial))
+                    || (!serial_is_network
+                        && (d.serial == serial || d.current_adb_address.as_deref() == Some(&serial)))
             });
             log_connect(&format!("[CONNECT] existing_lookup_end found={}", existing_dev.is_some()));
 
@@ -3678,6 +3751,10 @@ pub async fn force_enable_wireless_adb(
             // Se NÃO for USB físico E o TCP local NÃO responder em 1.5s: NENHUM COMANDO ADB É EXECUTADO!
             if !is_usb_attached && !is_local_tcp_open {
                 log_connect("[CONNECT] local_adb_unreachable — bypassing all adb commands");
+                if serial_is_network {
+                    // Item #40: sem resposta não há ID físico para ler; nada é vinculado pelo IP.
+                    return Err(format!("{} não respondeu. Nada foi vinculado: o aparelho só é ligado ao cadastro depois de ler o ID físico dele.", serial));
+                }
                 let esfera_id = existing_dev
                     .as_ref()
                     .and_then(|d| d.esfera_device_id.clone())
@@ -6892,4 +6969,74 @@ pub async fn konfiansa_fast_fetch_portfolio(
 pub async fn konfiansa_fast_warmup(state: State<'_, AppState>, token: String) -> Result<(), String> {
     require_cadence_manager(&state, &token)?;
     tokio::task::spawn_blocking(crate::konfiansa_fast::warmup).await.map_err(|e| e.to_string())?
+}
+
+// Item #40: na sincronização de aparelhos, o ID físico lido no transporte é a única prova.
+#[cfg(test)]
+mod identity_by_id_sync_tests {
+    use super::*;
+    use crate::db::identity_by_id_tests::{dhcp_fixture, row, A2_ID, A6_ID, ADDR};
+    use serde_json::json;
+
+    fn adb(serial: &str, state: &str) -> AdbDeviceInfo {
+        AdbDeviceInfo { serial: serial.into(), state: state.into(), model: String::new() }
+    }
+
+    #[test]
+    fn ip_que_o_dhcp_deu_ao_2_nao_liga_o_6() {
+        let db = dhcp_fixture("sync");
+        let a2 = row(&db, A2_ID);
+        let a6 = row(&db, A6_ID);
+        let lista = vec![adb(ADDR, "device")];
+        let mut ids = std::collections::HashMap::new();
+        ids.insert(ADDR.to_string(), A2_ID.to_string());
+        assert!(adb_local_online_by_id(&a2, &lista, &ids));
+        assert!(!adb_local_online_by_id(&a6, &lista, &ids), "Aparelho 6 não fica online pelo endereço velho");
+    }
+
+    #[test]
+    fn ip_porta_sem_id_lido_nao_liga_ninguem() {
+        let db = dhcp_fixture("sync_unknown");
+        let a6 = row(&db, A6_ID);
+        let a2 = row(&db, A2_ID);
+        let lista = vec![adb(ADDR, "device")];
+        let ids = std::collections::HashMap::new();
+        assert!(!adb_local_online_by_id(&a6, &lista, &ids));
+        assert!(!adb_local_online_by_id(&a2, &lista, &ids));
+        assert!(!transport_matches_device(&a6, ADDR, "device", None));
+        // Só o pedido de permissão no endereço EXATO aparece como "conectando".
+        assert!(transport_matches_device(&a6, ADDR, "unauthorized", None));
+        assert!(!transport_matches_device(&a6, "192.168.1.63:40001", "unauthorized", None));
+    }
+
+    #[test]
+    fn serial_usb_e_fisico_e_continua_valendo() {
+        let db = dhcp_fixture("sync_usb");
+        let a6 = row(&db, A6_ID);
+        assert!(transport_matches_device(&a6, "5A323K71N", "device", None));
+        assert!(transport_matches_device(&a6, "5A323K71N", "device", Some(A6_ID)));
+        assert!(!transport_matches_device(&a6, "5A323K71N", "device", Some(A2_ID)));
+    }
+
+    #[test]
+    fn registro_da_vps_com_outro_id_nao_casa_pelo_ip() {
+        let db = dhcp_fixture("sync_vps");
+        let a6 = row(&db, A6_ID);
+        let live = json!({"esfera_device_id": A2_ID, "status": "online", "current_adb_address": ADDR, "ip": "192.168.1.63"});
+        assert!(!device_matches_live(&a6, &live));
+        assert!(device_matches_live(&row(&db, A2_ID), &live));
+    }
+
+    #[test]
+    fn cabo_offline_e_wifi_do_mesmo_aparelho_ficam_ligados_no_modal() {
+        let mut views = vec![
+            UsbDeviceView { serial: "52005950023225a3".into(), state: "offline".into(), model: String::new(), esfera_device_id: None, same_device_as: None },
+            UsbDeviceView { serial: ADDR.into(), state: "device".into(), model: String::new(), esfera_device_id: Some(A2_ID.into()), same_device_as: None },
+            UsbDeviceView { serial: "5A323K71N".into(), state: "offline".into(), model: String::new(), esfera_device_id: None, same_device_as: None },
+        ];
+        link_same_physical(&mut views);
+        assert_eq!(views[0].same_device_as.as_deref(), Some(ADDR));
+        assert_eq!(views[1].same_device_as, None, "Wi-Fi com ID não aponta para cabo sem ID lido");
+        assert_eq!(views[2].same_device_as, None, "Aparelho 6 não é o 2");
+    }
 }

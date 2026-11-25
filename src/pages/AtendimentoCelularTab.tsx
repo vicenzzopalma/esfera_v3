@@ -249,13 +249,11 @@ export default function AtendimentoCelularTab() {
     }
 
     const findCompanyDev = (serial: string): Device | undefined => {
+      // Item #40: endereço ATUAL exato primeiro (um cadastro por vez); IP salvo é volátil e não casa.
       const s = serial.trim().toLowerCase();
-      const ipOnly = s.split(":")[0];
-      return companyDevices.find(
-        (cd) =>
-          cd.serial.toLowerCase() === s ||
-          (cd.currentAdbAddress && cd.currentAdbAddress.toLowerCase() === s) ||
-          (ipOnly.includes(".") && cd.ip && cd.ip.toLowerCase() === ipOnly),
+      return (
+        companyDevices.find((cd) => !!cd.currentAdbAddress && cd.currentAdbAddress.toLowerCase() === s) ||
+        companyDevices.find((cd) => cd.serial.toLowerCase() === s)
       );
     };
 

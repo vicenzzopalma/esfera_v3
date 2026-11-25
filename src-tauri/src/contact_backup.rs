@@ -285,25 +285,52 @@ struct BackupTarget {
     name: String,
 }
 
-fn resolve_backup_target(db: &Database, serial: &str) -> BackupTarget {
-    let found = db.get_all_devices().into_iter().find(|d| {
-        d.serial == serial || d.current_adb_address.as_deref() == Some(serial) || d.esfera_device_id.as_deref() == Some(serial)
-    });
+fn is_network_address(serial: &str) -> bool {
+    !crate::db::lan_ip_of(serial).is_empty() || (serial.contains(':') && serial.contains('.'))
+}
+
+fn resolve_backup_target(db: &Database, serial: &str) -> Result<BackupTarget, String> {
+    resolve_backup_target_with(db, serial, AdbManager::read_persistent_device_id)
+}
+
+/// Item #40: de quem é a agenda lida em `serial`. Em `ip:porta` o ID físico é lido NO aparelho antes
+/// de escolher o cadastro (o IP salvo pode ser de outro celular); sem ler o ID, a cópia não é gravada.
+fn resolve_backup_target_with(
+    db: &Database,
+    serial: &str,
+    read_id: impl FnOnce(&str) -> Result<Option<String>, String>,
+) -> Result<BackupTarget, String> {
+    let devices = db.get_all_devices();
+    let found = if is_network_address(serial) {
+        let real = read_id(serial)?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("Não deu para ler o ID físico em {}; a cópia dos contatos ficou para depois (nada foi gravado em outro aparelho)", serial))?;
+        let by_id = devices.into_iter().find(|d| d.esfera_device_id.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(real.trim())));
+        if by_id.is_none() {
+            let legacy = format!("serial:{}", serial);
+            return Ok(BackupTarget { key: real.trim().to_string(), legacy_key: legacy, company_id: 0, name: serial.to_string() });
+        }
+        by_id
+    } else {
+        devices.into_iter().find(|d| {
+            d.serial == serial || d.current_adb_address.as_deref() == Some(serial) || d.esfera_device_id.as_deref() == Some(serial)
+        })
+    };
     match found {
         Some(d) => {
             let keys = device_keys(&d);
-            BackupTarget {
+            Ok(BackupTarget {
                 key: keys[0].clone(),
                 legacy_key: keys[keys.len() - 1].clone(),
                 company_id: d.company_id,
                 name: if d.name.trim().is_empty() { d.serial.clone() } else { d.name.clone() },
-            }
+            })
         }
         None => {
             // Aparelho fora do cadastro: a identidade gravada nele (só leitura), senão o serial.
             let legacy = format!("serial:{}", serial);
             let key = AdbManager::get_persistent_device_id(serial).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| legacy.clone());
-            BackupTarget { key, legacy_key: legacy, company_id: 0, name: serial.to_string() }
+            Ok(BackupTarget { key, legacy_key: legacy, company_id: 0, name: serial.to_string() })
         }
     }
 }
@@ -319,7 +346,7 @@ pub fn take_snapshot(db: &Database, serial: &str, reason: &str) -> Result<Contac
     let serial = serial.trim();
     if serial.is_empty() { return Err("Informe o aparelho".into()); }
     let _vez = SNAPSHOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let target = resolve_backup_target(db, serial);
+    let target = resolve_backup_target(db, serial)?;
     let contacts = read_device_contacts(&mut |cmd| AdbManager::execute_shell(serial, cmd, QUERY_TIMEOUT_SECS))?;
     let summary = db.apply_contact_snapshot(&target.key, &target.legacy_key, target.company_id, serial, reason, &contacts, &db_now())?;
     println!(
@@ -1068,5 +1095,40 @@ Row: 11 raw_contact_id=8, mimetype=vnd.android.cursor.item/phone_v2, data1=+55 7
         assert!(snapshot_due(Some((SNAPSHOT_EVERY, true)), false));
         assert!(!snapshot_due(Some((Duration::from_secs(60), false)), false));
         assert!(snapshot_due(Some((RETRY_AFTER, false)), false));
+    }
+}
+
+// Item #40: a cópia dos contatos lidos em ip:porta vai para o ID físico lido no aparelho.
+#[cfg(test)]
+mod identity_by_id_snapshot_tests {
+    use super::*;
+    use crate::db::identity_by_id_tests::{dhcp_fixture, A2_ID, ADDR};
+
+    #[test]
+    fn snapshot_em_192_168_1_63_grava_no_aparelho_2_nunca_no_6() {
+        // Estado do bug: os dois cadastros ainda apontam para 192.168.1.63:5555.
+        let db = dhcp_fixture("snapshot");
+        let alvo = resolve_backup_target_with(&db, ADDR, |_| Ok(Some(A2_ID.to_string()))).unwrap();
+        assert_eq!(alvo.key, A2_ID);
+        assert_eq!(alvo.name, "2");
+
+        let c = DeviceContact { raw_contact_id: 1, display_name: "Ana".into(), phones: vec!["+55 75 98805-2539".into()], phone_digits: vec!["5575988052539".into()], account_name: String::new(), account_type: String::new() };
+        db.apply_contact_snapshot(&alvo.key, &alvo.legacy_key, alvo.company_id, ADDR, "teste", &[c], "2026-11-25 10:10:00").unwrap();
+        assert_eq!(db.list_contact_backup(&[A2_ID.into()]).unwrap().len(), 1);
+        assert!(db.list_contact_backup(&["ESF-5A323K71".into()]).unwrap().is_empty(), "nada vai para o Aparelho 6");
+    }
+
+    #[test]
+    fn sem_ler_o_id_no_ip_a_copia_nao_e_gravada() {
+        let db = dhcp_fixture("snapshot_fail");
+        assert!(resolve_backup_target_with(&db, ADDR, |_| Ok(None)).is_err());
+        assert!(resolve_backup_target_with(&db, ADDR, |_| Err("device offline".into())).is_err());
+    }
+
+    #[test]
+    fn serial_usb_continua_valendo_direto() {
+        let db = dhcp_fixture("snapshot_usb");
+        let alvo = resolve_backup_target_with(&db, "5A323K71N", |_| panic!("USB é físico: não precisa ler")).unwrap();
+        assert_eq!(alvo.key, "ESF-5A323K71");
     }
 }
