@@ -312,12 +312,12 @@ pub fn record_cadence_history(processo: i64, situacao: i32, stage: &str, phone: 
 // Ponte com o Konfiansa (compilada na 1ª vez com o csc do .NET Framework)
 // ------------------------------------------------------------------
 
-fn bridge_dir() -> PathBuf {
+pub(crate) fn bridge_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     base.join("esfera_v3").join("konfiansa")
 }
 
-fn ensure_bridge() -> Result<PathBuf, String> {
+pub(crate) fn ensure_bridge() -> Result<PathBuf, String> {
     let dir = bridge_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("pasta da ponte do Konfiansa: {}", e))?;
     let src = dir.join("KonfiansaBridge.cs");

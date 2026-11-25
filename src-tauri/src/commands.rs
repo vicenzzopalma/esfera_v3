@@ -6773,3 +6773,44 @@ pub fn skip_live_cadence_item(state: State<'_, AppState>, token: String, item_id
     let session = require_cadence_manager(&state, &token)?;
     state.db.live_cadence_skip(item_id, &session.username)
 }
+
+// ------------------------------------------------------------------
+// Konfiansa "quase-API" para Campanhas (konfiansa_fast.rs)
+// ------------------------------------------------------------------
+
+/// Carteira do cobrador (padrão: Marcela) pronta para importar na campanha: fora de Acordo e de
+/// Aguardando Retorno do Credor, com o melhor celular fora de opt-out e as colunas do
+/// Identificador de Corpo. Cache de 60 s; `force_refresh` consulta o Konfiansa na hora.
+/// Só master e gestor (a mesma trava da Régua Ao Vivo: é a carteira inteira).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn konfiansa_fast_fetch_portfolio(
+    state: State<'_, AppState>,
+    token: String,
+    cobrador_cod: Option<i64>,
+    credor_cod: Option<i64>,
+    exclude_situacoes: Option<Vec<i64>>,
+    min_dias_atraso: Option<i64>,
+    max_dias_atraso: Option<i64>,
+    check_vps_suppression: bool,
+    force_refresh: bool,
+) -> Result<crate::konfiansa_fast::PortfolioResult, String> {
+    require_cadence_manager(&state, &token)?;
+    let opts = crate::konfiansa_fast::FetchOptions {
+        cobrador: cobrador_cod.unwrap_or(crate::konfiansa_fast::COBRADOR_MARCELA),
+        credor: credor_cod,
+        exclude_situacoes: exclude_situacoes.unwrap_or_default(),
+        min_dias_atraso,
+        max_dias_atraso,
+        check_vps: check_vps_suppression,
+        force_refresh,
+    };
+    crate::konfiansa_fast::fetch_portfolio(state.db.clone(), opts).await
+}
+
+/// Abre a conexão quente com o Konfiansa antes da primeira consulta (sem ler dados).
+#[tauri::command]
+pub async fn konfiansa_fast_warmup(state: State<'_, AppState>, token: String) -> Result<(), String> {
+    require_cadence_manager(&state, &token)?;
+    tokio::task::spawn_blocking(crate::konfiansa_fast::warmup).await.map_err(|e| e.to_string())?
+}

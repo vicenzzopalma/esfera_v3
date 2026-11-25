@@ -3,6 +3,7 @@
 //
 // Uso: KonfiansaBridge.exe --check
 //      KonfiansaBridge.exe --query-file <arquivo.sql>     (SQL em UTF-8; saída JSON em UTF-8)
+//      KonfiansaBridge.exe --serve                         (conexão quente: um pedido por linha, ver Serve)
 //
 // Servidor e serviço: registro HKCU\Software\Konfiansa (ServidorLocal, Servidor).
 // Pasta do app: a versão mais nova em %LOCALAPPDATA%\Apps\2.0 com Recovery.DatabaseClient.dll.
@@ -47,7 +48,8 @@ namespace EsferaKonfiansa
                     Query(File.ReadAllText(args[1], Encoding.UTF8));
                     return 0;
                 }
-                Console.Error.WriteLine("Uso: --check | --query-file <arquivo.sql>");
+                if (args.Length >= 1 && args[0] == "--serve") { Serve(); return 0; }
+                Console.Error.WriteLine("Uso: --check | --query-file <arquivo.sql> | --serve");
                 return 1;
             }
             catch (Exception ex)
@@ -132,6 +134,77 @@ namespace EsferaKonfiansa
             try
             {
                 DataTable dt = c.CarregaDataTable("sp_sqlexec '" + sql.Replace("'", "''") + "'");
+                Console.WriteLine(ToJson(dt));
+            }
+            finally { try { c.Close(); } catch { c.Abort(); } }
+        }
+
+        // Modo quente (--serve): uma conexão WCF autenticada fica aberta e atende um pedido por linha.
+        // Entrada: "PING", "QUIT" ou o SQL em Base64 (UTF-8). Saída: uma linha JSON por pedido,
+        // {"ok":true,"rows":[...]} | {"ok":true,"pong":"<hora do servidor>"} | {"ok":false,"error":"..."}.
+        // Queda de conexão: abre outra e repete o pedido uma vez. Erro do SQL não repete.
+        static dynamic _serveClient;
+
+        static void Serve()
+        {
+            var stdin = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
+            try { _serveClient = Client(); Console.WriteLine("{\"ok\":true,\"ready\":true}"); }
+            catch (Exception ex) { Console.WriteLine("{\"ok\":false,\"error\":\"" + Esc(Msg(ex)) + "\"}"); return; }
+            Console.Out.Flush();
+            string line;
+            while ((line = stdin.ReadLine()) != null)
+            {
+                line = line.Trim();
+                if (line == "") continue;
+                if (line == "QUIT") break;
+                string resp;
+                try { resp = ServeOne(line); }
+                catch (Exception ex) { resp = "{\"ok\":false,\"error\":\"" + Esc(Msg(ex)) + "\"}"; }
+                Console.WriteLine(resp);
+                Console.Out.Flush();
+            }
+            CloseServe();
+        }
+
+        static string ServeOne(string line)
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    if (_serveClient == null) _serveClient = Client();
+                    if (line == "PING")
+                    {
+                        DateTime dt = _serveClient.DataServ();
+                        return "{\"ok\":true,\"pong\":\"" + dt.ToString("yyyy-MM-dd HH:mm:ss") + "\"}";
+                    }
+                    string sql = Encoding.UTF8.GetString(Convert.FromBase64String(line));
+                    DataTable table = _serveClient.CarregaDataTable("sp_sqlexec '" + sql.Replace("'", "''") + "'");
+                    return "{\"ok\":true,\"rows\":" + ToJson(table) + "}";
+                }
+                catch (Exception ex)
+                {
+                    bool queda = (ex is CommunicationException && !(ex is FaultException)) || ex is TimeoutException || ex is ObjectDisposedException;
+                    if (!queda || attempt >= 1) throw;
+                    CloseServe();
+                }
+            }
+        }
+
+        static void CloseServe()
+        {
+            if (_serveClient == null) return;
+            try { _serveClient.Close(); } catch { try { _serveClient.Abort(); } catch { } }
+            _serveClient = null;
+        }
+
+        static string Msg(Exception ex)
+        {
+            return ex.Message + (ex.InnerException != null ? " | " + ex.InnerException.Message : "");
+        }
+
+        static string ToJson(DataTable dt)
+        {
                 var sb = new StringBuilder("[");
                 if (dt != null)
                 {
@@ -155,9 +228,7 @@ namespace EsferaKonfiansa
                     }
                 }
                 sb.Append(']');
-                Console.WriteLine(sb.ToString());
-            }
-            finally { try { c.Close(); } catch { c.Abort(); } }
+                return sb.ToString();
         }
 
         static string Esc(string s)
