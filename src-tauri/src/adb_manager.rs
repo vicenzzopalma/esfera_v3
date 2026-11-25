@@ -6999,6 +6999,162 @@ impl AdbManager {
     }
 }
 
+// ---------- Tela 100% ligada enquanto o Esfera estiver aberto (USB e Wi-Fi na bateria) ----------
+// `svc power stayon true` só segura a tela no carregador; na bateria quem segura é o
+// `screen_off_timeout` alto. Ao fechar o Esfera, tudo volta ao valor original de cada aparelho.
+
+pub const KEEP_AWAKE_TIMEOUT_MS: u64 = 2_147_483_647;
+pub const KEEP_AWAKE_FALLBACK_TIMEOUT_MS: u64 = 1_800_000;
+pub const DEFAULT_RESTORE_TIMEOUT_MS: u64 = 60_000;
+/// Valor lido igual ou acima disto é sobra de sessão que caiu sem restaurar: nunca vira "original".
+const KEEP_AWAKE_MAX_ORIGINAL_MS: u64 = 600_000;
+const KEEP_AWAKE_INTERVAL: Duration = Duration::from_secs(45);
+
+#[derive(Debug, Clone)]
+struct KeepAwakeOriginal {
+    address: String,
+    timeout_ms: u64,
+    stay_on: u32,
+}
+
+/// Valores originais por serial estável do aparelho (o endereço USB/Wi-Fi pode mudar na sessão).
+static ORIGINAL_SCREEN_TIMEOUTS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, KeepAwakeOriginal>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+static KEEP_AWAKE_STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn sanitize_original_timeout_ms(raw: Option<&str>) -> u64 {
+    raw.and_then(|r| r.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0 && *v < KEEP_AWAKE_MAX_ORIGINAL_MS)
+        .unwrap_or(DEFAULT_RESTORE_TIMEOUT_MS)
+}
+
+/// Tela apagada pelo `dumpsys power`/`display`. Saída vazia ou desconhecida = acesa (nunca acorda à toa).
+pub fn is_screen_off_from_dumpsys(output: &str) -> bool {
+    let low = output.to_lowercase();
+    low.contains("mwakefulness=asleep") || low.contains("mwakefulness=dozing") || low.contains("state=off")
+}
+
+fn shell_argv(cmd: &str) -> Vec<String> {
+    cmd.split_whitespace().map(String::from).collect()
+}
+
+pub fn keep_awake_enable_commands(timeout_ms: u64) -> Vec<Vec<String>> {
+    vec![
+        shell_argv("svc power stayon true"),
+        shell_argv(&format!("settings put system screen_off_timeout {}", timeout_ms)),
+    ]
+}
+
+pub fn keep_awake_restore_commands(original_timeout_ms: u64) -> Vec<Vec<String>> {
+    vec![
+        shell_argv("svc power stayon false"),
+        shell_argv(&format!("settings put system screen_off_timeout {}", original_timeout_ms)),
+    ]
+}
+
+/// Restauração completa: se o aparelho já ficava ligado no carregador (perfis câmera/servidor),
+/// devolve esse valor depois do `stayon false`.
+pub fn keep_awake_restore_plan(original_timeout_ms: u64, original_stay_on: u32) -> Vec<Vec<String>> {
+    let mut cmds = keep_awake_restore_commands(original_timeout_ms);
+    if original_stay_on != 0 {
+        cmds.push(shell_argv(&format!("settings put global stay_on_while_plugged_in {}", original_stay_on)));
+    }
+    cmds
+}
+
+/// Só acorda: nunca toca na tela (`input tap`) nem volta (`KEYCODE_BACK`).
+pub fn screen_wake_commands() -> Vec<Vec<String>> {
+    vec![shell_argv("input keyevent KEYCODE_WAKEUP"), shell_argv("wm dismiss-keyguard")]
+}
+
+impl AdbManager {
+    /// Aplica tela ligada em um aparelho. `key` é o serial estável; `address` é por onde falar agora.
+    pub fn apply_keep_screen_awake(key: &str, address: &str) -> Result<(), String> {
+        let known = ORIGINAL_SCREEN_TIMEOUTS.lock().map(|mut m| match m.get_mut(key) {
+            Some(o) => { o.address = address.to_string(); true }
+            None => false,
+        }).unwrap_or(false);
+        if !known {
+            // Sem ler o original não aplica: evita restaurar um valor inventado.
+            let raw = Self::execute_shell(address, "settings get system screen_off_timeout", 4)?;
+            let stay_on = Self::execute_shell(address, "settings get global stay_on_while_plugged_in", 4)
+                .ok().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0);
+            let original = KeepAwakeOriginal { address: address.to_string(), timeout_ms: sanitize_original_timeout_ms(Some(&raw)), stay_on };
+            if let Ok(mut m) = ORIGINAL_SCREEN_TIMEOUTS.lock() { m.entry(key.to_string()).or_insert(original); }
+        }
+        for c in keep_awake_enable_commands(KEEP_AWAKE_TIMEOUT_MS) {
+            Self::execute_shell(address, &c.join(" "), 4)?;
+        }
+        let aplicado = Self::execute_shell(address, "settings get system screen_off_timeout", 4)
+            .ok().and_then(|s| s.trim().parse::<u64>().ok());
+        if aplicado != Some(KEEP_AWAKE_TIMEOUT_MS) {
+            Self::execute_shell(address, &format!("settings put system screen_off_timeout {}", KEEP_AWAKE_FALLBACK_TIMEOUT_MS), 4)?;
+        }
+        let tela = Self::execute_shell(address, "dumpsys power | grep -E 'mWakefulness=|Display Power'", 5).unwrap_or_default();
+        if is_screen_off_from_dumpsys(&tela) {
+            println!("[TELA] {} com a tela apagada: acordando.", address);
+            for c in screen_wake_commands() {
+                let _ = Self::execute_shell(address, &c.join(" "), 4);
+            }
+        }
+        Ok(())
+    }
+
+    /// Vigia: 5 s depois do boot e a cada 45 s, mantém a tela ligada em todo aparelho online.
+    /// Erro em um aparelho não para os outros; quando ele volta, é reaplicado na rodada seguinte.
+    pub fn start_screen_keep_awake(db: std::sync::Arc<crate::db::Database>) {
+        KEEP_AWAKE_STOPPED.store(false, std::sync::atomic::Ordering::SeqCst);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(5));
+            loop {
+                if KEEP_AWAKE_STOPPED.load(std::sync::atomic::Ordering::SeqCst) { return; }
+                let mut vistos = std::collections::HashSet::new();
+                for dev in db.get_devices(0).into_iter().filter(|d| d.status == "online") {
+                    if !vistos.insert(dev.serial.clone()) { continue; }
+                    if KEEP_AWAKE_STOPPED.load(std::sync::atomic::Ordering::SeqCst) { return; }
+                    let address = dev.current_adb_address.clone().filter(|a| !a.trim().is_empty()).unwrap_or_else(|| dev.serial.clone());
+                    if let Err(e) = Self::apply_keep_screen_awake(&dev.serial, &address) {
+                        println!("[TELA] {} sem tela ligada nesta rodada: {}", address, e);
+                    }
+                }
+                std::thread::sleep(KEEP_AWAKE_INTERVAL);
+            }
+        });
+    }
+
+    /// Ao fechar o Esfera: para o vigia e devolve o original de cada aparelho, em paralelo,
+    /// esperando no máximo `budget` no total. Retorna quantos aparelhos confirmaram.
+    pub fn restore_screen_awake_all(budget: Duration) -> usize {
+        KEEP_AWAKE_STOPPED.store(true, std::sync::atomic::Ordering::SeqCst);
+        let originais: Vec<KeepAwakeOriginal> = ORIGINAL_SCREEN_TIMEOUTS.lock()
+            .map(|mut m| m.drain().map(|(_, o)| o).collect()).unwrap_or_default();
+        if originais.is_empty() { return 0; }
+        let deadline = Instant::now() + budget;
+        let (tx, rx) = mpsc::channel();
+        let total = originais.len();
+        for o in originais {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let ok = keep_awake_restore_plan(o.timeout_ms, o.stay_on).iter()
+                    .all(|c| Self::execute_shell_for(&o.address, &c.join(" "), Duration::from_secs(2)).is_ok());
+                let _ = tx.send(ok);
+            });
+        }
+        drop(tx);
+        let mut confirmados = 0;
+        for _ in 0..total {
+            let restante = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(restante) {
+                Ok(true) => confirmados += 1,
+                Ok(false) => {}
+                Err(_) => break,
+            }
+        }
+        println!("[TELA] restauração ao fechar: {}/{} aparelhos.", confirmados, total);
+        confirmados
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8805,5 +8961,65 @@ mod single_bubble_tests {
         assert!(AdbManager::adb_fallback_allowed("Oi, tudo bem?"));
         assert!(!AdbManager::adb_fallback_allowed("Linha 1\nLinha 2"), "Enter pode ser Enviar no WhatsApp");
         assert!(!AdbManager::adb_fallback_allowed("Olá"), "ADB não digita acento");
+    }
+}
+
+#[cfg(test)]
+mod screen_keep_awake_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_original_timeout_preserva_valor_normal() {
+        assert_eq!(sanitize_original_timeout_ms(Some("60000\n")), 60_000);
+        assert_eq!(sanitize_original_timeout_ms(Some("30000")), 30_000);
+        assert_eq!(sanitize_original_timeout_ms(Some("120000")), 120_000);
+    }
+
+    #[test]
+    fn sanitize_original_timeout_evita_salvar_valor_alto_de_crash() {
+        assert_eq!(sanitize_original_timeout_ms(Some("2147483647")), DEFAULT_RESTORE_TIMEOUT_MS);
+        assert_eq!(sanitize_original_timeout_ms(Some("1800000")), DEFAULT_RESTORE_TIMEOUT_MS);
+        assert_eq!(sanitize_original_timeout_ms(Some("null")), DEFAULT_RESTORE_TIMEOUT_MS);
+        assert_eq!(sanitize_original_timeout_ms(None), DEFAULT_RESTORE_TIMEOUT_MS);
+        assert_eq!(sanitize_original_timeout_ms(Some("0")), DEFAULT_RESTORE_TIMEOUT_MS);
+    }
+
+    #[test]
+    fn is_screen_off_detecta_apagada_e_preserva_acesa() {
+        assert!(is_screen_off_from_dumpsys("mWakefulness=Asleep"));
+        assert!(is_screen_off_from_dumpsys("mWakefulness=Dozing"));
+        assert!(is_screen_off_from_dumpsys("Display Power: state=OFF"));
+        assert!(!is_screen_off_from_dumpsys("mWakefulness=Awake\nDisplay Power: state=ON"));
+        assert!(!is_screen_off_from_dumpsys(""));
+    }
+
+    #[test]
+    fn keep_awake_commands_nunca_usam_tap_ou_back() {
+        let join = |c: &Vec<Vec<String>>| c.iter().map(|a| a.join(" ")).collect::<Vec<_>>();
+        let on = join(&keep_awake_enable_commands(KEEP_AWAKE_TIMEOUT_MS));
+        assert!(on.contains(&"svc power stayon true".to_string()));
+        assert!(on.contains(&"settings put system screen_off_timeout 2147483647".to_string()));
+        assert!(on.iter().all(|c| !c.contains("tap") && !c.contains("KEYCODE_BACK")));
+        let off = join(&keep_awake_restore_commands(60_000));
+        assert!(off.contains(&"svc power stayon false".to_string()));
+        assert!(off.contains(&"settings put system screen_off_timeout 60000".to_string()));
+        assert!(off.iter().all(|c| !c.contains("tap") && !c.contains("KEYCODE_BACK")));
+    }
+
+    #[test]
+    fn restauracao_devolve_stay_on_original_quando_aparelho_ja_tinha() {
+        let join = |c: Vec<Vec<String>>| c.iter().map(|a| a.join(" ")).collect::<Vec<_>>();
+        let sem = join(keep_awake_restore_plan(45_000, 0));
+        assert_eq!(sem, vec!["svc power stayon false", "settings put system screen_off_timeout 45000"]);
+        let com = join(keep_awake_restore_plan(60_000, 7));
+        assert_eq!(com.last().map(String::as_str), Some("settings put global stay_on_while_plugged_in 7"),
+            "perfil câmera/servidor que já ficava ligado no carregador continua igual depois de fechar");
+    }
+
+    #[test]
+    fn wake_commands_so_acordam_sem_tap_ou_back() {
+        let w = screen_wake_commands().iter().map(|a| a.join(" ")).collect::<Vec<_>>();
+        assert!(w.contains(&"input keyevent KEYCODE_WAKEUP".to_string()));
+        assert!(w.iter().all(|c| !c.contains("tap") && !c.contains("KEYCODE_BACK")));
     }
 }
