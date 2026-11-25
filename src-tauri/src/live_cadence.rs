@@ -457,6 +457,12 @@ fn in_list(ids: &[i64]) -> String {
 /// Títulos da carteira (credor + cobrador) nas situações aceitas, com a data do servidor.
 /// `Encerrado`: título encerrado no Konfiansa; `Recebido`: tem recebimento lançado.
 pub fn query_marcela_portfolio_sql(credor: i32, cobrador: i32) -> String {
+    query_marcela_portfolio_sql_for(credor, cobrador, None)
+}
+
+/// Igual a `query_marcela_portfolio_sql`, opcionalmente só de um processo (revalidação no envio).
+pub fn query_marcela_portfolio_sql_for(credor: i32, cobrador: i32, processo: Option<i64>) -> String {
+    let filtro = processo.map(|p| format!(" AND p.CodProcesso={}", p)).unwrap_or_default();
     let situacoes = SITUACOES_ACEITAS.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(",");
     format!(
         "SELECT p.CodProcesso AS Processo, p.CodDevedor AS Devedor, p.CodProcessoSituacao AS Situacao, \
@@ -468,9 +474,9 @@ pub fn query_marcela_portfolio_sql(credor: i32, cobrador: i32) -> String {
               AND ISNULL(r.CodParcela,'')=ISNULL(t.CodParcela,'')) THEN 1 ELSE 0 END AS Recebido, \
          CONVERT(varchar(10), CAST(GETDATE() AS date), 23) AS Hoje \
          FROM Processo p JOIN Cliente c ON c.CodCliente=p.CodDevedor JOIN ProcessoTitulo t ON t.CodProcesso=p.CodProcesso \
-         WHERE p.CodCliente={credor} AND p.CodCobrador={cobrador} AND p.CodProcessoSituacao IN ({situacoes}) AND t.DtaVencimento IS NOT NULL \
+         WHERE p.CodCliente={credor} AND p.CodCobrador={cobrador} AND p.CodProcessoSituacao IN ({situacoes}) AND t.DtaVencimento IS NOT NULL{filtro} \
          ORDER BY p.CodProcesso, t.DtaVencimento",
-        credor = credor, cobrador = cobrador, situacoes = situacoes
+        credor = credor, cobrador = cobrador, situacoes = situacoes, filtro = filtro
     )
 }
 
@@ -579,7 +585,12 @@ pub fn parse_portfolio(titulos: &[Value], cobrancas: &[Value], telefones: &[Valu
 
 /// Lê a carteira da Marcela no Konfiansa (3 consultas somente leitura). Qualquer erro = Err.
 pub fn fetch_marcela_portfolio() -> Result<(NaiveDate, Vec<KonfiansaProcessCandidate>), String> {
-    let titulos = crate::konfiansa_history::konfiansa_query(&query_marcela_portfolio_sql(MARCELA_CREDOR, MARCELA_COBRADOR))?;
+    fetch_marcela_portfolio_for(None)
+}
+
+/// Carteira inteira ou um processo só.
+pub fn fetch_marcela_portfolio_for(processo: Option<i64>) -> Result<(NaiveDate, Vec<KonfiansaProcessCandidate>), String> {
+    let titulos = crate::konfiansa_history::konfiansa_query(&query_marcela_portfolio_sql_for(MARCELA_CREDOR, MARCELA_COBRADOR, processo))?;
     let processos: Vec<i64> = titulos.iter().filter_map(|r| v_i64(r, "Processo")).collect::<HashSet<_>>().into_iter().collect();
     let devedores: Vec<i64> = titulos.iter().filter_map(|r| v_i64(r, "Devedor")).collect::<HashSet<_>>().into_iter().collect();
     let mut cobrancas = Vec::new();
@@ -666,6 +677,308 @@ pub async fn fetch_vps_suppressions(
         out.extend(parse_vps_response(status, &body, &docs)?);
     }
     Ok(out)
+}
+
+// ------------------------------------------------------------------
+// Governança, ciclo e envio (agendador)
+// ------------------------------------------------------------------
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::db::{Database, LiveCadenceConfig, LiveCadenceItem};
+
+/// Só master e gestor ligam a régua, editam os modelos, aprovam lote ou pulam item.
+pub fn can_manage_cadence(role: &str) -> bool {
+    role == "master" || role == "gestor"
+}
+
+/// Confere a configuração antes de salvar.
+pub fn validate_config(cfg: &LiveCadenceConfig) -> Result<(), String> {
+    if cfg.mode_30d != "confirm" && cfg.mode_30d != "auto" {
+        return Err("Modo do 30d deve ser Confirmar lote ou Automático.".into());
+    }
+    if !locked_30d_template_ok(&cfg.template_30d) {
+        return Err("O modelo de 30d precisa manter o bloco jurídico exato (empresa, CNPJ, processo, títulos e prazo de 48h); só o fechamento pode mudar.".into());
+    }
+    build_15d_message(&cfg.template_15d, "EMPRESA", None).map_err(|e| format!("Modelo de 15d: {}", e))?;
+    let low = cfg.template_15d.to_lowercase();
+    if low.contains("taxa") || low.contains("r$") || crate::dispatcher::find_link(&cfg.template_15d).is_some() {
+        return Err("O modelo de 15d não pode ter valores, taxa ou link.".into());
+    }
+    if cfg.enabled && !cfg.dry_run && cfg.device_ids.is_empty() {
+        return Err("Escolha pelo menos um celular antes de ligar o envio real.".into());
+    }
+    if cfg.company_id <= 0 {
+        return Err("Empresa da régua inválida.".into());
+    }
+    Ok(())
+}
+
+/// Status inicial do item: simulação; 30d em Confirmar lote espera aprovação; o resto vai aprovado.
+pub fn initial_item_status(stage: &str, dry_run: bool, mode_30d: &str) -> &'static str {
+    if dry_run {
+        "dry_run"
+    } else if stage == "30d" && mode_30d != "auto" {
+        "pending_approval"
+    } else {
+        "approved"
+    }
+}
+
+/// CNPJ (14) e CPF (11) formatados para a carta; outro tamanho fica como veio.
+pub fn fmt_document(doc: &str) -> String {
+    let d = digits(doc);
+    match d.len() {
+        14 => format!("{}.{}.{}/{}-{}", &d[..2], &d[2..5], &d[5..8], &d[8..12], &d[12..]),
+        11 => format!("{}.{}.{}-{}", &d[..3], &d[3..6], &d[6..9], &d[9..]),
+        _ => d,
+    }
+}
+
+/// Resumo de um ciclo (sem telefone nem documento).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CycleReport {
+    pub candidatos: usize,
+    pub elegiveis: usize,
+    pub itens: usize,
+    pub dry_run: bool,
+    pub por_motivo: BTreeMap<String, usize>,
+}
+
+/// Lote da consulta à VPS: um item por documento, com todos os celulares do CNPJ.
+pub fn vps_items_for(cands: &[KonfiansaProcessCandidate]) -> Vec<(String, Vec<String>)> {
+    let mut ordem: Vec<String> = Vec::new();
+    let mut por_doc: HashMap<String, Vec<String>> = HashMap::new();
+    for c in cands {
+        let doc = digits(&c.cnpj);
+        if doc.is_empty() { continue; }
+        let lista = por_doc.entry(doc.clone()).or_insert_with(|| { ordem.push(doc.clone()); vec![] });
+        for t in c.telefones.iter().filter_map(|t| normalize_mobile(t)) {
+            if !lista.contains(&t) && lista.len() < 20 { lista.push(t); }
+        }
+    }
+    ordem.into_iter().filter_map(|d| { let t = por_doc.remove(&d)?; (!t.is_empty()).then_some((d, t)) }).collect()
+}
+
+/// Texto do item para a decisão (15d ou 30d com bloco travado).
+pub fn message_for(cfg: &LiveCadenceConfig, d: &CadenceDecision) -> Result<String, String> {
+    match d.stage.as_deref() {
+        Some("30d") => build_locked_30d_message(&cfg.template_30d, &d.empresa, &fmt_document(&d.cnpj), d.processo, &d.titulos_lines, None, None, d.processo as u64),
+        Some("15d") => build_15d_message(&cfg.template_15d, &d.empresa, None),
+        _ => Err("estágio inválido".into()),
+    }
+}
+
+/// Planeja o ciclo com o que veio do Konfiansa e da VPS. Qualquer um com erro: registra, não
+/// grava item nenhum e devolve Err (a régua pausa sem enviar).
+pub fn plan_cycle(
+    db: &Database,
+    portfolio: Result<(NaiveDate, Vec<KonfiansaProcessCandidate>), String>,
+    vps: Result<HashMap<String, VpsSuppressionResult>, String>,
+    cfg: &LiveCadenceConfig,
+    dry_run: bool,
+) -> Result<CycleReport, String> {
+    let (today, cands) = match portfolio {
+        Ok(p) => p,
+        Err(e) => {
+            db.live_cadence_log("erro", "konfiansa_indisponivel", &e);
+            return Err(format!("Konfiansa indisponível: régua pausada sem enviar ({})", e));
+        }
+    };
+    let vps = match vps {
+        Ok(v) => v,
+        Err(e) => {
+            db.live_cadence_log("erro", "vps_indisponivel", &e);
+            return Err(format!("VPS indisponível: régua pausada sem enviar ({})", e));
+        }
+    };
+    let mut excluidos = HashSet::new();
+    for c in &cands {
+        for t in c.telefones.iter().filter_map(|t| normalize_mobile(t)) {
+            if db.live_cadence_excluded_phone(&t) { excluidos.insert(crate::db::Database::opt_out_key(&t)); }
+        }
+    }
+    let decisoes = evaluate_candidates(&cands, today, &vps, &excluidos, &db.live_cadence_sent_signatures(), &db.live_cadence_recent_cnpj_sends());
+    let mut rel = CycleReport { candidatos: cands.len(), dry_run, ..Default::default() };
+    for d in &decisoes {
+        if let Some(m) = &d.blocked {
+            *rel.por_motivo.entry(m.clone()).or_default() += 1;
+            continue;
+        }
+        let (Some(stage), Some(phone)) = (d.stage.as_deref(), d.phone.as_deref()) else { continue };
+        rel.elegiveis += 1;
+        let texto = match message_for(cfg, d) {
+            Ok(t) => t,
+            Err(e) => {
+                *rel.por_motivo.entry("campo_vazio".into()).or_default() += 1;
+                db.live_cadence_log("aviso", "texto_recusado", &format!("processo {}: {}", d.processo, e));
+                continue;
+            }
+        };
+        let status = initial_item_status(stage, dry_run, &cfg.mode_30d);
+        db.live_cadence_upsert_item(d.processo, d.situacao, &d.cnpj, &d.empresa, stage, phone, &d.titulos_lines, &d.signature, &texto, status)?;
+        rel.itens += 1;
+    }
+    db.live_cadence_log("info", "ciclo", &serde_json::to_string(&rel).unwrap_or_default());
+    Ok(rel)
+}
+
+static CYCLE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn fetch_portfolio_for(processo: Option<i64>) -> Result<(NaiveDate, Vec<KonfiansaProcessCandidate>), String> {
+    tokio::task::spawn_blocking(move || fetch_marcela_portfolio_for(processo)).await.map_err(|e| format!("consulta ao Konfiansa: {}", e))?
+}
+
+async fn fetch_vps_for(cands: &[KonfiansaProcessCandidate]) -> Result<HashMap<String, VpsSuppressionResult>, String> {
+    let cfg = crate::config::load_config();
+    let base = hub_base_url(&cfg.hub_address)?;
+    fetch_vps_suppressions(&base, &cfg.hub_token, JANELA_CONVERSA_DIAS, &vps_items_for(cands)).await
+}
+
+/// Ciclo completo: Konfiansa -> VPS -> decisões -> fila. `force_dry_run` (varredura manual com a
+/// régua desligada) só gera prévia.
+pub async fn run_cycle(db: Arc<Database>, force_dry_run: bool) -> Result<CycleReport, String> {
+    let _ciclo = CYCLE_LOCK.lock().await;
+    let cfg = db.live_cadence_config();
+    let dry_run = force_dry_run || cfg.dry_run || !cfg.enabled;
+    let portfolio = fetch_portfolio_for(None).await;
+    let vps = match &portfolio {
+        Ok((_, cands)) => fetch_vps_for(cands).await,
+        Err(_) => Err("não consultada (Konfiansa falhou)".into()),
+    };
+    let db2 = db.clone();
+    tokio::task::spawn_blocking(move || plan_cycle(&db2, portfolio, vps, &cfg, dry_run)).await.map_err(|e| e.to_string())?
+}
+
+/// Revalidação na hora do envio: o processo continua elegível no mesmo estágio, com a mesma
+/// assinatura e o mesmo telefone. Telefone diferente volta o item para a fila (30d em Confirmar
+/// lote pede nova aprovação).
+async fn revalidate(db: &Arc<Database>, cfg: &LiveCadenceConfig, item: &LiveCadenceItem) -> Result<(), String> {
+    let (today, cands) = fetch_portfolio_for(Some(item.processo)).await.map_err(|e| format!("konfiansa_indisponivel: {}", e))?;
+    let vps = fetch_vps_for(&cands).await.map_err(|e| format!("vps_indisponivel: {}", e))?;
+    let db2 = db.clone();
+    let decisoes = tokio::task::spawn_blocking(move || {
+        let mut excluidos = HashSet::new();
+        for c in &cands {
+            for t in c.telefones.iter().filter_map(|t| normalize_mobile(t)) {
+                if db2.live_cadence_excluded_phone(&t) { excluidos.insert(crate::db::Database::opt_out_key(&t)); }
+            }
+        }
+        evaluate_candidates(&cands, today, &vps, &excluidos, &db2.live_cadence_sent_signatures(), &db2.live_cadence_recent_cnpj_sends())
+    }).await.map_err(|e| e.to_string())?;
+    let d = decisoes.into_iter().find(|d| d.processo == item.processo).ok_or("ja_pago")?;
+    if let Some(m) = &d.blocked { return Err(m.clone()); }
+    if d.stage.as_deref() != Some(item.stage.as_str()) || d.signature != item.signature {
+        return Err("titulos_mudaram".into());
+    }
+    let phone = d.phone.clone().unwrap_or_default();
+    if phone != item.phone {
+        let texto = message_for(cfg, &d)?;
+        let status = initial_item_status(&item.stage, false, &cfg.mode_30d);
+        db.live_cadence_upsert_item(d.processo, d.situacao, &d.cnpj, &d.empresa, &item.stage, &phone, &d.titulos_lines, &d.signature, &texto, status)?;
+        return Err("telefone_trocado".into());
+    }
+    Ok(())
+}
+
+/// Até quantos envios uma rodada do agendador faz (o intervalo entre eles vem da fila da rede).
+const ENVIOS_POR_RODADA: usize = 3;
+
+/// Envia os itens aprovados (régua ligada, fora da simulação, dentro da janela comercial).
+pub async fn send_approved_items(db: Arc<Database>) -> Result<usize, String> {
+    let cfg = db.live_cadence_config();
+    if !cfg.enabled || cfg.dry_run || !crate::dispatcher::within_send_window() {
+        return Ok(0);
+    }
+    let mut enviados = 0;
+    for item in db.live_cadence_items_with_status("approved").into_iter().take(ENVIOS_POR_RODADA) {
+        if let Err(motivo) = revalidate(&db, &cfg, &item).await {
+            if motivo.starts_with("konfiansa_indisponivel") || motivo.starts_with("vps_indisponivel") {
+                db.live_cadence_log("erro", "revalidacao_falhou", &motivo);
+                return Err(motivo);
+            }
+            if motivo != "telefone_trocado" {
+                let _ = db.live_cadence_set_status(item.item_id, &["approved"], "bloqueado", &motivo);
+            }
+            db.live_cadence_log("info", "revalidacao", &format!("processo {}: {}", item.processo, motivo));
+            continue;
+        }
+        let Some((device, serial)) = pick_device(&db, &cfg) else {
+            db.live_cadence_log("aviso", "sem_aparelho", "nenhum celular autorizado online");
+            break;
+        };
+        let campanha = db.ensure_live_cadence_campaign(cfg.company_id, &item.stage)?;
+        let res = crate::dispatcher::send_cadence_message(db.clone(), device.clone(), serial, item.phone.clone(), item.message.clone(), campanha).await;
+        match res {
+            Ok(()) => {
+                db.live_cadence_mark_sent(item.item_id, campanha)?;
+                enviados += 1;
+                let logon = crate::config::load_config().konfiansa_logon;
+                let it = item.clone();
+                let hist = tokio::task::spawn_blocking(move || {
+                    crate::konfiansa_history::record_cadence_history(it.processo, it.situacao, &it.stage, &it.phone, &it.titulos, &logon)
+                }).await.map_err(|e| e.to_string()).and_then(|r| r);
+                match hist {
+                    Ok(r) => db.live_cadence_set_history(item.item_id, &r),
+                    Err(e) => {
+                        db.live_cadence_set_history(item.item_id, &format!("erro: {}", e));
+                        db.live_cadence_log("erro", "historico_konfiansa", &format!("processo {}: {}", item.processo, e));
+                    }
+                }
+                db.live_cadence_log("info", "enviado", &format!("processo {} estágio {}", item.processo, item.stage));
+            }
+            Err(e) if e.starts_with("SEM_WHATSAPP") => {
+                let _ = db.add_no_whatsapp(device.company_id, &item.phone, "regua_ao_vivo");
+                let _ = db.live_cadence_set_status(item.item_id, &["approved"], "sem_whatsapp", "número sem WhatsApp; próximo celular no próximo ciclo");
+                db.live_cadence_log("aviso", "sem_whatsapp", &format!("processo {}", item.processo));
+            }
+            Err(e) if e.starts_with("INCERTO") || e.starts_with("PARCIAL") || e.contains("pode ter saído") => {
+                let _ = db.live_cadence_set_status(item.item_id, &["approved"], "incerto", &e);
+                db.live_cadence_log("erro", "envio_incerto", &format!("processo {}", item.processo));
+            }
+            Err(e) => {
+                let _ = db.live_cadence_set_status(item.item_id, &["approved"], "failed", &e);
+                db.live_cadence_log("aviso", "envio_falhou", &format!("processo {}: {}", item.processo, e));
+            }
+        }
+    }
+    Ok(enviados)
+}
+
+/// Primeiro celular autorizado e online (serial atual para o ADB).
+fn pick_device(db: &Database, cfg: &LiveCadenceConfig) -> Option<(crate::db::Device, String)> {
+    db.get_devices(cfg.company_id).into_iter()
+        .filter(|d| d.status == "online")
+        .find(|d| cfg.device_ids.iter().any(|id| d.esfera_device_id.as_deref() == Some(id.as_str()) || d.serial == *id))
+        .map(|d| {
+            let serial = d.current_adb_address.clone().filter(|a| !a.trim().is_empty()).unwrap_or_else(|| d.serial.clone());
+            (d, serial)
+        })
+}
+
+/// Intervalo do agendador.
+const CICLO_SEGUNDOS: u64 = 600;
+
+/// Agendador em segundo plano: só age com a régua ligada. Ciclo com erro (Konfiansa ou VPS)
+/// não envia nada naquela rodada.
+pub fn start_worker(db: Arc<Database>) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(CICLO_SEGUNDOS)).await;
+            let cfg = db.live_cadence_config();
+            if !cfg.enabled { continue; }
+            match run_cycle(db.clone(), false).await {
+                Ok(_) => {
+                    if let Err(e) = send_approved_items(db.clone()).await {
+                        eprintln!("[REGUA] envio pausado: {}", e);
+                    }
+                }
+                Err(e) => eprintln!("[REGUA] ciclo pausado: {}", e),
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -976,5 +1289,133 @@ mod tests {
         assert!(parse_vps_response(200, &serde_json::json!({"ok": false}), &pedidos).is_err());
         assert!(parse_vps_response(200, &serde_json::json!({"ok": true, "resultados": {}}), &pedidos).is_err(), "documento pedido sem resposta");
         assert!(parse_vps_response(200, &serde_json::json!({"ok": true, "resultados": {CNPJ: {"telefones": {}}}}), &pedidos).is_err(), "sem cnpj_suprimido");
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+    use chrono::NaiveDate;
+
+    fn banco(nome: &str) -> Database {
+        let path = std::env::temp_dir().join(format!("esfera_regua_ciclo_{}_{}.db", nome, std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Database::init(path.to_string_lossy().as_ref()).unwrap()
+    }
+
+    fn hoje() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 11, 25).unwrap()
+    }
+
+    fn candidato(processo: i64, cnpj: &str, venc: NaiveDate) -> KonfiansaProcessCandidate {
+        KonfiansaProcessCandidate {
+            processo,
+            devedor: processo,
+            situacao: 48,
+            empresa: "EMPRESA TESTE LTDA".into(),
+            cnpj: cnpj.into(),
+            titulos: vec![KonfiansaTitle { titulo: format!("T{}", processo), especie: "DP".into(), vencimento: venc, pago: false, quitado_em_outro: false }],
+            cobrancas: vec![],
+            telefones: vec!["75988052539".into()],
+        }
+    }
+
+    fn vps(docs: &[&str]) -> HashMap<String, VpsSuppressionResult> {
+        docs.iter().map(|d| (d.to_string(), VpsSuppressionResult::default())).collect()
+    }
+
+    #[test]
+    fn live_cadence_rbac_so_master_e_gestor() {
+        assert!(can_manage_cadence("master"));
+        assert!(can_manage_cadence("gestor"));
+        assert!(!can_manage_cadence("colaborador"));
+        assert!(!can_manage_cadence(""));
+        assert!(!can_manage_cadence("Gestor"), "papel exato");
+    }
+
+    #[test]
+    fn live_cadence_validacao_da_configuracao() {
+        let mut c = LiveCadenceConfig::default();
+        validate_config(&c).unwrap();
+        c.mode_30d = "talvez".into();
+        assert!(validate_config(&c).is_err());
+        c.mode_30d = "auto".into();
+        c.template_30d = DEFAULT_TEMPLATE_30D.replace("[TITULOS]", "");
+        assert!(validate_config(&c).is_err(), "não remove marcador do bloco jurídico");
+        c.template_30d = DEFAULT_TEMPLATE_30D.replace("Agradecemos sua compreensão.", "Atenciosamente.");
+        validate_config(&c).unwrap();
+        c.template_15d = "Fatura vencida, taxa de emissão de boleto.".into();
+        assert!(validate_config(&c).is_err());
+        c.template_15d = "Fatura [SEM_ORIGEM] vencida.".into();
+        assert!(validate_config(&c).is_err());
+        c.template_15d = DEFAULT_TEMPLATE_15D.into();
+        c.enabled = true;
+        c.dry_run = false;
+        assert!(validate_config(&c).is_err(), "envio real sem celular");
+        c.device_ids = vec!["ESF-1".into()];
+        validate_config(&c).unwrap();
+    }
+
+    #[test]
+    fn live_cadence_status_inicial_por_modo() {
+        assert_eq!(initial_item_status("30d", true, "auto"), "dry_run");
+        assert_eq!(initial_item_status("15d", true, "confirm"), "dry_run");
+        assert_eq!(initial_item_status("30d", false, "confirm"), "pending_approval");
+        assert_eq!(initial_item_status("30d", false, "auto"), "approved");
+        assert_eq!(initial_item_status("15d", false, "confirm"), "approved");
+        assert_eq!(fmt_document("00000000000100"), "00.000.000/0001-00");
+        assert_eq!(fmt_document("12345678909"), "123.456.789-09");
+    }
+
+    #[test]
+    fn live_cadence_lote_da_vps_agrupa_por_documento() {
+        let mut a = candidato(1, "00000000000100", hoje());
+        a.telefones = vec!["75988052539".into(), "7533334444".into()];
+        let mut b = candidato(2, "00.000.000/0001-00", hoje());
+        b.telefones = vec!["75988050000".into(), "75988052539".into()];
+        let sem = candidato(3, "", hoje());
+        let itens = vps_items_for(&[a, b, sem]);
+        assert_eq!(itens, vec![("00000000000100".to_string(), vec!["5575988052539".to_string(), "5575988050000".to_string()])]);
+    }
+
+    #[test]
+    fn live_cadence_fail_closed_konfiansa_ou_vps_nao_grava_nada() {
+        let db = banco("failclosed");
+        let cfg = LiveCadenceConfig::default();
+        let cands = vec![candidato(1, "00000000000100", NaiveDate::from_ymd_opt(2026, 10, 1).unwrap())];
+        assert!(plan_cycle(&db, Err("timeout".into()), Ok(vps(&["00000000000100"])), &cfg, false).is_err());
+        assert!(plan_cycle(&db, Ok((hoje(), cands.clone())), Err("HTTP 503".into()), &cfg, false).is_err());
+        assert!(db.live_cadence_items(50).is_empty(), "nenhum item na falha");
+        let logs = db.live_cadence_logs(10);
+        assert!(logs.iter().any(|l| l.event == "konfiansa_indisponivel") && logs.iter().any(|l| l.event == "vps_indisponivel"));
+    }
+
+    #[test]
+    fn live_cadence_ciclo_simulacao_e_confirmar_lote() {
+        let db = banco("ciclo");
+        let mut cfg = LiveCadenceConfig::default();
+        let cands = vec![
+            candidato(1, "00000000000100", NaiveDate::from_ymd_opt(2026, 10, 1).unwrap()),
+            candidato(2, "00000000000200", NaiveDate::from_ymd_opt(2026, 11, 5).unwrap()),
+            candidato(3, "00000000000300", NaiveDate::from_ymd_opt(2026, 11, 20).unwrap()),
+        ];
+        let v = vps(&["00000000000100", "00000000000200", "00000000000300"]);
+        let rel = plan_cycle(&db, Ok((hoje(), cands.clone())), Ok(v.clone()), &cfg, true).unwrap();
+        assert_eq!((rel.candidatos, rel.elegiveis, rel.itens), (3, 2, 2));
+        assert_eq!(rel.por_motivo.get("abaixo_15d"), Some(&1));
+        assert!(db.live_cadence_items(50).iter().all(|i| i.status == "dry_run"), "simulação nunca aprova");
+        // Fora da simulação, Confirmar lote: 30d pendente, 15d aprovado.
+        cfg.dry_run = false;
+        plan_cycle(&db, Ok((hoje(), cands.clone())), Ok(v.clone()), &cfg, false).unwrap();
+        let itens = db.live_cadence_items(50);
+        let st = |p: i64| itens.iter().find(|i| i.processo == p).unwrap().status.clone();
+        assert_eq!((st(1).as_str(), st(2).as_str()), ("pending_approval", "approved"));
+        let carta = &itens.iter().find(|i| i.processo == 1).unwrap().message;
+        assert!(carta.contains("Prezado(a) EMPRESA TESTE LTDA - 00.000.000/0001-00") && carta.contains("DP - T1 - 01/10/2026"));
+        // Opt-out local do único celular: processo some da fila nova com motivo.
+        db.pooled_conn().unwrap().execute("INSERT INTO ESF_OptOut(CompanyId,PhoneDigits,Reason) VALUES(5,?1,'SAIR')", rusqlite::params![Database::opt_out_key("5575988052539")]).unwrap();
+        let rel = plan_cycle(&db, Ok((hoje(), cands)), Ok(v), &cfg, false).unwrap();
+        assert_eq!(rel.por_motivo.get("optout_telefone"), Some(&2));
+        assert_eq!(rel.itens, 0);
     }
 }

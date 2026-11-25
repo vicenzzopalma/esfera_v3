@@ -8125,3 +8125,399 @@ mod regua_retorno_tests {
         assert!(!fx.db.is_opted_out_any_company("5575988050000"));
     }
 }
+
+// ============================================================
+// RÉGUA AO VIVO 15d/30d (carteira da Marcela): configuração, fila e registro
+// ============================================================
+
+/// Configuração da régua (linha única). Padrão seguro: desligada, simulação e 30d com confirmação.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveCadenceConfig {
+    pub enabled: bool,
+    pub dry_run: bool,
+    /// "confirm" (Confirmar lote) ou "auto" (Automático), só para o 30d.
+    pub mode_30d: String,
+    pub device_ids: Vec<String>,
+    pub template_15d: String,
+    pub template_30d: String,
+    pub company_id: i32,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub updated_by: String,
+}
+
+impl Default for LiveCadenceConfig {
+    fn default() -> Self {
+        LiveCadenceConfig {
+            enabled: false,
+            dry_run: true,
+            mode_30d: "confirm".into(),
+            device_ids: vec![],
+            template_15d: crate::live_cadence::DEFAULT_TEMPLATE_15D.into(),
+            template_30d: crate::live_cadence::DEFAULT_TEMPLATE_30D.into(),
+            company_id: 1,
+            updated_at: String::new(),
+            updated_by: String::new(),
+        }
+    }
+}
+
+/// Item da fila da régua: um processo, um estágio, uma assinatura de títulos.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveCadenceItem {
+    pub item_id: i64,
+    pub processo: i64,
+    pub situacao: i32,
+    pub cnpj: String,
+    pub empresa: String,
+    pub stage: String,
+    pub phone: String,
+    pub titulos: Vec<String>,
+    pub signature: String,
+    pub message: String,
+    /// dry_run | pending_approval | approved | sent | skipped | sem_whatsapp | failed | incerto | bloqueado
+    pub status: String,
+    pub reason: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub sent_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveCadenceLog {
+    pub created_at: String,
+    pub level: String,
+    pub event: String,
+    pub detail: String,
+}
+
+/// Status que já usaram a assinatura (nunca repetem o envio): enviado ou incerto.
+const CADENCE_DONE: [&str; 2] = ["sent", "incerto"];
+
+const CADENCE_ITEM_COLS: &str = "ItemId,Processo,Situacao,Cnpj,Empresa,Stage,Phone,TitulosJson,Signature,Message,Status,Reason,CreatedAt,UpdatedAt,SentAt";
+
+fn cadence_item_row(r: &rusqlite::Row) -> rusqlite::Result<LiveCadenceItem> {
+    let titulos: String = r.get(7)?;
+    Ok(LiveCadenceItem {
+        item_id: r.get(0)?, processo: r.get(1)?, situacao: r.get(2)?, cnpj: r.get(3)?, empresa: r.get(4)?, stage: r.get(5)?,
+        phone: r.get(6)?, titulos: serde_json::from_str(&titulos).unwrap_or_default(), signature: r.get(8)?, message: r.get(9)?,
+        status: r.get(10)?, reason: r.get(11)?, created_at: r.get(12)?, updated_at: r.get(13)?, sent_at: r.get(14)?,
+    })
+}
+
+impl Database {
+    fn ensure_live_cadence_tables(&self) {
+        let _ = self.conn().execute_batch(
+            "CREATE TABLE IF NOT EXISTS ESF_LiveCadenceConfig (
+                Id INTEGER PRIMARY KEY CHECK (Id = 1), Json TEXT NOT NULL, UpdatedAt TEXT NOT NULL DEFAULT (datetime('now')), UpdatedBy TEXT NOT NULL DEFAULT '');
+             CREATE TABLE IF NOT EXISTS ESF_LiveCadenceItem (
+                ItemId INTEGER PRIMARY KEY AUTOINCREMENT, Processo INTEGER NOT NULL, Situacao INTEGER NOT NULL DEFAULT 0,
+                Cnpj TEXT NOT NULL DEFAULT '', Empresa TEXT NOT NULL DEFAULT '', Stage TEXT NOT NULL, Phone TEXT NOT NULL DEFAULT '',
+                TitulosJson TEXT NOT NULL DEFAULT '[]', Signature TEXT NOT NULL, Message TEXT NOT NULL DEFAULT '',
+                Status TEXT NOT NULL, Reason TEXT NOT NULL DEFAULT '', CreatedAt TEXT NOT NULL DEFAULT (datetime('now')),
+                UpdatedAt TEXT NOT NULL DEFAULT (datetime('now')), SentAt TEXT, ContactId INTEGER, HistoryRef TEXT NOT NULL DEFAULT '');
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_live_cadence_item_key ON ESF_LiveCadenceItem(Processo, Stage, Signature);
+             CREATE INDEX IF NOT EXISTS idx_live_cadence_item_status ON ESF_LiveCadenceItem(Status, UpdatedAt);
+             CREATE TABLE IF NOT EXISTS ESF_LiveCadenceLog (
+                LogId INTEGER PRIMARY KEY AUTOINCREMENT, CreatedAt TEXT NOT NULL DEFAULT (datetime('now')),
+                Level TEXT NOT NULL, Event TEXT NOT NULL, Detail TEXT NOT NULL DEFAULT '');",
+        );
+    }
+
+    /// Configuração salva (ou o padrão seguro).
+    pub fn live_cadence_config(&self) -> LiveCadenceConfig {
+        self.ensure_live_cadence_tables();
+        self.conn()
+            .query_row("SELECT Json, UpdatedAt, UpdatedBy FROM ESF_LiveCadenceConfig WHERE Id=1", [], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            })
+            .ok()
+            .and_then(|(json, at, by)| serde_json::from_str::<LiveCadenceConfig>(&json).ok().map(|mut c| { c.updated_at = at; c.updated_by = by; c }))
+            .unwrap_or_default()
+    }
+
+    pub fn save_live_cadence_config(&self, cfg: &LiveCadenceConfig, user: &str) -> Result<(), String> {
+        self.ensure_live_cadence_tables();
+        let json = serde_json::to_string(cfg).map_err(|e| e.to_string())?;
+        self.conn().execute(
+            "INSERT INTO ESF_LiveCadenceConfig(Id,Json,UpdatedAt,UpdatedBy) VALUES(1,?1,datetime('now'),?2)
+             ON CONFLICT(Id) DO UPDATE SET Json=excluded.Json, UpdatedAt=excluded.UpdatedAt, UpdatedBy=excluded.UpdatedBy",
+            params![json, user],
+        ).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Registro da régua (sem telefone nem documento no texto).
+    pub fn live_cadence_log(&self, level: &str, event: &str, detail: &str) {
+        self.ensure_live_cadence_tables();
+        let _ = self.conn().execute("INSERT INTO ESF_LiveCadenceLog(Level,Event,Detail) VALUES(?1,?2,?3)", params![level, event, detail]);
+    }
+
+    pub fn live_cadence_logs(&self, limit: i64) -> Vec<LiveCadenceLog> {
+        self.ensure_live_cadence_tables();
+        let conn = self.conn();
+        let Ok(mut stmt) = conn.prepare("SELECT CreatedAt,Level,Event,Detail FROM ESF_LiveCadenceLog ORDER BY LogId DESC LIMIT ?1") else { return vec![]; };
+        stmt.query_map(params![limit], |r| Ok(LiveCadenceLog { created_at: r.get(0)?, level: r.get(1)?, event: r.get(2)?, detail: r.get(3)? }))
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    /// (processo, estágio, assinatura) já enviados ou incertos: nunca repetem.
+    pub fn live_cadence_sent_signatures(&self) -> std::collections::HashSet<(i64, String, String)> {
+        self.ensure_live_cadence_tables();
+        let conn = self.conn();
+        let Ok(mut stmt) = conn.prepare("SELECT Processo, Stage, Signature FROM ESF_LiveCadenceItem WHERE Status IN ('sent','incerto')") else { return Default::default(); };
+        stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Último envio da régua por CNPJ (data local do envio).
+    pub fn live_cadence_recent_cnpj_sends(&self) -> std::collections::HashMap<String, chrono::NaiveDate> {
+        self.ensure_live_cadence_tables();
+        let conn = self.conn();
+        let Ok(mut stmt) = conn.prepare("SELECT Cnpj, max(date(SentAt,'localtime')) FROM ESF_LiveCadenceItem WHERE Status IN ('sent','incerto') AND SentAt IS NOT NULL GROUP BY Cnpj") else { return Default::default(); };
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map(|rows| rows.filter_map(|r| r.ok())
+                .filter_map(|(c, d)| chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok().map(|d| (c, d)))
+                .collect())
+            .unwrap_or_default()
+    }
+
+    /// Telefone descartado pela régua: descadastro em qualquer empresa ou sem WhatsApp em
+    /// qualquer empresa. Falha fechada.
+    pub fn live_cadence_excluded_phone(&self, phone: &str) -> bool {
+        let key = Self::opt_out_key(phone);
+        if key.is_empty() { return true; }
+        self.is_opted_out_any_company(phone)
+            || self.conn().query_row("SELECT EXISTS(SELECT 1 FROM ESF_NoWhatsApp WHERE PhoneDigits=?1)", params![key], |r| r.get::<_, bool>(0)).unwrap_or(true)
+    }
+
+    pub fn live_cadence_item(&self, item_id: i64) -> Option<LiveCadenceItem> {
+        self.ensure_live_cadence_tables();
+        self.conn().query_row(&format!("SELECT {} FROM ESF_LiveCadenceItem WHERE ItemId=?1", CADENCE_ITEM_COLS), params![item_id], cadence_item_row).ok()
+    }
+
+    pub fn live_cadence_items(&self, limit: i64) -> Vec<LiveCadenceItem> {
+        self.ensure_live_cadence_tables();
+        let conn = self.conn();
+        let Ok(mut stmt) = conn.prepare(&format!("SELECT {} FROM ESF_LiveCadenceItem ORDER BY UpdatedAt DESC, ItemId DESC LIMIT ?1", CADENCE_ITEM_COLS)) else { return vec![]; };
+        stmt.query_map(params![limit], cadence_item_row).map(|rows| rows.filter_map(|r| r.ok()).collect()).unwrap_or_default()
+    }
+
+    pub fn live_cadence_items_with_status(&self, status: &str) -> Vec<LiveCadenceItem> {
+        self.ensure_live_cadence_tables();
+        let conn = self.conn();
+        let Ok(mut stmt) = conn.prepare(&format!("SELECT {} FROM ESF_LiveCadenceItem WHERE Status=?1 ORDER BY ItemId", CADENCE_ITEM_COLS)) else { return vec![]; };
+        stmt.query_map(params![status], cadence_item_row).map(|rows| rows.filter_map(|r| r.ok()).collect()).unwrap_or_default()
+    }
+
+    /// Grava a decisão na fila. Regras: enviado/incerto/pulado nunca mudam; aprovado só continua
+    /// aprovado se o telefone for o mesmo (troca de telefone volta para aprovação quando o novo
+    /// status pede aprovação); pendente/simulação/falha/sem WhatsApp recebem o novo estado.
+    pub fn live_cadence_upsert_item(
+        &self,
+        processo: i64,
+        situacao: i32,
+        cnpj: &str,
+        empresa: &str,
+        stage: &str,
+        phone: &str,
+        titulos: &[String],
+        signature: &str,
+        message: &str,
+        status: &str,
+    ) -> Result<i64, String> {
+        self.ensure_live_cadence_tables();
+        let conn = self.conn();
+        let titulos_json = serde_json::to_string(titulos).map_err(|e| e.to_string())?;
+        let atual: Option<(i64, String, String)> = conn.query_row(
+            "SELECT ItemId, Status, Phone FROM ESF_LiveCadenceItem WHERE Processo=?1 AND Stage=?2 AND Signature=?3",
+            params![processo, stage, signature], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).optional().map_err(|e| e.to_string())?;
+        let Some((id, st, fone)) = atual else {
+            conn.execute(
+                "INSERT INTO ESF_LiveCadenceItem(Processo,Situacao,Cnpj,Empresa,Stage,Phone,TitulosJson,Signature,Message,Status) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![processo, situacao, cnpj, empresa, stage, phone, titulos_json, signature, message, status],
+            ).map_err(|e| e.to_string())?;
+            return Ok(conn.last_insert_rowid());
+        };
+        if CADENCE_DONE.contains(&st.as_str()) || st == "skipped" {
+            return Ok(id);
+        }
+        if st == "approved" && fone == phone {
+            // Prévia aprovada não muda: sai exatamente o texto que foi aprovado.
+            conn.execute("UPDATE ESF_LiveCadenceItem SET Situacao=?2, UpdatedAt=datetime('now') WHERE ItemId=?1", params![id, situacao]).map_err(|e| e.to_string())?;
+            return Ok(id);
+        }
+        conn.execute(
+            "UPDATE ESF_LiveCadenceItem SET Situacao=?2,Cnpj=?3,Empresa=?4,Phone=?5,TitulosJson=?6,Message=?7,Status=?8,Reason='',UpdatedAt=datetime('now') WHERE ItemId=?1",
+            params![id, situacao, cnpj, empresa, phone, titulos_json, message, status],
+        ).map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    /// Muda o status de um item que esteja num dos status `from`. Devolve se mudou.
+    pub fn live_cadence_set_status(&self, item_id: i64, from: &[&str], to: &str, reason: &str) -> Result<bool, String> {
+        self.ensure_live_cadence_tables();
+        let atual: Option<String> = self.conn().query_row("SELECT Status FROM ESF_LiveCadenceItem WHERE ItemId=?1", params![item_id], |r| r.get(0))
+            .optional().map_err(|e| e.to_string())?;
+        match atual {
+            Some(st) if from.contains(&st.as_str()) => {
+                let sent = if to == "sent" || to == "incerto" { ", SentAt=datetime('now')" } else { "" };
+                self.conn().execute(&format!("UPDATE ESF_LiveCadenceItem SET Status=?2, Reason=?3, UpdatedAt=datetime('now'){} WHERE ItemId=?1", sent),
+                    params![item_id, to, reason]).map_err(|e| e.to_string())?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Aprova itens de 30d pendentes. Devolve quantos foram aprovados.
+    pub fn live_cadence_approve(&self, item_ids: &[i64], user: &str) -> Result<usize, String> {
+        let mut n = 0;
+        for id in item_ids {
+            if self.live_cadence_set_status(*id, &["pending_approval"], "approved", &format!("aprovado por {}", user))? { n += 1; }
+        }
+        Ok(n)
+    }
+
+    /// Pula um item que ainda não saiu.
+    pub fn live_cadence_skip(&self, item_id: i64, user: &str) -> Result<bool, String> {
+        self.live_cadence_set_status(item_id, &["dry_run", "pending_approval", "approved", "sem_whatsapp", "failed", "bloqueado"], "skipped", &format!("pulado por {}", user))
+    }
+
+    /// Campanha de sistema da régua (credor 598, retorno ligado para todos os números), criada uma vez.
+    pub fn ensure_live_cadence_campaign(&self, company_id: i32, stage: &str) -> Result<i32, String> {
+        let nome = format!("Régua Ao Vivo {} (Tecnoponto)", stage);
+        let conn = self.conn();
+        if let Some(id) = conn.query_row("SELECT CampaignId FROM ESF_Campaign WHERE CompanyId=?1 AND CampaignName=?2 AND ExcluidoEm IS NULL",
+            params![company_id, nome], |r| r.get::<_, i32>(0)).optional().map_err(|e| e.to_string())? {
+            return Ok(id);
+        }
+        conn.execute(
+            "INSERT INTO ESF_Campaign(CampaignName,MessageBody,CompanyId,Status,SelectedDevices,ReturnNumber,KonfiansaCredor) VALUES(?1,'',?2,'system','[]','*',?3)",
+            params![nome, company_id, crate::live_cadence::MARCELA_CREDOR],
+        ).map_err(|e| e.to_string())?;
+        Ok(conn.last_insert_rowid() as i32)
+    }
+
+    /// Envio confirmado: contato enviado na campanha de sistema (para retornos e relatório) e item fechado.
+    pub fn live_cadence_mark_sent(&self, item_id: i64, campaign_id: i32) -> Result<(), String> {
+        let item = self.live_cadence_item(item_id).ok_or("item da régua não encontrado")?;
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO ESF_Contact(CampaignId,ContactName,Phone,Status,SentAt,Document,SentMessage) VALUES(?1,?2,?3,'sent',datetime('now'),?4,?5)",
+            params![campaign_id, item.empresa, item.phone, item.cnpj, item.message],
+        ).map_err(|e| e.to_string())?;
+        let contact = conn.last_insert_rowid();
+        conn.execute(
+            "UPDATE ESF_LiveCadenceItem SET Status='sent', SentAt=datetime('now'), UpdatedAt=datetime('now'), ContactId=?2 WHERE ItemId=?1",
+            params![item_id, contact],
+        ).map_err(|e| e.to_string())?;
+        conn.execute("UPDATE ESF_Campaign SET SentContacts=(SELECT COUNT(*) FROM ESF_Contact WHERE CampaignId=?1 AND Status='sent'), TotalContacts=(SELECT COUNT(*) FROM ESF_Contact WHERE CampaignId=?1), UpdatedAt=datetime('now') WHERE CampaignId=?1",
+            params![campaign_id]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Referência do histórico gravado no Konfiansa (ou o erro), no item.
+    pub fn live_cadence_set_history(&self, item_id: i64, history: &str) {
+        let _ = self.conn().execute("UPDATE ESF_LiveCadenceItem SET HistoryRef=?2, UpdatedAt=datetime('now') WHERE ItemId=?1", params![item_id, history]);
+    }
+}
+
+#[cfg(test)]
+mod live_cadence_db_tests {
+    use super::*;
+
+    fn banco(nome: &str) -> Database {
+        let path = std::env::temp_dir().join(format!("esfera_regua_db_{}_{}.db", nome, std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Database::init(path.to_string_lossy().as_ref()).unwrap()
+    }
+
+    fn item(db: &Database, stage: &str, phone: &str, status: &str) -> i64 {
+        db.live_cadence_upsert_item(1, 48, "00000000000100", "EMPRESA TESTE", stage, phone, &["DP - 1 - 01/10/2026".into()], "sig1", "texto", status).unwrap()
+    }
+
+    #[test]
+    fn live_cadence_config_padrao_seguro_e_salva() {
+        let db = banco("config");
+        let c = db.live_cadence_config();
+        assert!(!c.enabled && c.dry_run && c.mode_30d == "confirm" && c.device_ids.is_empty());
+        assert_eq!(c.template_30d, crate::live_cadence::DEFAULT_TEMPLATE_30D);
+        let mut novo = c.clone();
+        novo.enabled = true;
+        novo.mode_30d = "auto".into();
+        db.save_live_cadence_config(&novo, "gestor1").unwrap();
+        let lido = db.live_cadence_config();
+        assert!(lido.enabled && lido.mode_30d == "auto" && lido.updated_by == "gestor1");
+    }
+
+    #[test]
+    fn live_cadence_fila_simulacao_aprovacao_e_troca_de_telefone() {
+        let db = banco("fila");
+        let id = item(&db, "30d", "5575988052539", "dry_run");
+        assert_eq!(db.live_cadence_item(id).unwrap().status, "dry_run");
+        // Saiu da simulação no modo Confirmar lote: vira pendente.
+        assert_eq!(item(&db, "30d", "5575988052539", "pending_approval"), id);
+        assert_eq!(db.live_cadence_item(id).unwrap().status, "pending_approval");
+        // Novo ciclo não aprova sozinho.
+        item(&db, "30d", "5575988052539", "pending_approval");
+        assert_eq!(db.live_cadence_item(id).unwrap().status, "pending_approval");
+        assert_eq!(db.live_cadence_approve(&[id], "gestor").unwrap(), 1);
+        assert_eq!(db.live_cadence_approve(&[id], "gestor").unwrap(), 0, "aprovar duas vezes não conta");
+        // Mesmo telefone: aprovado continua aprovado e a prévia não muda.
+        db.live_cadence_upsert_item(1, 48, "00000000000100", "EMPRESA TESTE", "30d", "5575988052539", &[], "sig1", "outro texto", "pending_approval").unwrap();
+        let it = db.live_cadence_item(id).unwrap();
+        assert_eq!((it.status.as_str(), it.message.as_str()), ("approved", "texto"));
+        // sem_whatsapp no telefone 1: o novo telefone exige nova aprovação no Confirmar lote.
+        assert!(db.live_cadence_set_status(id, &["approved"], "sem_whatsapp", "SEM_WHATSAPP").unwrap());
+        item(&db, "30d", "5575988050000", "pending_approval");
+        let it = db.live_cadence_item(id).unwrap();
+        assert_eq!((it.status.as_str(), it.phone.as_str()), ("pending_approval", "5575988050000"));
+        // Aprovado e telefone trocado: volta para aprovação.
+        db.live_cadence_approve(&[id], "gestor").unwrap();
+        item(&db, "30d", "5575988051111", "pending_approval");
+        assert_eq!(db.live_cadence_item(id).unwrap().status, "pending_approval");
+        // Pulado nunca volta.
+        assert!(db.live_cadence_skip(id, "gestor").unwrap());
+        item(&db, "30d", "5575988051111", "pending_approval");
+        assert_eq!(db.live_cadence_item(id).unwrap().status, "skipped");
+    }
+
+    #[test]
+    fn live_cadence_enviado_nao_repete_e_conta_intervalo_do_cnpj() {
+        let db = banco("enviado");
+        let c = db.ensure_live_cadence_campaign(1, "30d").unwrap();
+        assert_eq!(db.ensure_live_cadence_campaign(1, "30d").unwrap(), c, "campanha de sistema única");
+        assert_eq!(db.campaign_konfiansa_credor(c), 598);
+        let id = item(&db, "30d", "5575988052539", "approved");
+        db.live_cadence_mark_sent(id, c).unwrap();
+        assert!(db.live_cadence_sent_signatures().contains(&(1, "30d".to_string(), "sig1".to_string())));
+        assert!(db.live_cadence_recent_cnpj_sends().contains_key("00000000000100"));
+        assert_eq!(db.get_contacts(c).iter().filter(|x| x.status == "sent").count(), 1);
+        item(&db, "30d", "5575988050000", "approved");
+        assert_eq!(db.live_cadence_item(id).unwrap().status, "sent", "enviado nunca reabre");
+        // Incerto também nunca repete.
+        let id2 = db.live_cadence_upsert_item(2, 48, "1", "E", "15d", "5575988052539", &[], "sig2", "t", "approved").unwrap();
+        db.live_cadence_set_status(id2, &["approved"], "incerto", "INCERTO").unwrap();
+        assert!(db.live_cadence_sent_signatures().contains(&(2, "15d".to_string(), "sig2".to_string())));
+    }
+
+    #[test]
+    fn live_cadence_telefone_excluido_por_optout_ou_sem_whatsapp_em_qualquer_empresa() {
+        let db = banco("excluido");
+        assert!(!db.live_cadence_excluded_phone("5575988052539"));
+        db.add_no_whatsapp(9, "5575988052539", "teste").unwrap();
+        assert!(db.live_cadence_excluded_phone("+55 75 98805-2539"));
+        assert!(!db.live_cadence_excluded_phone("5575988050000"));
+        db.conn().execute("INSERT INTO ESF_OptOut(CompanyId,PhoneDigits,Reason) VALUES(3,?1,'SAIR')", params![Database::opt_out_key("5575988050000")]).unwrap();
+        assert!(db.live_cadence_excluded_phone("5575988050000"));
+        assert!(db.live_cadence_excluded_phone(""), "sem número: fora");
+    }
+}

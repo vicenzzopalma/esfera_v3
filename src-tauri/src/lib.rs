@@ -159,6 +159,7 @@ pub fn run() {
             dispatcher::Dispatcher::start_agent_update_loop(db_arc_clone.clone());
             konfiansa_history::start(db_arc_clone.clone());
             retorno_negociador::start(db_arc_clone.clone());
+            live_cadence::start_worker(db_arc_clone.clone());
             // Cópia de segurança dos contatos: ao aparecer online e a cada 6 horas, um aparelho por vez.
             contact_backup::start(db_arc_clone.clone());
             adb_manager::AdbManager::start_status_monitor(db_arc_clone);
@@ -234,6 +235,11 @@ pub fn run() {
             get_campaign_contacts,
             import_campaign_contacts,
             inspect_campaign_variables,
+            get_live_cadence_state,
+            save_live_cadence_config,
+            run_live_cadence_scan_now,
+            approve_live_cadence_30d_items,
+            skip_live_cadence_item,
             get_campaign_sent_report,
             get_konfiansa_histories,
             // Números de disparo (Evolution + repasse, via hub)

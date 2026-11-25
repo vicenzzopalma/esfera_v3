@@ -2606,6 +2606,59 @@ pub async fn send_manual_message(db: Arc<Database>, device: crate::db::Device, s
     }).await.map_err(|e| format!("Falha no envio manual: {}", e))?
 }
 
+/// Envio da Régua Ao Vivo: mesma fila da rede, trava do aparelho, limites do chip e intervalo das
+/// campanhas, mas a carta sai numa bolha única com as quebras de linha preservadas (conta 1 no teto).
+/// A tentativa fica na campanha de sistema da régua (retornos e freio por resposta). Horário e
+/// descadastro (em qualquer empresa) são conferidos de novo com o aparelho travado.
+pub async fn send_cadence_message(db: Arc<Database>, device: crate::db::Device, serial: String, phone: String, message: String, campaign_id: i32) -> Result<(), String> {
+    let parts = AdbManager::single_bubble_part(&message);
+    if parts.len() != 1 { return Err("Mensagem da régua vazia.".into()); }
+    if let Some(reason) = db.network_send_block_reason(device.id) { return Err(format!("Rede deste aparelho pausada: {}", reason)); }
+    let gate = crate::network_manager::gate_for(&db, device.id);
+    let network_guard = timeout(Duration::from_secs(MANUAL_GATE_WAIT_SECS), gate.lock()).await
+        .map_err(|_| "A rede está ocupada com outros envios.".to_string())?;
+    let wait = db.network_limit_wait_for(1)?;
+    if wait > 0 { return Err(format!("Teto da rede atingido. Próxima tentativa em até {} min.", wait.div_ceil(60))); }
+    let Some((network_guard, device_guard)) = lock_device_after_gate(network_guard, device.id) else {
+        return Err("Aparelho ocupado.".into());
+    };
+    let chips = db.get_chips(device.id);
+    if chips.len() != 1 { return Err("Cadastre exatamente um chip no aparelho para aplicar os limites de envio.".into()); }
+    let cooldown = db.chip_cooldown_seconds(chips[0].id)?;
+    if cooldown > 0 { return Err(format!("O chip deste aparelho está em descanso por mais {} s.", cooldown)); }
+    let interval = { use rand::Rng; rand::thread_rng().gen_range(30..=90) };
+    let elapsed = network_guard.as_ref().map(|(id, t)| (*id, t.elapsed().as_secs()));
+    let gap = network_gap(elapsed, device.id, interval);
+    if gap > 0 { sleep(Duration::from_secs(gap)).await; }
+    let network_guard = NetworkSendGuard(network_guard, device.id);
+    spawn_blocking(move || {
+        let _network_guard = network_guard;
+        let _device_guard = device_guard;
+        AdbManager::ensure_dispatch_target(&serial).map_err(|e| format!("Aparelho indisponível: {}", e))?;
+        let company = device.company_id;
+        let check = || within_send_window()
+            && import_opt_out_from_device(&db, &serial, company)
+            && !db.is_opted_out_any_company(&phone);
+        if !check() { return Err("Envio bloqueado: fora do horário, descadastro ou aparelho indisponível.".into()); }
+        let chips = db.get_chips(device.id);
+        if chips.len() != 1 { return Err("Cadastre exatamente um chip no aparelho para aplicar os limites de envio.".into()); }
+        let chip = &chips[0];
+        let attempt = db.reserve_chip_attempt(chip, company, campaign_id, &phone, false)?;
+        prepare_temp_contact_for_send(&serial, &phone);
+        let result = AdbManager::send_whatsapp_parts(&serial, &phone, &parts, None, &check);
+        record_send_source(&db, attempt, &serial);
+        if let Err(ref e) = result {
+            if e.starts_with("CONTA_RESTRITA:") {
+                let _ = db.set_chip_restriction(chip.id, "banido", "9999-12-31 23:59:59");
+            }
+        }
+        if let Err(e) = db.finish_chip_attempt(attempt, result.is_ok()) {
+            return Err(format!("INCERTO: a mensagem pode ter saído, mas a tentativa não foi registrada: {}", e));
+        }
+        result
+    }).await.map_err(|e| format!("Falha no envio da régua: {}", e))?
+}
+
 
 #[cfg(test)]
 mod dispatcher_tests {

@@ -6414,3 +6414,88 @@ mod detector_tests {
     }
 }
 // ref: vpm-517e566c8c
+
+// ============================================================
+// RÉGUA AO VIVO 15d/30d (Tecnoponto — carteira da Marcela)
+// ============================================================
+
+/// Estado da régua para a tela: configuração, fila, registro, contadores e se o usuário opera.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveCadenceState {
+    pub config: crate::db::LiveCadenceConfig,
+    pub items: Vec<crate::db::LiveCadenceItem>,
+    pub logs: Vec<crate::db::LiveCadenceLog>,
+    pub status_counts: std::collections::BTreeMap<String, usize>,
+    pub last_cycle: Option<crate::live_cadence::CycleReport>,
+    pub can_manage: bool,
+}
+
+/// Sessão de quem pode operar a régua (master ou gestor).
+fn require_cadence_manager(state: &AppState, token: &str) -> Result<crate::session::UserSession, String> {
+    let session = validate_session(&state.sessions, token)?;
+    if !crate::live_cadence::can_manage_cadence(&session.role) {
+        return Err("Somente master e gestor operam a Régua Ao Vivo.".into());
+    }
+    Ok(session)
+}
+
+#[tauri::command]
+pub fn get_live_cadence_state(state: State<'_, AppState>, token: String) -> Result<LiveCadenceState, String> {
+    let session = validate_session(&state.sessions, &token)?;
+    let db = &state.db;
+    let items = db.live_cadence_items(300);
+    let mut status_counts = std::collections::BTreeMap::new();
+    for i in &items { *status_counts.entry(i.status.clone()).or_insert(0) += 1; }
+    let logs = db.live_cadence_logs(60);
+    let last_cycle = logs.iter().find(|l| l.event == "ciclo").and_then(|l| serde_json::from_str(&l.detail).ok());
+    Ok(LiveCadenceState {
+        config: db.live_cadence_config(),
+        items,
+        logs,
+        status_counts,
+        last_cycle,
+        can_manage: crate::live_cadence::can_manage_cadence(&session.role),
+    })
+}
+
+#[tauri::command]
+pub fn save_live_cadence_config(state: State<'_, AppState>, token: String, config: crate::db::LiveCadenceConfig) -> Result<crate::db::LiveCadenceConfig, String> {
+    let session = require_cadence_manager(&state, &token)?;
+    let mut config = config;
+    if let Some(company) = session.company_id.filter(|c| *c > 0) {
+        if session.role != "master" { config.company_id = company; }
+    }
+    crate::live_cadence::validate_config(&config)?;
+    state.db.save_live_cadence_config(&config, &session.username)?;
+    state.db.live_cadence_log("info", "configuracao", &format!(
+        "ao vivo={} simulacao={} modo30d={} celulares={} por {}",
+        config.enabled, config.dry_run, config.mode_30d, config.device_ids.len(), session.username));
+    Ok(state.db.live_cadence_config())
+}
+
+#[tauri::command]
+pub async fn run_live_cadence_scan_now(state: State<'_, AppState>, token: String) -> Result<crate::live_cadence::CycleReport, String> {
+    require_cadence_manager(&state, &token)?;
+    let db = state.db.clone();
+    let cfg = db.live_cadence_config();
+    // Varredura manual com a régua desligada só gera prévia (simulação).
+    crate::live_cadence::run_cycle(db, !cfg.enabled).await
+}
+
+#[tauri::command]
+pub fn approve_live_cadence_30d_items(state: State<'_, AppState>, token: String, item_ids: Vec<i64>) -> Result<usize, String> {
+    let session = require_cadence_manager(&state, &token)?;
+    let so_30d: Vec<i64> = item_ids.into_iter()
+        .filter(|id| state.db.live_cadence_item(*id).map(|i| i.stage == "30d").unwrap_or(false))
+        .collect();
+    let n = state.db.live_cadence_approve(&so_30d, &session.username)?;
+    state.db.live_cadence_log("info", "lote_aprovado", &format!("{} itens de 30d aprovados por {}", n, session.username));
+    Ok(n)
+}
+
+#[tauri::command]
+pub fn skip_live_cadence_item(state: State<'_, AppState>, token: String, item_id: i64) -> Result<bool, String> {
+    let session = require_cadence_manager(&state, &token)?;
+    state.db.live_cadence_skip(item_id, &session.username)
+}
