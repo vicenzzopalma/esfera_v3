@@ -15,7 +15,7 @@ import Button from "../components/ui/Button";
 import PageHeader from "../components/ui/PageHeader";
 import StatCard from "../components/ui/StatCard";
 import EmptyState from "../components/ui/EmptyState";
-import type { Device, DeviceStatus, DeviceWithActiveUser, DevicePermissionRequest } from "../types";
+import type { Device, DeviceStatus, DeviceWithActiveUser, DevicePermissionRequest, DeviceRuntimeHealth, ForceUpdateAllAgentsResult } from "../types";
 import { api, getDetectedReplies, getWaIdentities, type DetectedReply, type WaIdentityRow } from "../tauri";
 
 // Sub-componentes modularizados
@@ -40,7 +40,7 @@ import { DiagnosticModal } from "../components/devices/DiagnosticModal";
 import { ScreenRegionModal } from "../components/devices/ScreenRegionModal";
 import { DeviceIdentityModal } from "../components/devices/DeviceIdentityModal";
 
-import { Smartphone, Plus, RefreshCw, Bell, Wifi, WifiOff, UserCheck, AlertTriangle, SearchX } from "lucide-react";
+import { Smartphone, Plus, RefreshCw, Bell, Wifi, WifiOff, UserCheck, AlertTriangle, SearchX, Package, Sun } from "lucide-react";
 
 export default function DevicesTab() {
   const { user } = useAuth();
@@ -124,6 +124,9 @@ function ManagerDevicesView() {
   // Device Data & Selection
   const [devicesList, setDevicesList] = useState<Device[]>([]);
   const [agentStatuses, setAgentStatuses] = useState<Record<string, AgentUpdateStatus>>({});
+  const [runtimeHealth, setRuntimeHealth] = useState<Record<string, DeviceRuntimeHealth>>({});
+  const [updatingAgentSerials, setUpdatingAgentSerials] = useState<Set<string>>(() => new Set());
+  const [updatingAllAgents, setUpdatingAllAgents] = useState(false);
   const [chipsByDevice, setChipsByDevice] = useState<Record<number, DeviceChip[]>>({});
   const [crmChips, setCrmChips] = useState<CrmChip[]>([]);
   const [crmError, setCrmError] = useState<string | null>(null);
@@ -222,6 +225,14 @@ function ManagerDevicesView() {
         })
         .catch(() => {
           if (fresh()) setAgentStatuses({});
+        });
+
+      api<DeviceRuntimeHealth[]>("get_devices_runtime_health", { companyId: company })
+        .then((items) => {
+          if (fresh()) setRuntimeHealth(Object.fromEntries((items || []).map((item) => [item.serial, item])));
+        })
+        .catch(() => {
+          if (fresh()) setRuntimeHealth({});
         });
 
       api<DeviceWithActiveUser[]>("get_devices_with_active_user_map", { companyId: company })
@@ -821,6 +832,27 @@ function ManagerDevicesView() {
       });
   }, [devicesList, sectorTab, searchQuery, statusFilter, activeUserMap, crmByDevice]);
 
+  // Frota online: quantos com APK antigo/ausente e quantos com tela ligada confirmada.
+  const fleetHealth = useMemo(() => {
+    const seen = new Set<string>();
+    let online = 0;
+    let screenOnline = 0;
+    let screensOn = 0;
+    let outdated = 0;
+    for (const d of devicesList) {
+      if (!isOnlineStatus(d.status) || seen.has(d.serial)) continue;
+      seen.add(d.serial);
+      online++;
+      const h = runtimeHealth[d.serial];
+      if (h?.agentCheckedAt && h.agentNeedsUpdate) outdated++;
+      if (d.status === "online") {
+        screenOnline++;
+        if (h?.screenAwakeConfirmed) screensOn++;
+      }
+    }
+    return { online, screenOnline, screensOn, outdated };
+  }, [devicesList, runtimeHealth]);
+
   const stats = useMemo(() => {
     const list = devicesList || [];
     return {
@@ -884,6 +916,49 @@ function ManagerDevicesView() {
   const forceConnectRef = useRef(handleForceAdbConnect);
   forceConnectRef.current = handleForceAdbConnect;
   const forceConnect = useCallback((device: Device) => forceConnectRef.current(device), []);
+
+  const handleForceUpdateAgent = async (device: Device) => {
+    const serial = device.serial;
+    setUpdatingAgentSerials((prev) => new Set(prev).add(serial));
+    try {
+      const health = await api<DeviceRuntimeHealth>("force_update_agent_apk", { serial });
+      setRuntimeHealth((prev) => ({ ...prev, [health.serial]: health }));
+      notify("success", "APK do agente atualizado.", `${deviceDisplayName(device)} agora está com a v${health.agentVersionName || health.bundledAgentVersionName}.`);
+    } catch (err) {
+      notify("danger", "Não foi possível atualizar o APK.", `${deviceDisplayName(device)}: ${errorText(err, "erro desconhecido")}`);
+    } finally {
+      setUpdatingAgentSerials((prev) => {
+        const next = new Set(prev);
+        next.delete(serial);
+        return next;
+      });
+      refreshDevices({ manual: true });
+    }
+  };
+  const forceUpdateAgentRef = useRef(handleForceUpdateAgent);
+  forceUpdateAgentRef.current = handleForceUpdateAgent;
+  const forceUpdateAgent = useCallback((device: Device) => forceUpdateAgentRef.current(device), []);
+
+  const handleForceUpdateAllAgents = async () => {
+    const outdatedSerials = devicesList
+      .filter((d) => isOnlineStatus(d.status) && runtimeHealth[d.serial]?.agentNeedsUpdate)
+      .map((d) => d.serial);
+    setUpdatingAllAgents(true);
+    setUpdatingAgentSerials((prev) => new Set([...prev, ...outdatedSerials]));
+    try {
+      const r = await api<ForceUpdateAllAgentsResult>("force_update_all_agents", { companyId: effectiveCompanyId });
+      const parts = [`${r.updated} atualizado(s)`, `${r.already_current} já em dia`];
+      if (r.busy) parts.push(`${r.busy} enviando agora (o Esfera tenta sozinho depois)`);
+      if (r.failed) parts.push(`${r.failed} com falha`);
+      notify(r.failed ? "danger" : "success", "Atualização do APK em todos", `${parts.join(" · ")}${r.errors.length ? `. ${r.errors.join(" | ")}` : ""}`);
+    } catch (err) {
+      notify("danger", "Não foi possível atualizar o APK em todos.", errorText(err, "erro desconhecido"));
+    } finally {
+      setUpdatingAllAgents(false);
+      setUpdatingAgentSerials(new Set());
+      refreshDevices({ manual: true });
+    }
+  };
 
   const resolveTarget = (t: ModalTarget | null) =>
     t ? devicesList.find((d) => deviceKey(d) === t.key) || devicesList.find((d) => d.serial === t.serial) || t.snapshot : null;
@@ -980,6 +1055,9 @@ function ManagerDevicesView() {
   const itemProps = (device: Device) => ({
     device,
     agentStatus: agentFor(device),
+    runtimeHealth: runtimeHealth[device.serial],
+    updatingAgent: updatingAgentSerials.has(device.serial),
+    onForceUpdateAgent: forceUpdateAgent,
     networkSummary: device.id > 0 ? networkByDevice[device.id] : undefined,
     activeUserDisplayName: activeUserMap[device.serial]?.activeUserDisplayName,
     pendingRequest: pendingByDevice.get(`${device.id}|${device.serial}`),
@@ -1022,6 +1100,48 @@ function ManagerDevicesView() {
         <StatCard label="Offline" value={showSkeleton ? "–" : stats.offline} icon={<WifiOff size={14} />} tone="danger" onClick={() => setStatusFilter("offline")} />
         <StatCard label="Em uso" value={showSkeleton ? "–" : stats.inUse} icon={<UserCheck size={14} />} tone="accent" onClick={() => setStatusFilter("inuse")} />
       </div>
+
+      {!showSkeleton && fleetHealth.online > 0 && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-border bg-card px-4 py-2.5 text-[0.8125rem]">
+          <span
+            className={`inline-flex items-center gap-1.5 font-medium ${
+              fleetHealth.screenOnline > 0 && fleetHealth.screensOn === fleetHealth.screenOnline
+                ? "text-emerald-700 dark:text-emerald-400"
+                : "text-amber-700 dark:text-amber-400"
+            }`}
+            title="Telas com Stay-on confirmado pelo vigia (a cada 45 s) entre os celulares online por USB/Wi-Fi"
+          >
+            <Sun size={14} className="shrink-0" />
+            {fleetHealth.screensOn}/{fleetHealth.screenOnline} telas ligadas
+          </span>
+          <span className="text-tertiary">·</span>
+          {fleetHealth.outdated > 0 ? (
+            <>
+              <span className="inline-flex items-center gap-1.5 font-medium text-red-600 dark:text-red-400">
+                <Package size={14} className="shrink-0" />
+                {fleetHealth.outdated === 1 ? "1 celular com APK antigo" : `${fleetHealth.outdated} celulares com APK antigo`}
+              </span>
+              <Button
+                variant="primary"
+                size="sm"
+                className="ml-auto"
+                onClick={handleForceUpdateAllAgents}
+                loading={updatingAllAgents}
+                disabled={updatingAllAgents}
+                icon={<RefreshCw size={13} />}
+                title="Instala o APK do agente empacotado em todos os celulares online desatualizados, um por vez, sem interromper envios"
+              >
+                {updatingAllAgents ? "Atualizando APK..." : "Forçar atualização do APK em todos"}
+              </Button>
+            </>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400">
+              <Package size={14} className="shrink-0" />
+              APK do agente em dia nos celulares online
+            </span>
+          )}
+        </div>
+      )}
 
       {crmError && (
         <p className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-border bg-secondary/40 px-4 py-2.5 text-[0.8125rem] text-secondary">

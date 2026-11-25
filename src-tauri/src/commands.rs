@@ -4804,6 +4804,85 @@ pub async fn get_agent_update_status(state: State<'_, AppState>, token: String, 
     }).collect()).await.map_err(|_| "Não foi possível consultar o estado do agente".to_string())?
 }
 
+/// Versão do agente e tela ligada de cada aparelho da empresa (memória dos vigias).
+#[tauri::command]
+pub async fn get_devices_runtime_health(state: State<'_, AppState>, token: String, company_id: i32) -> Result<Vec<crate::adb_manager::DeviceRuntimeHealth>, String> {
+    let session = validate_session(&state.sessions, &token)?;
+    if session.role != "master" && session.company_id != Some(company_id) {
+        return Err("Acesso negado aos aparelhos de outra empresa.".into());
+    }
+    let serials: Vec<String> = state.db.get_devices(company_id).into_iter().map(|d| d.serial).collect();
+    Ok(AdbManager::runtime_health_for(&serials))
+}
+
+/// Instala o APK do agente empacotado em um aparelho, com a trava dele livre (nunca no meio de um envio).
+async fn force_update_one(db: Arc<crate::db::Database>, device: crate::db::Device) -> Result<(String, u32), String> {
+    let lock = crate::dispatcher::device_operation_lock_for_id(device.id);
+    let guard = lock.try_lock_owned().map_err(|_| "O aparelho está enviando agora; tente de novo quando o envio terminar.".to_string())?;
+    let address = device.current_adb_address.clone().filter(|a| !a.trim().is_empty()).unwrap_or_else(|| device.serial.clone());
+    let key = device.serial.clone();
+    let (id, company) = (device.id, device.company_id);
+    let monitor_key = device.esfera_device_id.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| device.serial.clone());
+    db.set_agent_restore_pending(id, true).map_err(|e| format!("Não foi possível registrar a atualização: {}", e))?;
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        AdbManager::force_update_agent_unlocked(&key, &address)
+    }).await.map_err(|e| e.to_string())?;
+    if result.is_ok() { let _ = db.set_agent_restore_pending(id, false); }
+    crate::dispatcher::agent_monitor_recheck(company, &monitor_key);
+    result
+}
+
+#[tauri::command]
+pub async fn force_update_agent_apk(state: State<'_, AppState>, token: String, serial: String) -> Result<crate::adb_manager::DeviceRuntimeHealth, String> {
+    authorize_device_serial(&state, &token, &serial)?;
+    let device = state.db.get_all_devices().into_iter()
+        .find(|d| d.serial == serial || d.esfera_device_id.as_deref() == Some(serial.as_str()) || d.current_adb_address.as_deref() == Some(serial.as_str()))
+        .ok_or("Aparelho não encontrado.")?;
+    if device.status != "online" && device.status != "online_agent" { return Err("O aparelho precisa estar online para atualizar o agente.".into()); }
+    let key = device.serial.clone();
+    force_update_one(state.db.clone(), device).await?;
+    Ok(AdbManager::runtime_health_for(&[key]).remove(0))
+}
+
+/// Atualiza, um por vez, todo aparelho online da empresa com agente ausente ou antigo.
+#[tauri::command]
+pub async fn force_update_all_agents(state: State<'_, AppState>, token: String, company_id: i32) -> Result<serde_json::Value, String> {
+    let session = validate_session(&state.sessions, &token)?;
+    if session.role != "master" && session.company_id != Some(company_id) {
+        return Err("Acesso negado aos aparelhos de outra empresa.".into());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let online: Vec<_> = state.db.get_devices(company_id).into_iter()
+        .filter(|d| d.status == "online" && seen.insert(d.serial.clone())).collect();
+    let (mut updated, mut already_current, mut failed, mut busy) = (0u32, 0u32, 0u32, 0u32);
+    let mut errors = Vec::new();
+    for device in online {
+        let health = AdbManager::runtime_health_for(&[device.serial.clone()]).remove(0);
+        let needs = if health.agent_checked_at.is_some() {
+            health.agent_needs_update
+        } else {
+            // Nunca lido nesta sessão: lê antes de decidir, para não reinstalar à toa.
+            let key = device.serial.clone();
+            let address = device.current_adb_address.clone().filter(|a| !a.trim().is_empty()).unwrap_or_else(|| device.serial.clone());
+            match tauri::async_runtime::spawn_blocking(move || AdbManager::refresh_agent_version(&key, &address)).await {
+                Ok(Ok(v)) => crate::adb_manager::agent_needs_update(v.map(|x| x.1)),
+                _ => true,
+            }
+        };
+        if !needs { already_current += 1; continue; }
+        let name = device.name.clone();
+        match force_update_one(state.db.clone(), device).await {
+            Ok(_) => updated += 1,
+            Err(e) => {
+                if e.contains("enviando agora") { busy += 1; } else { failed += 1; }
+                errors.push(format!("{}: {}", name, e));
+            }
+        }
+    }
+    Ok(serde_json::json!({ "updated": updated, "already_current": already_current, "failed": failed, "busy": busy, "errors": errors }))
+}
+
 #[tauri::command]
 pub async fn install_agent_apk(state: State<'_, AppState>, token: String, serial: String) -> Result<String, String> {
     authorize_device_serial(&state, &token, &serial)?;
@@ -5864,7 +5943,7 @@ pub fn set_network_profile(
 #[tauri::command]
 pub async fn apply_device_network_route(state: State<'_, AppState>, token: String, device_id: i32) -> Result<crate::db::EgressCheckRow, String> {
     let device = authorize_device_access(&state, &token, device_id)?;
-    if device.status != "online" { return Err("Aparelho offline: aplicar a rota exige conexão com o aparelho.".into()); }
+    if device.status != "online" && device.status != "online_agent" { return Err("Aparelho offline: aplicar a rota exige conexão com o aparelho.".into()); }
     let serial = device_serial(&device);
     crate::network_manager::apply_and_verify(state.db.clone(), device_id, serial).await
 }
@@ -5890,7 +5969,7 @@ pub fn resume_device_network(state: State<'_, AppState>, token: String, device_i
 #[tauri::command]
 pub async fn check_device_egress_now(state: State<'_, AppState>, token: String, device_id: i32) -> Result<crate::db::EgressCheckRow, String> {
     let device = authorize_device_access(&state, &token, device_id)?;
-    if device.status != "online" { return Err("Aparelho offline: a verificação exige conexão com o aparelho.".into()); }
+    if device.status != "online" && device.status != "online_agent" { return Err("Aparelho offline: a verificação exige conexão com o aparelho.".into()); }
     let serial = device_serial(&device);
     crate::network_manager::check_device_now(state.db.clone(), device_id, serial).await
 }
