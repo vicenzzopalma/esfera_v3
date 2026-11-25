@@ -167,6 +167,8 @@ pub fn run() {
             adb_manager::AdbManager::start_whatsapp_guard(db_arc_clone.clone());
             // Tela 100% ligada (USB e Wi-Fi na bateria) enquanto o Esfera estiver aberto; restaura ao fechar.
             adb_manager::AdbManager::start_screen_keep_awake(db_arc_clone.clone());
+            // Rastreio de toque (`pointer_location`) ligado em todo aparelho enquanto o Esfera estiver aberto; desliga ao fechar.
+            adb_manager::AdbManager::start_touch_trace(db_arc_clone.clone());
             adb_manager::AdbManager::start_status_monitor(db_arc_clone);
             diag("ETAPA [5] backend/servers iniciados no setup; setup retorna Ok");
             Ok(())
@@ -422,7 +424,10 @@ pub fn run() {
                     // Só encerra túneis na saída REAL do app (não ao fechar/minimizar janelas).
                     crate::tunnel_server::shutdown();
                     // Devolve tempo de tela e "ficar ligado" originais de cada aparelho (no máximo ~3,5 s).
+                    // Rastreio de toque volta a 0 em paralelo, dentro do mesmo prazo curto.
+                    let toque = std::thread::spawn(|| adb_manager::AdbManager::disable_touch_trace_all(std::time::Duration::from_millis(3000)));
                     adb_manager::AdbManager::restore_screen_awake_all(std::time::Duration::from_millis(3500));
+                    let _ = toque.join();
                 }
                 tauri::RunEvent::WindowEvent { event: tauri::WindowEvent::Destroyed, .. } => {
                     diag("EVENTO TAURI: WindowEvent Destroyed (túneis mantidos até ExitRequested)");
