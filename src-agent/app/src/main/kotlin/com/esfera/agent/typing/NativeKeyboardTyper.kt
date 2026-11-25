@@ -180,10 +180,25 @@ class NativeKeyboardTyper(
                 continue
             }
 
-            val normalizedChar: Char? = when {
-                grapheme == "\r\n" || grapheme == "\n" || grapheme == "\r" -> {
-                    if (targetPackage.startsWith("com.whatsapp")) ' ' else '\n'
+            if (KeyboardGeometry.isLineBreakGrapheme(grapheme) && KeyboardGeometry.lineBreakViaField(targetPackage)) {
+                // WhatsApp: linha nova real dentro da mesma bolha, sem tocar Enter (que pode ser
+                // "Enviar"). Antes virava espaço e a carta chegava corrida (Item 25, 25/11/2026).
+                val desired = expected.toString() + "\n"
+                if (!insertPointFallback(targetId, desired) || !awaitFieldEquals(targetId, desired)) {
+                    Log.w(TAG, "TYPED $id FAIL via=teclado_nativo quebra de linha nao entrou no campo na tecla $graphemeCount")
+                    return
                 }
+                expected.append('\n')
+                shiftExpected = autoCapSupported
+                ensureKeyboardVisible(targetId)
+                lastKeyEndedAt = SystemClock.uptimeMillis()
+                start = end
+                end = iterator.next()
+                continue
+            }
+
+            val normalizedChar: Char? = when {
+                KeyboardGeometry.isLineBreakGrapheme(grapheme) -> '\n'
                 grapheme.length == 1 -> grapheme[0]
                 else -> null
             }

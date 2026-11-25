@@ -12,6 +12,19 @@ class KeyboardGeometryTest {
     private val kbBounds720 = IntRect(0, 1020, 720, 1560)
 
     @Test
+    fun quebra_de_linha_no_whatsapp_entra_pelo_campo_e_nao_vira_espaco() {
+        assertTrue(KeyboardGeometry.isLineBreakGrapheme("\n"))
+        assertTrue(KeyboardGeometry.isLineBreakGrapheme("\r\n"))
+        assertTrue(KeyboardGeometry.isLineBreakGrapheme("\r"))
+        assertFalse(KeyboardGeometry.isLineBreakGrapheme(" "))
+        assertFalse(KeyboardGeometry.isLineBreakGrapheme("a"))
+        assertTrue(KeyboardGeometry.lineBreakViaField("com.whatsapp"))
+        assertTrue(KeyboardGeometry.lineBreakViaField("com.whatsapp.w4b"))
+        assertFalse(KeyboardGeometry.lineBreakViaField("com.android.chrome"))
+        assertFalse(KeyboardGeometry.lineBreakViaField(null))
+    }
+
+    @Test
     fun detecta_familias_de_teclado_por_pacote() {
         assertEquals(KeyboardFamily.GBOARD, KeyboardGeometry.detectKeyboardFamily("com.google.android.inputmethod.latin"))
         assertEquals(KeyboardFamily.SAMSUNG, KeyboardGeometry.detectKeyboardFamily("com.samsung.android.honeyboard"))

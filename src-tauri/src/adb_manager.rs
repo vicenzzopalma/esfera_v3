@@ -8563,7 +8563,7 @@ mod agent_apk_version_tests {
     use super::*;
     #[test]
     fn versao_esperada_vem_do_gradle_e_apk_tem_manifesto_valido() {
-        assert_eq!(expected_agent_version().unwrap(), 5); // 1.0.4 (19/11): toque tecla a tecla no teclado nativo
+        assert_eq!(expected_agent_version().unwrap(), 6); // 1.0.5 (25/11): quebra de linha real no WhatsApp
         let file=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries/Esfera_Agent_ADB.apk");
         assert_eq!(apk_agent_version(&file).unwrap(), expected_agent_version().unwrap());
     }

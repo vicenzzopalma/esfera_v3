@@ -113,6 +113,18 @@ object KeyboardGeometry {
         }
     }
 
+    /** Quebra de linha (\n, \r ou \r\n): vira uma única linha nova no campo. */
+    fun isLineBreakGrapheme(grapheme: String): Boolean =
+        grapheme == "\n" || grapheme == "\r" || grapheme == "\r\n"
+
+    /**
+     * No WhatsApp a tecla Enter pode ser "Enviar" (opção "Enter é enviar") e mandaria a carta
+     * pela metade: lá a quebra entra pelo campo (ACTION_SET_TEXT com "\n" no fim), sem tocar o
+     * Enter. Nos demais apps, tecla Enter.
+     */
+    fun lineBreakViaField(targetPackage: String?): Boolean =
+        targetPackage != null && targetPackage.startsWith("com.whatsapp")
+
     fun isEmojiGrapheme(grapheme: String): Boolean {
         if (grapheme.isEmpty()) return false
         var i = 0

@@ -6,7 +6,7 @@
 // (15–29 dias -> 15d; 30+ -> 30d, pulando o 15d), travas de pagamento/acordo, um processo por
 // CNPJ a cada 7 dias, idempotência (processo, estágio, assinatura dos títulos), supressões da
 // VPS (conversa ativa/arquivada/aguardando humano travam o CNPJ; opt-out só o telefone) e a
-// carta de 30d com o bloco jurídico travado (a IA só pode mexer na abertura e no fechamento).
+// carta de 30d com o bloco jurídico travado (a IA só pode mexer no fechamento).
 // Tudo falha fechado: Konfiansa ou VPS sem resposta = nada sai.
 // ============================================================
 
@@ -44,11 +44,10 @@ Agradecemos sua compreensão.";
 
 const TITULO_30D: &str = "Aviso de Negativação e Protesto";
 const FIM_BLOCO_30D: &str = "Caso o débito já esteja quitado, por gentileza desconsiderar.";
-/// Aberturas curtas pré-aprovadas (variação determinística anti-ban; "" = sem abertura).
-const ABERTURAS_30D: [&str; 4] = ["", "Bom dia.", "Olá.", "Comunicado importante."];
-/// Fechamentos pré-aprovados.
+/// Fechamentos pré-aprovados (variação determinística anti-ban). O 30d segue o modelo do dono em
+/// 8 blocos separados por linha em branco: nada entra entre o título e o "Prezado(a)".
 const FECHAMENTOS_30D: [&str; 4] = ["Agradecemos sua compreensão.", "Agradecemos a atenção.", "Contamos com sua compreensão.", "Desde já, agradecemos."];
-/// Palavras que a IA nunca pode trazer na abertura/fechamento nem no 15d.
+/// Palavras que a IA nunca pode trazer no fechamento nem no 15d.
 const PROIBIDAS_IA: [&str; 18] = [
     "taxa", "emissão", "emissao", "r$", "boleto", "pix", "http", "www", "wa.me", "whatsapp.com", ".com", "sair", "robô", "robo", "prazo", "protesto", "serasa", "cartório",
 ];
@@ -310,7 +309,7 @@ pub fn locked_30d_template_ok(template: &str) -> bool {
     rest.is_empty() || (!rest.contains('\n') && valid_ai_fragment(rest))
 }
 
-/// Trecho curto livre (abertura/fechamento): uma linha, sem números, sem marcador, sem link e sem
+/// Trecho curto livre (fechamento do 30d): uma linha, sem números, sem marcador, sem link e sem
 /// nenhuma palavra que mexa no conteúdo jurídico ou fale de taxa/boleto/PIX.
 pub fn valid_ai_fragment(s: &str) -> bool {
     let t = s.trim();
@@ -341,16 +340,29 @@ fn check_30d_fields(empresa: &str, cnpj: &str, processo: i64, titulos_lines: &[S
     Ok(())
 }
 
-/// Monta o Aviso de Negativação e Protesto. A IA só entra na abertura (depois do título) e no
-/// fechamento; saída fora das regras é descartada e entra a variação pré-aprovada escolhida por
-/// `seed`. O texto final passa por `verify_30d_invariants` (erro = não envia).
+/// Fechamento pré-aprovado de um item: o do modelo (se houver) ou um dos `FECHAMENTOS_30D`,
+/// escolhido por `seed`. Também é a base que a IA varia.
+pub fn approved_30d_closing(template: &str, seed: u64) -> String {
+    let fechamento_modelo = if locked_30d_template_ok(template) {
+        normalize_text(template)[locked_core_template().len()..].trim().to_string()
+    } else {
+        String::new()
+    };
+    let i = (seed % FECHAMENTOS_30D.len() as u64) as usize;
+    if i == 0 && !fechamento_modelo.is_empty() { fechamento_modelo } else { FECHAMENTOS_30D[i].to_string() }
+}
+
+/// Monta o Aviso de Negativação e Protesto no layout do modelo do dono: 8 blocos separados por
+/// linha em branco (título, "Prezado(a)", processo, aviso, títulos um por linha, prazo,
+/// "desconsiderar" e fechamento). A IA só varia o fechamento; saída fora das regras é descartada
+/// e entra o fechamento pré-aprovado escolhido por `seed`. O texto final passa por
+/// `verify_30d_invariants` (erro = não envia).
 pub fn build_locked_30d_message(
     template: &str,
     empresa: &str,
     cnpj: &str,
     processo: i64,
     titulos_lines: &[String],
-    ai_opening: Option<&str>,
     ai_closing: Option<&str>,
     seed: u64,
 ) -> Result<String, String> {
@@ -358,47 +370,31 @@ pub fn build_locked_30d_message(
         return Err("O modelo de 30d precisa manter o bloco jurídico exato (do título até \"desconsiderar.\").".into());
     }
     check_30d_fields(empresa, cnpj, processo, titulos_lines)?;
-    let t = normalize_text(template);
-    let fechamento_modelo = t[locked_core_template().len()..].trim().to_string();
-    let abertura = match ai_opening.map(str::trim) {
-        Some(a) if valid_ai_fragment(a) => a.to_string(),
-        _ => ABERTURAS_30D[(seed % ABERTURAS_30D.len() as u64) as usize].to_string(),
-    };
     let fechamento = match ai_closing.map(str::trim) {
         Some(f) if valid_ai_fragment(f) => f.to_string(),
-        _ => {
-            let i = ((seed / ABERTURAS_30D.len() as u64) % FECHAMENTOS_30D.len() as u64) as usize;
-            if i == 0 && !fechamento_modelo.is_empty() { fechamento_modelo } else { FECHAMENTOS_30D[i].to_string() }
-        }
+        _ => approved_30d_closing(template, seed),
     };
-    let core = render_30d_core(empresa, cnpj, processo, titulos_lines);
-    let corpo = core.strip_prefix(TITULO_30D).unwrap_or(&core).trim_start();
-    let mut partes = vec![TITULO_30D.to_string()];
-    if !abertura.is_empty() { partes.push(abertura); }
-    partes.push(corpo.to_string());
-    partes.push(fechamento);
-    let texto = partes.join("\n\n");
+    let texto = format!("{}\n\n{}", render_30d_core(empresa, cnpj, processo, titulos_lines), fechamento);
     verify_30d_invariants(&texto, empresa, cnpj, processo, titulos_lines)?;
     Ok(texto)
 }
 
-/// Conferência final do 30d, caractere a caractere: título, bloco jurídico com empresa, CNPJ,
-/// processo, todos os títulos e o prazo de 48h intactos; fora do bloco só abertura e fechamento
-/// curtos; nenhum marcador, link, valor ou menção a taxa.
+/// Conferência final do 30d, caractere a caractere: o texto é exatamente o bloco jurídico (título,
+/// empresa, CNPJ, processo, todos os títulos e o prazo de 48h, com as linhas em branco do modelo)
+/// seguido de uma linha em branco e um fechamento curto de uma linha. Nada entre o título e o
+/// "Prezado(a)"; nenhum marcador, link, valor ou menção a taxa.
 pub fn verify_30d_invariants(final_text: &str, empresa: &str, cnpj: &str, processo: i64, titulos_lines: &[String]) -> Result<(), String> {
     check_30d_fields(empresa, cnpj, processo, titulos_lines)?;
     let texto = normalize_text(final_text);
     let core = render_30d_core(empresa, cnpj, processo, titulos_lines);
-    let corpo = core.strip_prefix(TITULO_30D).unwrap_or(&core).trim_start().to_string();
-    let Some(resto) = texto.strip_prefix(TITULO_30D) else { return Err("bloco_alterado: título".into()); };
-    let resto = resto.strip_prefix("\n\n").ok_or("bloco_alterado: título")?;
-    let Some(pos) = resto.find(&corpo) else { return Err("bloco_alterado: conteúdo jurídico ou dados do Konfiansa".into()); };
-    let abertura = resto[..pos].trim();
-    if !abertura.is_empty() && !valid_ai_fragment(abertura) {
-        return Err("bloco_alterado: abertura fora do padrão".into());
-    }
-    let fechamento = resto[pos + corpo.len()..].trim();
-    if fechamento.is_empty() || !valid_ai_fragment(fechamento) {
+    if !texto.starts_with(TITULO_30D) { return Err("bloco_alterado: título".into()); }
+    let Some(resto) = texto.strip_prefix(&core) else {
+        return Err("bloco_alterado: conteúdo jurídico, dados do Konfiansa ou texto extra antes do Prezado(a)".into());
+    };
+    let Some(fechamento) = resto.strip_prefix("\n\n") else {
+        return Err("bloco_alterado: fechamento fora do padrão".into());
+    };
+    if fechamento.trim() != fechamento || !valid_ai_fragment(fechamento) {
         return Err("bloco_alterado: fechamento fora do padrão".into());
     }
     let sobras = crate::body_vars::find_unresolved_markers(&texto);
@@ -448,23 +444,22 @@ pub fn build_15d_message(template: &str, empresa: &str, ai_text: Option<&str>) -
 
 // ------------------------------------------------------------------
 // Variação leve por IA (15d e 30d)
-// A IA reescreve só o que pode variar: abertura e fechamento do 30d (o bloco jurídico nunca vai
-// para a IA) e o lembrete do 15d (o modelo, sem os dados do devedor). Toda saída passa pelas
+// A IA reescreve só o que pode variar: o fechamento do 30d (o bloco jurídico nunca vai para a
+// IA e nada entra entre o título e o "Prezado(a)") e o lembrete do 15d (o modelo, sem os dados do devedor). Toda saída passa pelas
 // travas determinísticas (`valid_ai_fragment`, `valid_15d_variant`, `verify_30d_invariants`);
 // falha, demora ou quebra de regra = sai o texto pré-aprovado.
 // ------------------------------------------------------------------
 
-/// Variação de um item. `None` = sai a abertura/fechamento/texto pré-aprovado.
+/// Variação de um item. `None` = sai o fechamento/texto pré-aprovado.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CadenceAiVariation {
-    pub opening: Option<String>,
     pub closing: Option<String>,
     pub text_15d: Option<String>,
 }
 
 impl CadenceAiVariation {
     pub fn is_empty(&self) -> bool {
-        self.opening.is_none() && self.closing.is_none() && self.text_15d.is_none()
+        self.closing.is_none() && self.text_15d.is_none()
     }
 }
 
@@ -476,22 +471,7 @@ const IA_TIMEOUT_SECS: u64 = 120;
 const IA_PROMPT_REGUA: &str = "Variação leve: troque poucas palavras e mantenha o mesmo sentido, o mesmo tom formal e o mesmo tamanho aproximado. \
 Não cite taxa, taxa de emissão, valores, boleto, PIX, links, números nem a palavra SAIR. Não acrescente prazos, datas, consequências, saudação ou despedida que não estejam no texto.";
 
-/// Abertura e fechamento pré-aprovados de um item (mesmo `seed` do fallback). São a base que a IA
-/// varia; a abertura vazia vira "Comunicado importante." só como base para a IA.
-pub fn approved_30d_fragments(template: &str, seed: u64) -> (String, String) {
-    let abertura = ABERTURAS_30D[(seed % ABERTURAS_30D.len() as u64) as usize];
-    let abertura = if abertura.is_empty() { "Comunicado importante." } else { abertura };
-    let fechamento_modelo = if locked_30d_template_ok(template) {
-        normalize_text(template)[locked_core_template().len()..].trim().to_string()
-    } else {
-        String::new()
-    };
-    let i = ((seed / ABERTURAS_30D.len() as u64) % FECHAMENTOS_30D.len() as u64) as usize;
-    let fechamento = if i == 0 && !fechamento_modelo.is_empty() { fechamento_modelo } else { FECHAMENTOS_30D[i].to_string() };
-    (abertura.to_string(), fechamento)
-}
-
-/// Limpa a resposta da IA para abertura/fechamento: tira aspas e espaços repetidos. `None` se não
+/// Limpa a resposta da IA para o fechamento: tira aspas e espaços repetidos. `None` se não
 /// passar em `valid_ai_fragment`.
 pub fn clean_ai_fragment(raw: &str) -> Option<String> {
     let t = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '“' | '”' | '*')).trim();
@@ -515,7 +495,7 @@ pub fn render_15d_ai(template: &str, empresa: &str, raw: &str) -> Option<String>
 /// Texto final com a variação da IA. Se a variação não fechar as travas, cai no pré-aprovado.
 pub fn message_for_with_ai(cfg: &LiveCadenceConfig, d: &CadenceDecision, ai: &CadenceAiVariation) -> Result<String, String> {
     let com_ia = match d.stage.as_deref() {
-        Some("30d") => build_locked_30d_message(&cfg.template_30d, &d.empresa, &fmt_document(&d.cnpj), d.processo, &d.titulos_lines, ai.opening.as_deref(), ai.closing.as_deref(), d.processo as u64),
+        Some("30d") => build_locked_30d_message(&cfg.template_30d, &d.empresa, &fmt_document(&d.cnpj), d.processo, &d.titulos_lines, ai.closing.as_deref(), d.processo as u64),
         Some("15d") => build_15d_message(&cfg.template_15d, &d.empresa, ai.text_15d.as_deref()),
         _ => return Err("estágio inválido".into()),
     };
@@ -553,11 +533,9 @@ pub async fn generate_ai_variation(chain: &[crate::db::AiConfig], cfg: &LiveCade
     };
     match d.stage.as_deref() {
         Some("30d") => {
-            let (abertura, fechamento) = approved_30d_fragments(&cfg.template_30d, d.processo as u64);
-            let (a, f) = tokio::join!(pedir(abertura), pedir(fechamento));
+            let fechamento = approved_30d_closing(&cfg.template_30d, d.processo as u64);
             CadenceAiVariation {
-                opening: a.and_then(|t| clean_ai_fragment(&t)),
-                closing: f.and_then(|t| clean_ai_fragment(&t)),
+                closing: pedir(fechamento).await.and_then(|t| clean_ai_fragment(&t)),
                 text_15d: None,
             }
         }
@@ -615,7 +593,7 @@ pub fn synthetic_30d_decision() -> CadenceDecision {
 }
 
 /// Carta sintética de 30d (com IA quando houver) já conferida pelas invariantes. Devolve o texto
-/// e se a IA entrou (abertura ou fechamento).
+/// e se a IA entrou (fechamento).
 pub async fn synthetic_30d_message(db: std::sync::Arc<Database>) -> Result<(String, bool), String> {
     let cfg = db.live_cadence_config();
     let d = synthetic_30d_decision();
@@ -961,7 +939,7 @@ pub fn vps_items_for(cands: &[KonfiansaProcessCandidate]) -> Vec<(String, Vec<St
 /// Texto do item para a decisão (15d ou 30d com bloco travado).
 pub fn message_for(cfg: &LiveCadenceConfig, d: &CadenceDecision) -> Result<String, String> {
     match d.stage.as_deref() {
-        Some("30d") => build_locked_30d_message(&cfg.template_30d, &d.empresa, &fmt_document(&d.cnpj), d.processo, &d.titulos_lines, None, None, d.processo as u64),
+        Some("30d") => build_locked_30d_message(&cfg.template_30d, &d.empresa, &fmt_document(&d.cnpj), d.processo, &d.titulos_lines, None, d.processo as u64),
         Some("15d") => build_15d_message(&cfg.template_15d, &d.empresa, None),
         _ => Err("estágio inválido".into()),
     }
@@ -1407,16 +1385,16 @@ mod tests {
 
     #[test]
     fn live_cadence_30d_bloco_juridico_travado() {
-        let ok = build_locked_30d_message(DEFAULT_TEMPLATE_30D, "EMPRESA TESTE LTDA", "00.000.000/0001-00", 123, &linhas(), Some("Bom dia."), Some("Agradecemos a atenção."), 0).unwrap();
+        let ok = build_locked_30d_message(DEFAULT_TEMPLATE_30D, "EMPRESA TESTE LTDA", "00.000.000/0001-00", 123, &linhas(), Some("Agradecemos a atenção."), 0).unwrap();
         assert!(ok.contains("Prezado(a) EMPRESA TESTE LTDA - 00.000.000/0001-00\n\nProcesso: 123"));
         assert!(ok.contains("seguintes títulos:\n\nDP - Q.C - 1234/56789 - 01/09/2026\nDP - 1002 - 01/10/2026\n\nO prazo final"));
-        assert!(ok.starts_with("Aviso de Negativação e Protesto\n\nBom dia."));
+        assert!(ok.starts_with("Aviso de Negativação e Protesto\n\nPrezado(a) EMPRESA TESTE LTDA"));
         assert!(ok.ends_with("Agradecemos a atenção."));
         assert!(!ok.contains("SAIR"));
         verify_30d_invariants(&ok, "EMPRESA TESTE LTDA", "00.000.000/0001-00", 123, &linhas()).unwrap();
-        // IA tentando mexer: abertura com número, taxa, marcador, link -> fallback determinístico.
+        // IA tentando mexer: fechamento com número, taxa, marcador, link -> fallback determinístico.
         for ruim in ["Prazo de 24h.", "Sem taxa de emissão do boleto.", "Olá [NOME].", "Veja wa.me/5575", "Pague o PIX hoje.", "Linha 1\nLinha 2"] {
-            let t = build_locked_30d_message(DEFAULT_TEMPLATE_30D, "EMPRESA TESTE LTDA", "00.000.000/0001-00", 123, &linhas(), Some(ruim), Some(ruim), 0).unwrap();
+            let t = build_locked_30d_message(DEFAULT_TEMPLATE_30D, "EMPRESA TESTE LTDA", "00.000.000/0001-00", 123, &linhas(), Some(ruim), 0).unwrap();
             assert!(!t.contains(ruim), "{}", ruim);
             verify_30d_invariants(&t, "EMPRESA TESTE LTDA", "00.000.000/0001-00", 123, &linhas()).unwrap();
         }
@@ -1431,19 +1409,23 @@ mod tests {
             ok.replace("01/10/2026", "02/10/2026"),
             format!("{}\nTaxa de emissão do boleto: R$ 3,00", ok),
             format!("{}\n[NOME]", ok),
+            ok.replacen("\n\nPrezado(a)", "\n\nAtenção importante.\n\nPrezado(a)", 1),
+            ok.replacen("Protesto\n\nPrezado(a)", "Protesto Prezado(a)", 1),
+            ok.replace("\n\n", "  "),
+            ok.replace("\n\nAgradecemos a atenção.", "\nAgradecemos a atenção."),
             ok.replace("DP - 1002 - 01/10/2026", ""),
         ];
         for t in alterados.iter() {
             assert!(verify_30d_invariants(t, "EMPRESA TESTE LTDA", "00.000.000/0001-00", 123, &linhas()).is_err(), "{}", t);
         }
         // Modelo sem o bloco jurídico ou com marcador sem valor: erro (não envia).
-        assert!(build_locked_30d_message("Oi [EMPRESA]", "EMPRESA TESTE LTDA", "00.000.000/0001-00", 123, &linhas(), None, None, 0).is_err());
-        assert!(build_locked_30d_message(DEFAULT_TEMPLATE_30D, "", "00.000.000/0001-00", 123, &linhas(), None, None, 0).is_err(), "campo vazio");
-        assert!(build_locked_30d_message(DEFAULT_TEMPLATE_30D, "EMPRESA TESTE LTDA", "00.000.000/0001-00", 123, &[], None, None, 0).is_err(), "sem títulos");
+        assert!(build_locked_30d_message("Oi [EMPRESA]", "EMPRESA TESTE LTDA", "00.000.000/0001-00", 123, &linhas(), None, 0).is_err());
+        assert!(build_locked_30d_message(DEFAULT_TEMPLATE_30D, "", "00.000.000/0001-00", 123, &linhas(), None, 0).is_err(), "campo vazio");
+        assert!(build_locked_30d_message(DEFAULT_TEMPLATE_30D, "EMPRESA TESTE LTDA", "00.000.000/0001-00", 123, &[], None, 0).is_err(), "sem títulos");
         assert!(locked_30d_template_ok(DEFAULT_TEMPLATE_30D));
         assert!(!locked_30d_template_ok(&DEFAULT_TEMPLATE_30D.replace("48h", "72h")));
         // Variação determinística muda entre processos sem tocar no bloco.
-        let v: HashSet<String> = (0..12u64).map(|s| build_locked_30d_message(DEFAULT_TEMPLATE_30D, "E", "1", 1, &linhas(), None, None, s).unwrap()).collect();
+        let v: HashSet<String> = (0..12u64).map(|s| build_locked_30d_message(DEFAULT_TEMPLATE_30D, "E", "1", 1, &linhas(), None, s).unwrap()).collect();
         assert!(v.len() >= 2);
     }
 
@@ -1677,13 +1659,13 @@ mod ia_variacao_tests {
     }
 
     #[test]
-    fn ia_30d_variacao_valida_entra_na_abertura_e_no_fechamento() {
+    fn ia_30d_variacao_valida_entra_so_no_fechamento() {
         let cfg = LiveCadenceConfig::default();
         let d = decisao("30d", 7);
-        let ai = CadenceAiVariation { opening: clean_ai_fragment("\"Prezado cliente, bom dia.\""), closing: clean_ai_fragment("Agradecemos pela atenção dispensada."), text_15d: None };
-        assert_eq!(ai.opening.as_deref(), Some("Prezado cliente, bom dia."));
+        let ai = CadenceAiVariation { closing: clean_ai_fragment("\"Agradecemos pela atenção dispensada.\""), text_15d: None };
+        assert_eq!(ai.closing.as_deref(), Some("Agradecemos pela atenção dispensada."));
         let t = message_for_with_ai(&cfg, &d, &ai).unwrap();
-        assert!(t.starts_with("Aviso de Negativação e Protesto\n\nPrezado cliente, bom dia.\n\nPrezado(a) EMPRESA TESTE LTDA - 00.000.000/0001-00"), "{}", t);
+        assert!(t.starts_with("Aviso de Negativação e Protesto\n\nPrezado(a) EMPRESA TESTE LTDA - 00.000.000/0001-00\n\nProcesso: "), "{}", t);
         assert!(t.ends_with("desconsiderar.\n\nAgradecemos pela atenção dispensada."), "{}", t);
         confere_30d(&t, &d);
     }
@@ -1702,7 +1684,7 @@ mod ia_variacao_tests {
         ] {
             assert!(clean_ai_fragment(abertura).is_none() && clean_ai_fragment(fechamento).is_none(), "{} / {}", abertura, fechamento);
             // Mesmo que a resposta crua chegue até o montador, a trava a descarta.
-            let ai = CadenceAiVariation { opening: Some(abertura.into()), closing: Some(fechamento.into()), text_15d: None };
+            let ai = CadenceAiVariation { closing: Some(fechamento.into()), text_15d: None };
             let t = message_for_with_ai(&cfg, &d, &ai).unwrap();
             assert_eq!(t, pre, "fallback pré-aprovado");
             confere_30d(&t, &d);
@@ -1715,11 +1697,9 @@ mod ia_variacao_tests {
         let respostas = ["", "Olá.", "Bom dia, tudo bem?", "taxa", "SAIR", "123", "Comunicado importante para a empresa.", "Prezado(a) EMPRESA TESTE LTDA", "Agradecemos.", "Até logo, obrigado pela compreensão e atenção de sempre com nossa equipe!"];
         for p in 1..=8i64 {
             let d = decisao("30d", p);
-            for a in respostas {
-                for f in respostas {
-                    let ai = CadenceAiVariation { opening: clean_ai_fragment(a), closing: clean_ai_fragment(f), text_15d: None };
-                    confere_30d(&message_for_with_ai(&cfg, &d, &ai).unwrap(), &d);
-                }
+            for f in respostas {
+                let ai = CadenceAiVariation { closing: clean_ai_fragment(f), text_15d: None };
+                confere_30d(&message_for_with_ai(&cfg, &d, &ai).unwrap(), &d);
             }
         }
     }
@@ -1764,9 +1744,38 @@ mod ia_variacao_tests {
     fn ia_fragmentos_pre_aprovados_seguem_o_seed() {
         let cfg = LiveCadenceConfig::default();
         for seed in 0..16u64 {
-            let (a, f) = approved_30d_fragments(&cfg.template_30d, seed);
-            assert!(valid_ai_fragment(&a) && valid_ai_fragment(&f), "{} / {}", a, f);
+            let f = approved_30d_closing(&cfg.template_30d, seed);
+            assert!(valid_ai_fragment(&f), "{}", f);
         }
+    }
+
+    #[test]
+    fn live_cadence_30d_layout_exato_do_modelo_do_dono_em_8_blocos() {
+        let t = build_locked_30d_message(DEFAULT_TEMPLATE_30D, "EMPRESA TESTE LTDA", "00.000.000/0001-00", 123,
+            &["DP - 1001 - 01/09/2026".to_string(), "DP - 1002 - 01/10/2026".to_string()], None, 0).unwrap();
+        let esperado = [
+            "Aviso de Negativação e Protesto",
+            "Prezado(a) EMPRESA TESTE LTDA - 00.000.000/0001-00",
+            "Processo: 123",
+            "Informamos que, diante da inércia quanto às notificações anteriores, será iniciado o processo de inclusão do seu nome nos cadastros restritivos de crédito (SPC/Serasa) e protesto em cartório referente aos seguintes títulos:",
+            "DP - 1001 - 01/09/2026\nDP - 1002 - 01/10/2026",
+            "O prazo final para evitar as medidas será em até 48h do envio desta notificação. Após este prazo, as providências serão tomadas sem nova comunicação.",
+            "Caso o débito já esteja quitado, por gentileza desconsiderar.",
+            "Agradecemos sua compreensão.",
+        ].join("\n\n");
+        assert_eq!(t, esperado);
+        assert_eq!(t.split("\n\n").count(), 8);
+        assert!(!t.contains("\n\n\n") && !t.contains("SAIR") && !t.to_lowercase().contains("taxa"));
+        // Fechamento variado pela IA ou pelo seed: continua com 8 blocos e as mesmas linhas em branco.
+        for seed in 0..8u64 {
+            for ia in [Some("Agradecemos pela atenção."), None] {
+                let v = build_locked_30d_message(DEFAULT_TEMPLATE_30D, "EMPRESA TESTE LTDA", "00.000.000/0001-00", 123, &["DP - Q.C - 1234/56789 - 01/09/2026".to_string()], ia, seed).unwrap();
+                assert_eq!(v.split("\n\n").count(), 8, "{}", v);
+                assert!(v.starts_with("Aviso de Negativação e Protesto\n\nPrezado(a) "), "{}", v);
+            }
+        }
+        // Bolha única preserva as quebras de linha sem colapsar em espaço.
+        assert_eq!(crate::adb_manager::AdbManager::single_bubble_part(&t), vec![t.clone()]);
     }
 
     #[test]
@@ -1793,13 +1802,14 @@ mod ia_variacao_tests {
             cobrancas: vec![], telefones: vec!["75988052539".into()],
         };
         let vps: HashMap<String, VpsSuppressionResult> = [("00000000000100".to_string(), VpsSuppressionResult::default())].into_iter().collect();
-        let vary = |_: &CadenceDecision| CadenceAiVariation { opening: Some("Prezado cliente, bom dia.".into()), closing: Some("Agradecemos pela atenção.".into()), text_15d: None };
+        let vary = |_: &CadenceDecision| CadenceAiVariation { closing: Some("Agradecemos pela atenção.".into()), text_15d: None };
         let rel = plan_cycle_with(&db, Ok((hoje, vec![cand])), Ok(vps), &cfg, true, &vary).unwrap();
         assert_eq!(rel.itens, 1);
         let item = db.live_cadence_items(10).into_iter().next().unwrap();
-        assert!(item.message.contains("\n\nPrezado cliente, bom dia.\n\n") && item.message.ends_with("Agradecemos pela atenção."), "{}", item.message);
+        assert!(item.message.starts_with("Aviso de Negativação e Protesto\n\nPrezado(a) ") && item.message.ends_with("desconsiderar.\n\nAgradecemos pela atenção."), "{}", item.message);
         assert!(db.live_cadence_item_needs_text(77, "30d", &item.signature, &item.phone), "simulação ainda pode mudar");
         drop(db);
         let _ = std::fs::remove_file(path);
     }
 }
+
