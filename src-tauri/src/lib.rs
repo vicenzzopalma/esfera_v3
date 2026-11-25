@@ -164,6 +164,8 @@ pub fn run() {
             // Cópia de segurança dos contatos: ao aparecer online e a cada 6 horas, um aparelho por vez.
             contact_backup::start(db_arc_clone.clone());
             adb_manager::AdbManager::start_whatsapp_guard(db_arc_clone.clone());
+            // Tela 100% ligada (USB e Wi-Fi na bateria) enquanto o Esfera estiver aberto; restaura ao fechar.
+            adb_manager::AdbManager::start_screen_keep_awake(db_arc_clone.clone());
             adb_manager::AdbManager::start_status_monitor(db_arc_clone);
             diag("ETAPA [5] backend/servers iniciados no setup; setup retorna Ok");
             Ok(())
@@ -413,6 +415,8 @@ pub fn run() {
                     diag(&format!("EVENTO TAURI: ExitRequested com código {:?}", code));
                     // Só encerra túneis na saída REAL do app (não ao fechar/minimizar janelas).
                     crate::tunnel_server::shutdown();
+                    // Devolve tempo de tela e "ficar ligado" originais de cada aparelho (no máximo ~3,5 s).
+                    adb_manager::AdbManager::restore_screen_awake_all(std::time::Duration::from_millis(3500));
                 }
                 tauri::RunEvent::WindowEvent { event: tauri::WindowEvent::Destroyed, .. } => {
                     diag("EVENTO TAURI: WindowEvent Destroyed (túneis mantidos até ExitRequested)");

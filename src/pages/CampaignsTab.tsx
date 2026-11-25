@@ -1117,6 +1117,15 @@ export function sortDevices(devices: Device[]) {
   });
 }
 
+// Régua Ao Vivo: online primeiro, depois degraded, depois o resto; dentro de cada grupo, ordem
+// numérica natural pelo nome mostrado ("4" antes de "10" e "12").
+const liveCadenceStatusRank = (d: Device) => (d.status === "online" ? 0 : d.status === "degraded" ? 1 : 2);
+export function sortLiveCadenceDevices(devices: Device[]) {
+  return [...devices].sort((a, b) =>
+    liveCadenceStatusRank(a) - liveCadenceStatusRank(b)
+    || (a.name || a.serial).localeCompare(b.name || b.serial, undefined, { numeric: true, sensitivity: "base" }));
+}
+
 // ---------- IA ----------
 export function ProviderOptions({ includeDefault }: { includeDefault?: boolean }) {
   return (
@@ -7244,12 +7253,31 @@ function CadenceTemplateEditor({ label, value, onChange, disabled, problems }: {
   );
 }
 
+// Modo único da régua (3 posições) sobre os mesmos campos do backend: enabled + dryRun.
+export type CadenceRunMode = "off" | "dry" | "live";
+type LiveCadenceTab = "operacao" | "fila" | "mensagens";
+export function cadenceRunMode(c: Pick<LiveCadenceConfig, "enabled" | "dryRun">): CadenceRunMode {
+  if (!c.enabled) return "off";
+  return c.dryRun ? "dry" : "live";
+}
+export function cadenceRunModePatch(mode: CadenceRunMode): Pick<LiveCadenceConfig, "enabled" | "dryRun"> {
+  if (mode === "off") return { enabled: false, dryRun: true };
+  if (mode === "dry") return { enabled: true, dryRun: true };
+  return { enabled: true, dryRun: false };
+}
+// Chave para saber se o rascunho difere do salvo (ignora quem/quando salvou; ordem dos celulares não importa).
+function cadenceConfigKey(c: LiveCadenceConfig) {
+  return JSON.stringify({ ...c, deviceIds: [...c.deviceIds].sort(), updatedAt: "", updatedBy: "" });
+}
+
 export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boolean; onClose: () => void; companyId: number | null | undefined }) {
   const [state, setState] = useState<LiveCadenceState | null>(null);
   const [draft, setDraft] = useState<LiveCadenceConfig | null>(null);
   const [devices, setDevices] = useState<Device[]>([]);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [expanded, setExpanded] = useState<number | null>(null);
+  const [showOffline, setShowOffline] = useState(false);
+  const [tab, setTab] = useState<LiveCadenceTab>("operacao");
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const { user } = useAuth();
@@ -7270,9 +7298,14 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
   useEffect(() => {
     if (!isOpen) return;
     setDraft(null);
+    setTab("operacao");
     load();
-    if (companyId) api<Device[]>("get_devices", { companyId }).then(setDevices).catch(() => setDevices([]));
-    const t = window.setInterval(load, 20000);
+    // Status dos aparelhos ao vivo: recarrega junto com o estado da régua (antes congelava na abertura).
+    const loadDevices = () => {
+      if (companyId) api<Device[]>("get_devices", { companyId }).then(setDevices).catch(() => setDevices([]));
+    };
+    loadDevices();
+    const t = window.setInterval(() => { load(); loadDevices(); }, 20000);
     return () => window.clearInterval(t);
   }, [isOpen, companyId, load]);
 
@@ -7335,16 +7368,57 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
   };
 
   const reasons = Object.entries(state?.lastCycle?.porMotivo ?? {}).sort((a, b) => b[1] - a[1]);
+  const savedMode = state ? cadenceRunMode(state.config) : null;
+  const dirty = Boolean(state && draft && cadenceConfigKey(draft) !== cadenceConfigKey(state.config));
+  const MODE_BADGE: Record<CadenceRunMode, { variant: BadgeVariant; label: string }> = {
+    off: { variant: "neutral", label: "Desligada" },
+    dry: { variant: "info", label: "Simulação" },
+    live: { variant: "success", label: "Ao vivo" },
+  };
+  const openSyntheticTest = () => {
+    setTab("fila");
+    syntheticPreview();
+  };
+
+  const footer = (
+    <div className="flex w-full flex-wrap items-center gap-2">
+      <div className="mr-auto min-w-0 text-[0.75rem]">
+        {dirty && <span className="block font-medium text-amber-600 dark:text-amber-400">Alterações não salvas: clique em Salvar régua.</span>}
+        {canManage && problems30d.length > 0 && (
+          <span className="block text-red-600 dark:text-red-400">Salvar bloqueado: corrija o texto de 30+ dias na aba Mensagens.</span>
+        )}
+      </div>
+      {isMaster && (
+        <Button variant="ghost" icon={<Eye size={15} />} loading={busy === "synthetic-preview"} disabled={!!busy || !draft} onClick={openSyntheticTest}>
+          Teste (75) 98805-2539
+        </Button>
+      )}
+      {canManage && (
+        <>
+          <Button variant="secondary" icon={<RefreshCw size={15} />} loading={busy === "scan"} disabled={!!busy || !draft} onClick={scan}>Varrer agora</Button>
+          <Button icon={<Check size={15} />} loading={busy === "save"} disabled={!!busy || !draft || problems30d.length > 0} onClick={save}>Salvar régua</Button>
+        </>
+      )}
+    </div>
+  );
 
   return (
     <Modal
       isOpen={isOpen}
       onClose={onClose}
       size="2xl"
-      title="Régua Ao Vivo (Tecnoponto — Carteira Marcela)"
+      title={
+        <span className="inline-flex flex-wrap items-center gap-2">
+          Régua Ao Vivo (Tecnoponto — Carteira Marcela)
+          {savedMode && <Badge variant={MODE_BADGE[savedMode].variant}>{MODE_BADGE[savedMode].label}</Badge>}
+          {dirty && <Badge variant="warning">Não salvo</Badge>}
+        </span>
+      }
       description="Lembrete de 15 dias e Aviso de Negativação e Protesto de 30 dias, lidos do Konfiansa e conferidos na VPS antes de cada envio."
+      closeOnOverlayClick={false}
+      footer={footer}
     >
-      <div className="space-y-6">
+      <div className="space-y-5">
         {error && (
           <InlineAlert tone="danger" icon={<AlertCircle size={15} />} title="Não foi possível concluir a ação" onDismiss={() => setError("")}>
             {error}
@@ -7352,170 +7426,232 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
         )}
         {!canManage && state && (
           <InlineAlert tone="info" icon={<Info size={15} />} title="Somente leitura">
-            Apenas master e gestor ligam a régua, editam os textos e aprovam lotes.
+            Apenas master e gestor ligam a régua, escolhem os celulares, editam os textos e aprovam lotes.
           </InlineAlert>
         )}
         {!state || !draft ? (
           <div className="text-[0.8125rem] text-tertiary">Carregando…</div>
         ) : (
           <>
-            <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-              <StatCard label="Enviados" value={formatNumber(state.statusCounts.sent ?? 0)} icon={<Send size={14} />} tone="success" />
-              <StatCard label="Aguardando aprovação" value={formatNumber(state.statusCounts.pending_approval ?? 0)} icon={<Clock size={14} />} tone="accent" />
-              <StatCard label="Simulação" value={formatNumber(state.statusCounts.dry_run ?? 0)} icon={<Eye size={14} />} tone="info" />
-              <StatCard
-                label="Último ciclo"
-                value={state.lastCycle ? `${formatNumber(state.lastCycle.elegiveis)}/${formatNumber(state.lastCycle.candidatos)}` : "—"}
-                icon={<RefreshCw size={14} />}
-                hint={state.lastCycle ? "elegíveis / processos" : "nenhuma varredura ainda"}
-              />
-            </div>
+            <Tabs<LiveCadenceTab>
+              ariaLabel="Seções da Régua Ao Vivo"
+              value={tab}
+              onChange={setTab}
+              items={[
+                { id: "operacao", label: "Operação" },
+                { id: "fila", label: "Fila e aprovação", count: pending30d.length },
+                { id: "mensagens", label: "Mensagens", count: problems30d.length > 0 ? problems30d.length : undefined },
+              ]}
+            />
 
-            <FormSection title="Controle" description="Começa desligada, em simulação e com o 30d exigindo confirmação do lote.">
-              <div className="space-y-4">
-                <Toggle checked={draft.enabled} onChange={(v) => patch({ enabled: v })} label="Ao vivo" disabled={!canManage} />
-                <Toggle checked={draft.dryRun} onChange={(v) => patch({ dryRun: v })} label="Simulação (Dry-run): monta a fila sem enviar" disabled={!canManage} />
-                <div className="space-y-1.5">
-                  <div className="text-[0.8125rem] text-secondary">Avisos de 30+ dias</div>
+            {tab === "operacao" && (
+              <div className="space-y-5">
+                <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                  <StatCard label="Enviados" value={formatNumber(state.statusCounts.sent ?? 0)} icon={<Send size={14} />} tone="success" />
+                  <StatCard label="Aguardando aprovação" value={formatNumber(state.statusCounts.pending_approval ?? 0)} icon={<Clock size={14} />} tone="accent" />
+                  <StatCard label="Simulação" value={formatNumber(state.statusCounts.dry_run ?? 0)} icon={<Eye size={14} />} tone="info" />
+                  <StatCard
+                    label="Último ciclo"
+                    value={state.lastCycle ? `${formatNumber(state.lastCycle.elegiveis)}/${formatNumber(state.lastCycle.candidatos)}` : "—"}
+                    icon={<RefreshCw size={14} />}
+                    hint={state.lastCycle ? "elegíveis / processos" : "nenhuma varredura ainda"}
+                  />
+                </div>
+
+                <FormSection title="Modo da régua" description="Uma opção só: desligada, simulação (monta a fila sem enviar) ou ao vivo (enviando).">
+                  {canManage ? (
+                    <SegmentedControl<CadenceRunMode>
+                      ariaLabel="Modo da régua"
+                      items={[
+                        { id: "off", label: "Desligada" },
+                        { id: "dry", label: "Simulação (não envia)" },
+                        { id: "live", label: "Ao vivo (enviando)" },
+                      ]}
+                      value={cadenceRunMode(draft)}
+                      onChange={(m) => patch(cadenceRunModePatch(m))}
+                    />
+                  ) : (
+                    <Badge variant={MODE_BADGE[cadenceRunMode(draft)].variant}>{MODE_BADGE[cadenceRunMode(draft)].label}</Badge>
+                  )}
+                </FormSection>
+
+                <FormSection
+                  title={`Celulares autorizados (${draft.deviceIds.length} marcados)`}
+                  description="Clique para marcar ou desmarcar. Online primeiro; depois de escolher, clique em Salvar régua."
+                >
+                  <div className="space-y-2">
+                    {devices.length === 0 && <span className="text-[0.75rem] text-tertiary">Nenhum celular da empresa.</span>}
+                    {(() => {
+                      const sorted = sortLiveCadenceDevices(devices);
+                      const online = sorted.filter((d) => d.status === "online");
+                      const rest = sorted.filter((d) => d.status !== "online");
+                      const renderDevice = (d: Device) => {
+                        const key = deviceKey(d);
+                        const on = draft.deviceIds.includes(key);
+                        const isOnline = d.status === "online";
+                        const tone = on
+                          ? isOnline
+                            ? "border-emerald-600 bg-emerald-600 text-white shadow-sm"
+                            : "border-[var(--color-accent)] bg-[var(--color-accent)] text-white opacity-80"
+                          : isOnline
+                            ? "border-emerald-400 bg-emerald-50 text-primary hover:bg-emerald-100 dark:border-emerald-600 dark:bg-emerald-500/10 dark:hover:bg-emerald-500/20"
+                            : "border-border text-tertiary opacity-60 hover:opacity-90";
+                        return (
+                          <button
+                            key={key}
+                            type="button"
+                            disabled={!canManage}
+                            onClick={() => toggleDevice(key)}
+                            className={`inline-flex items-center gap-1.5 rounded-lg border-2 px-3 py-1.5 text-[0.8125rem] font-medium transition-colors cursor-pointer disabled:cursor-not-allowed ${tone}`}
+                            aria-pressed={on}
+                            title={on ? "Marcado: clique para desmarcar" : "Clique para marcar"}
+                          >
+                            {on ? (
+                              <CheckCircle2 size={14} aria-hidden />
+                            ) : (
+                              <span className={`inline-block h-2.5 w-2.5 rounded-full ${isOnline ? "bg-emerald-500" : d.status === "degraded" ? "bg-amber-400" : "bg-gray-400"}`} aria-hidden />
+                            )}
+                            {d.name || d.serial}
+                            <span className={`text-[0.6875rem] font-normal ${on ? "text-white/80" : "text-tertiary"}`}>{isOnline ? "online" : d.status}</span>
+                          </button>
+                        );
+                      };
+                      const restVisible = showOffline ? rest : rest.filter((d) => draft.deviceIds.includes(deviceKey(d)));
+                      return (
+                        <>
+                          {devices.length > 0 && online.length === 0 && <span className="text-[0.75rem] text-tertiary">Nenhum celular online agora.</span>}
+                          {online.length > 0 && <div className="flex flex-wrap gap-2">{online.map(renderDevice)}</div>}
+                          {rest.length > 0 && (
+                            <div className="space-y-2 pt-1">
+                              <button type="button" className="text-[0.75rem] text-tertiary underline-offset-2 hover:underline cursor-pointer" onClick={() => setShowOffline((v) => !v)}>
+                                {showOffline ? "Ocultar offline" : `Ver offline (${rest.length})`}
+                              </button>
+                              {restVisible.length > 0 && <div className="flex flex-wrap gap-2">{restVisible.map(renderDevice)}</div>}
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
+                  </div>
+                </FormSection>
+
+                <FormSection title="Envio do 30+ dias" description="Confirmar antes de enviar segura o lote para aprovação na aba Fila e aprovação.">
                   {canManage ? (
                     <SegmentedControl<LiveCadenceMode30d>
-                      items={[{ id: "confirm", label: "Confirmar lote" }, { id: "auto", label: "Automático" }]}
+                      ariaLabel="Envio do 30+ dias"
+                      items={[{ id: "confirm", label: "Confirmar antes de enviar" }, { id: "auto", label: "Automático" }]}
                       value={draft.mode30d}
                       onChange={(v) => patch({ mode30d: v })}
                     />
                   ) : (
-                    <Badge variant="neutral">{draft.mode30d === "auto" ? "Automático" : "Confirmar lote"}</Badge>
+                    <Badge variant="neutral">{draft.mode30d === "auto" ? "Automático" : "Confirmar antes de enviar"}</Badge>
                   )}
-                </div>
-                <div className="space-y-1.5">
-                  <div className="text-[0.8125rem] text-secondary">Celulares autorizados</div>
-                  <div className="flex flex-wrap gap-2">
-                    {devices.length === 0 && <span className="text-[0.75rem] text-tertiary">Nenhum celular da empresa.</span>}
-                    {devices.map((d) => {
-                      const key = deviceKey(d);
-                      const on = draft.deviceIds.includes(key);
-                      return (
-                        <button
-                          key={key}
-                          type="button"
-                          disabled={!canManage}
-                          onClick={() => toggleDevice(key)}
-                          className={`rounded-lg border px-2.5 py-1 text-[0.75rem] ${on ? "border-[var(--color-accent)] text-primary" : "border-border text-tertiary"} disabled:opacity-60`}
-                          aria-pressed={on}
-                        >
-                          {on ? <Check size={12} className="mr-1 inline" /> : null}
-                          {d.name || d.serial} · {d.status}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              </div>
-            </FormSection>
-
-            <FormSection title="Textos" description="Sem SAIR e sem valores. No 30d o bloco jurídico é travado: só o fechamento pode mudar.">
-              <div className="grid gap-4 lg:grid-cols-2">
-                <CadenceTemplateEditor label="15 dias — lembrete de fatura vencida" value={draft.template15d} onChange={(v) => patch({ template15d: v })} disabled={!canManage} problems={/taxa/i.test(draft.template15d) ? ["Nunca mencione taxa."] : []} />
-                <CadenceTemplateEditor label="30+ dias — Aviso de Negativação e Protesto" value={draft.template30d} onChange={(v) => patch({ template30d: v })} disabled={!canManage} problems={problems30d} />
-              </div>
-            </FormSection>
-
-            {canManage && (
-              <div className="flex flex-wrap gap-2">
-                <Button icon={<Check size={15} />} loading={busy === "save"} disabled={!!busy || problems30d.length > 0} onClick={save}>Salvar régua</Button>
-                <Button variant="secondary" icon={<RefreshCw size={15} />} loading={busy === "scan"} disabled={!!busy} onClick={scan}>Varrer agora</Button>
+                </FormSection>
               </div>
             )}
 
-            {isMaster && (
-              <FormSection title="Teste sintético de 30 dias" description="Carta com dados fictícios, variação leve por IA e bolha única, só para o número de teste do dono. Não grava histórico no Konfiansa.">
-                <div className="space-y-2">
-                  <div className="flex flex-wrap gap-2">
-                    <Button variant="secondary" icon={<Eye size={15} />} loading={busy === "synthetic-preview"} disabled={!!busy} onClick={syntheticPreview}>Gerar prévia</Button>
-                    <Button variant="secondary" icon={<Send size={15} />} loading={busy === "synthetic-send"} disabled={!!busy || !synthetic} onClick={syntheticSend}>Enviar ao número de teste</Button>
+            {tab === "fila" && (
+              <div className="space-y-5">
+                <FormSection title={`Lote de 30 dias para aprovar (${pending30d.length})`} description="Confira a prévia completa de cada aviso antes de liberar o envio.">
+                  {pending30d.length === 0 ? (
+                    <div className="text-[0.8125rem] text-tertiary">Nenhum aviso aguardando aprovação.</div>
+                  ) : (
+                    <div className="space-y-2">
+                      {pending30d.map((i) => (
+                        <div key={i.itemId} className="rounded-lg border border-border p-3">
+                          <div className="flex flex-wrap items-center gap-3">
+                            {canManage && (
+                              <input
+                                type="checkbox"
+                                aria-label={`Selecionar processo ${i.processo}`}
+                                checked={selected.has(i.itemId)}
+                                onChange={() => setSelected((s) => { const n = new Set(s); if (n.has(i.itemId)) n.delete(i.itemId); else n.add(i.itemId); return n; })}
+                              />
+                            )}
+                            <span className="text-[0.8125rem] font-medium text-primary">Processo {i.processo}</span>
+                            <span className="text-[0.75rem] text-tertiary">{i.empresa} · {formatPhoneBr(i.phone)} · {i.titulos.length} títulos</span>
+                            <Button size="sm" variant="ghost" icon={<Eye size={13} />} onClick={() => setExpanded(expanded === i.itemId ? null : i.itemId)}>Prévia</Button>
+                            {canManage && <Button size="sm" variant="ghost" icon={<XCircle size={13} />} loading={busy === `skip-${i.itemId}`} onClick={() => skip(i.itemId)}>Pular</Button>}
+                          </div>
+                          {expanded === i.itemId && <pre className="mt-2 whitespace-pre-wrap rounded-lg bg-secondary p-3 text-[0.75rem] text-primary">{i.message}</pre>}
+                        </div>
+                      ))}
+                      {canManage && (
+                        <Button icon={<CheckCheck size={15} />} loading={busy === "approve"} disabled={selected.size === 0 || !!busy} onClick={approve}>
+                          Aprovar selecionados ({selected.size})
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                </FormSection>
+
+                <FormSection title="Bloqueios do último ciclo" description="Por que cada processo ficou fora (sem dados do devedor).">
+                  {reasons.length === 0 ? (
+                    <div className="text-[0.8125rem] text-tertiary">Nenhum bloqueio registrado.</div>
+                  ) : (
+                    <table className="w-full text-[0.8125rem]">
+                      <tbody>
+                        {reasons.map(([k, n]) => (
+                          <tr key={k} className="border-b border-border last:border-0">
+                            <td className="py-1.5 text-secondary">{CADENCE_REASONS[k] ?? k}</td>
+                            <td className="py-1.5 text-right tabular-nums text-primary">{formatNumber(n)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </FormSection>
+
+                {isMaster && (
+                  <FormSection title="Teste sintético de 30 dias" description="Carta com dados fictícios, variação leve por IA e bolha única, só para o número de teste do dono (75) 98805-2539. Não grava histórico no Konfiansa.">
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap gap-2">
+                        <Button variant="secondary" icon={<Eye size={15} />} loading={busy === "synthetic-preview"} disabled={!!busy} onClick={syntheticPreview}>Gerar prévia</Button>
+                        <Button variant="secondary" icon={<Send size={15} />} loading={busy === "synthetic-send"} disabled={!!busy || !synthetic} onClick={syntheticSend}>Enviar ao número de teste</Button>
+                      </div>
+                      {synthetic && <pre className="whitespace-pre-wrap rounded-lg bg-secondary p-3 text-[0.75rem] text-primary">{synthetic}</pre>}
+                    </div>
+                  </FormSection>
+                )}
+
+                <FormSection title="Fila recente" description="Últimos itens da régua.">
+                  <div className="max-h-72 overflow-auto">
+                    <table className="w-full text-[0.75rem]">
+                      <thead>
+                        <tr className="text-left text-tertiary">
+                          <th className="py-1">Processo</th><th>Estágio</th><th>Status</th><th>Motivo</th><th>Atualizado</th><th />
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {items.slice(0, 100).map((i) => {
+                          const st = CADENCE_STATUS[i.status] ?? { variant: "neutral" as BadgeVariant, label: i.status };
+                          const canSkip = canManage && !["sent", "skipped", "incerto"].includes(i.status);
+                          return (
+                            <tr key={i.itemId} className="border-b border-border last:border-0">
+                              <td className="py-1.5 tabular-nums">{i.processo}</td>
+                              <td>{i.stage}</td>
+                              <td><Badge variant={st.variant}>{st.label}</Badge></td>
+                              <td className="text-tertiary">{CADENCE_REASONS[i.reason] ?? i.reason}</td>
+                              <td className="text-tertiary">{formatDate(i.updatedAt)}</td>
+                              <td>{canSkip && <Button size="sm" variant="ghost" onClick={() => skip(i.itemId)}>Pular</Button>}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
                   </div>
-                  {synthetic && <pre className="whitespace-pre-wrap rounded-lg bg-secondary p-3 text-[0.75rem] text-primary">{synthetic}</pre>}
+                </FormSection>
+              </div>
+            )}
+
+            {tab === "mensagens" && (
+              <FormSection title="Textos" description="Sem SAIR e sem valores. No 30d o bloco jurídico é travado: só o fechamento pode mudar.">
+                <div className="grid gap-4 lg:grid-cols-2">
+                  <CadenceTemplateEditor label="15 dias — lembrete de fatura vencida" value={draft.template15d} onChange={(v) => patch({ template15d: v })} disabled={!canManage} problems={/taxa/i.test(draft.template15d) ? ["Nunca mencione taxa."] : []} />
+                  <CadenceTemplateEditor label="30+ dias — Aviso de Negativação e Protesto" value={draft.template30d} onChange={(v) => patch({ template30d: v })} disabled={!canManage} problems={problems30d} />
                 </div>
               </FormSection>
             )}
-
-            <FormSection title={`Lote de 30 dias para aprovar (${pending30d.length})`} description="Confira a prévia completa de cada aviso antes de liberar o envio.">
-              {pending30d.length === 0 ? (
-                <div className="text-[0.8125rem] text-tertiary">Nenhum aviso aguardando aprovação.</div>
-              ) : (
-                <div className="space-y-2">
-                  {pending30d.map((i) => (
-                    <div key={i.itemId} className="rounded-lg border border-border p-3">
-                      <div className="flex flex-wrap items-center gap-3">
-                        {canManage && (
-                          <input
-                            type="checkbox"
-                            aria-label={`Selecionar processo ${i.processo}`}
-                            checked={selected.has(i.itemId)}
-                            onChange={() => setSelected((s) => { const n = new Set(s); if (n.has(i.itemId)) n.delete(i.itemId); else n.add(i.itemId); return n; })}
-                          />
-                        )}
-                        <span className="text-[0.8125rem] font-medium text-primary">Processo {i.processo}</span>
-                        <span className="text-[0.75rem] text-tertiary">{i.empresa} · {formatPhoneBr(i.phone)} · {i.titulos.length} títulos</span>
-                        <Button size="sm" variant="ghost" icon={<Eye size={13} />} onClick={() => setExpanded(expanded === i.itemId ? null : i.itemId)}>Prévia</Button>
-                        {canManage && <Button size="sm" variant="ghost" icon={<XCircle size={13} />} loading={busy === `skip-${i.itemId}`} onClick={() => skip(i.itemId)}>Pular</Button>}
-                      </div>
-                      {expanded === i.itemId && <pre className="mt-2 whitespace-pre-wrap rounded-lg bg-secondary p-3 text-[0.75rem] text-primary">{i.message}</pre>}
-                    </div>
-                  ))}
-                  {canManage && (
-                    <Button icon={<CheckCheck size={15} />} loading={busy === "approve"} disabled={selected.size === 0 || !!busy} onClick={approve}>
-                      Aprovar selecionados ({selected.size})
-                    </Button>
-                  )}
-                </div>
-              )}
-            </FormSection>
-
-            <FormSection title="Bloqueios do último ciclo" description="Por que cada processo ficou fora (sem dados do devedor).">
-              {reasons.length === 0 ? (
-                <div className="text-[0.8125rem] text-tertiary">Nenhum bloqueio registrado.</div>
-              ) : (
-                <table className="w-full text-[0.8125rem]">
-                  <tbody>
-                    {reasons.map(([k, n]) => (
-                      <tr key={k} className="border-b border-border last:border-0">
-                        <td className="py-1.5 text-secondary">{CADENCE_REASONS[k] ?? k}</td>
-                        <td className="py-1.5 text-right tabular-nums text-primary">{formatNumber(n)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </FormSection>
-
-            <FormSection title="Fila recente" description="Últimos itens da régua.">
-              <div className="max-h-72 overflow-auto">
-                <table className="w-full text-[0.75rem]">
-                  <thead>
-                    <tr className="text-left text-tertiary">
-                      <th className="py-1">Processo</th><th>Estágio</th><th>Status</th><th>Motivo</th><th>Atualizado</th><th />
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {items.slice(0, 100).map((i) => {
-                      const st = CADENCE_STATUS[i.status] ?? { variant: "neutral" as BadgeVariant, label: i.status };
-                      const canSkip = canManage && !["sent", "skipped", "incerto"].includes(i.status);
-                      return (
-                        <tr key={i.itemId} className="border-b border-border last:border-0">
-                          <td className="py-1.5 tabular-nums">{i.processo}</td>
-                          <td>{i.stage}</td>
-                          <td><Badge variant={st.variant}>{st.label}</Badge></td>
-                          <td className="text-tertiary">{CADENCE_REASONS[i.reason] ?? i.reason}</td>
-                          <td className="text-tertiary">{formatDate(i.updatedAt)}</td>
-                          <td>{canSkip && <Button size="sm" variant="ghost" onClick={() => skip(i.itemId)}>Pular</Button>}</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </FormSection>
           </>
         )}
       </div>
