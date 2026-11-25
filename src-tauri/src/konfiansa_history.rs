@@ -219,6 +219,80 @@ pub fn phone_variants(phone: &str) -> Vec<String> {
 }
 
 // ------------------------------------------------------------------
+// Régua Ao Vivo (15d/30d): histórico imediato após o envio
+// ------------------------------------------------------------------
+
+/// Tipo "COBRANÇA EM ANDAMENTO" (mantém o processo em 48 EM COBRANÇA).
+pub const TIPO_REGUA_COBRANCA: i32 = 63;
+/// Situações de cobrança em que a régua grava o tipo 63; fora delas, 100 (contato efetivo).
+pub const SITUACOES_COBRANCA: [i32; 5] = [1, 3, 9, 25, 48];
+
+/// Tipo do histórico da régua pela situação do processo: 63 nas situações de cobrança, 100 fora
+/// delas. Nunca 41 (AUTOMÁTICO), que muda a situação para 36 AÇÃO ESPECIAL.
+pub fn cadence_history_type(situacao: i32) -> i32 {
+    if SITUACOES_COBRANCA.contains(&situacao) { TIPO_REGUA_COBRANCA } else { TIPO_CONTATO_EFETIVO }
+}
+
+fn cadence_stage_label(stage: &str) -> Option<&'static str> {
+    match stage {
+        "15d" => Some("lembrete de fatura vencida"),
+        "30d" => Some("Aviso de Negativação e Protesto"),
+        _ => None,
+    }
+}
+
+/// Textos interno e externo do envio da régua (padrão ENVIO REALESS, sem emoji), na data dada.
+pub fn build_cadence_history_texts_on(dia: chrono::NaiveDate, stage: &str, phone: &str, titulos: &[String]) -> (String, String) {
+    let rotulo = cadence_stage_label(stage).unwrap_or("aviso de cobrança");
+    let data = dia.format("%d/%m/%Y").to_string();
+    let fone = fmt_phone(phone);
+    let lista = titulos.iter().map(|t| sem_emoji(t.trim())).filter(|t| !t.is_empty()).collect::<Vec<_>>();
+    let mut interno = vec![format!("ENVIO REALESS - {} enviado por WhatsApp em {} para {} (devedor).", rotulo, data, fone)];
+    if !lista.is_empty() {
+        interno.push(String::new());
+        interno.push("Títulos:".to_string());
+        interno.extend(lista.iter().cloned());
+    }
+    let finalidade = if stage == "30d" {
+        "notificação de negativação (SPC/Serasa) e protesto em cartório, com prazo de 48h para regularização"
+    } else {
+        "lembrete de fatura vencida, com pedido de envio do comprovante caso o débito já esteja regularizado"
+    };
+    let titulos_ext = if lista.is_empty() { String::new() } else { format!("; títulos: {}", lista.join("; ")) };
+    let externo = format!("ENVIO REALESS. Canal WhatsApp; data do envio {}; telefone do devedor {}; finalidade: {}{}.", data, fone, finalidade, titulos_ext);
+    (sem_emoji(&interno.join("\n")), sem_emoji(&externo))
+}
+
+/// Igual a `build_cadence_history_texts_on`, com a data de hoje.
+pub fn build_cadence_history_texts(stage: &str, phone: &str, titulos: &[String]) -> (String, String) {
+    build_cadence_history_texts_on(chrono::Local::now().date_naive(), stage, phone, titulos)
+}
+
+/// Gravações do envio da régua: (tipo, externo, texto) para o interno e o externo, no mesmo tipo.
+/// Estágio desconhecido não grava nada.
+pub fn cadence_history_plan_on(dia: chrono::NaiveDate, situacao: i32, stage: &str, phone: &str, titulos: &[String]) -> Vec<(i32, bool, String)> {
+    if cadence_stage_label(stage).is_none() { return vec![]; }
+    let tipo = cadence_history_type(situacao);
+    let (interno, externo) = build_cadence_history_texts_on(dia, stage, phone, titulos);
+    vec![(tipo, false, interno), (tipo, true, externo)]
+}
+
+/// Grava no processo, logo após o envio confirmado pela tela, o histórico interno e o externo da
+/// régua (tipo 63 ou 100). Devolve "processo#interno+extN".
+pub fn record_cadence_history(processo: i64, situacao: i32, stage: &str, phone: &str, titulos: &[String], usuario: &str) -> Result<String, String> {
+    let plano = cadence_history_plan_on(chrono::Local::now().date_naive(), situacao, stage, phone, titulos);
+    if plano.is_empty() { return Err(format!("Estágio da régua desconhecido: {}", stage)); }
+    let usuario: String = usuario.trim().to_uppercase().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')).collect();
+    let usuario = if usuario.is_empty() { "AUTOMACAO".to_string() } else { usuario };
+    let mut feito = format!("{}", processo);
+    for (tipo, externo, texto) in plano {
+        let n = insert_once(processo, tipo, externo, &sql_text(&texto), &usuario)?;
+        feito.push_str(&if externo { format!("+ext{}", n) } else { format!("#{}", n) });
+    }
+    Ok(feito)
+}
+
+// ------------------------------------------------------------------
 // Ponte com o Konfiansa (compilada na 1ª vez com o csc do .NET Framework)
 // ------------------------------------------------------------------
 
@@ -680,5 +754,64 @@ mod tests {
     fn variacoes_do_numero_com_e_sem_nono_digito() {
         assert_eq!(phone_variants("+5511991703561"), vec!["11991703561", "1191703561"]);
         assert_eq!(phone_variants("1191703561"), vec!["1191703561", "11991703561"]);
+    }
+}
+
+#[cfg(test)]
+mod cadence_history_tests {
+    use super::*;
+
+    fn titulos() -> Vec<String> {
+        vec!["DP - 1001 - 01/09/2026".to_string(), "DP - 1002 - 01/10/2026".to_string()]
+    }
+
+    fn palavras(s: &str) -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(|w| w.to_lowercase()).collect()
+    }
+
+    #[test]
+    fn cadence_history_type_63_nas_situacoes_de_cobranca_e_100_fora_nunca_41() {
+        for s in [1, 3, 9, 25, 48] {
+            assert_eq!(cadence_history_type(s), 63, "situação {}", s);
+        }
+        for s in [0, 2, 5, 12, 36, 46, 99] {
+            assert_eq!(cadence_history_type(s), 100, "situação {}", s);
+        }
+        for s in -5..200 {
+            assert_ne!(cadence_history_type(s), HISTORICO_TIPO, "nunca o tipo 41 (AUTOMÁTICO)");
+        }
+    }
+
+    #[test]
+    fn cadence_history_texts_envio_realess_sem_robo_ia_nem_emoji() {
+        let dia = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        for stage in ["15d", "30d"] {
+            let (interno, externo) = build_cadence_history_texts_on(dia, stage, "5575988052539", &titulos());
+            for t in [&interno, &externo] {
+                assert!(t.contains("ENVIO REALESS"), "{}", t);
+                let w = palavras(t);
+                assert!(!w.iter().any(|x| x == "ia" || x.starts_with("rob")), "{}", t);
+                assert_eq!(sem_emoji(t), *t, "sem emoji");
+                assert!(!t.to_lowercase().contains("taxa"), "nunca fala de taxa");
+                assert!(t.contains("(75) 98805-2539"));
+                assert!(t.contains("25/11/2026"));
+            }
+        }
+        let (interno, externo) = build_cadence_history_texts_on(dia, "30d", "5575988052539", &titulos());
+        assert!(interno.contains("Aviso de Negativação e Protesto"));
+        assert!(interno.contains("DP - 1001 - 01/09/2026") && interno.contains("DP - 1002 - 01/10/2026"));
+        assert!(externo.contains("48h") && externo.contains("DP - 1002 - 01/10/2026"));
+        let (interno15, _) = build_cadence_history_texts_on(dia, "15d", "5575988052539", &titulos());
+        assert!(interno15.to_lowercase().contains("fatura vencida"));
+    }
+
+    #[test]
+    fn plano_do_historico_da_regua_grava_interno_e_externo_no_mesmo_tipo() {
+        let dia = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        let plano = cadence_history_plan_on(dia, 48, "30d", "5575988052539", &titulos());
+        assert_eq!(plano.iter().map(|(tipo, externo, _)| (*tipo, *externo)).collect::<Vec<_>>(), vec![(63, false), (63, true)]);
+        let fora = cadence_history_plan_on(dia, 12, "15d", "5575988052539", &titulos());
+        assert!(fora.iter().all(|(tipo, _, _)| *tipo == 100));
+        assert!(cadence_history_plan_on(dia, 48, "45d", "5575988052539", &titulos()).is_empty(), "estágio desconhecido não grava");
     }
 }

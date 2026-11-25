@@ -3918,6 +3918,18 @@ impl Database {
             .unwrap_or(true)
     }
 
+    /// Descadastrado em QUALQUER empresa do Esfera (régua ao vivo). Falha fechada: erro na
+    /// consulta conta como descadastrado.
+    pub fn is_opted_out_any_company(&self, phone: &str) -> bool {
+        let key = Self::opt_out_key(phone);
+        if key.is_empty() {
+            return false;
+        }
+        self.conn()
+            .query_row("SELECT EXISTS(SELECT 1 FROM ESF_OptOut WHERE PhoneDigits = ?1);", params![key], |row| row.get(0))
+            .unwrap_or(true)
+    }
+
     /// Marca como 'opt_out' os contatos ainda não enviados (pendentes ou com falha) desse número
     /// em TODAS as campanhas da empresa. Só a empresa do pedido é afetada.
     pub fn suppress_pending_for_opt_out(&self, company_id: i32, phone: &str) -> usize {
@@ -7155,7 +7167,9 @@ impl Database {
     /// conta para a campanha X se o número consta como ENVIADO na X (chave sem o 9, então com e sem o
     /// 9), a resposta chegou no mesmo aparelho que enviou, depois do envio (folga de 15 min) e até 30
     /// dias depois. Número enviado por mais de uma campanha da empresa não entra em nenhuma (não dá
-    /// para saber a qual ela responde). O número do disparo precisa ser o escolhido ("*" = todos).
+    /// para saber a qual ela responde), exceto quando todas são do mesmo credor do Konfiansa
+    /// (`KonfiansaCredor > 0`, ex.: régua 15d e depois 30d): aí vale o envio mais recente.
+    /// O número do disparo precisa ser o escolhido ("*" = todos).
     pub fn return_replies(&self, since: &str) -> Result<Vec<ReturnReply>, String> {
         let conn = self.conn();
         let mut out = Vec::new();
@@ -7163,8 +7177,9 @@ impl Database {
             "SELECT a.CompanyId, a.CampaignId, r.PhoneDigits, a.TargetNumber, r.DeviceId,
                     COALESCE(NULLIF(a.SourceNumber,''), ch.PhoneNumber, ''), c.ReturnNumber, r.ReceivedAt,
                     COALESCE(NULLIF(r.Text,''), CASE WHEN json_valid(o.Line) THEN json_extract(o.Line,'$.text') END, ''),
-                    (SELECT count(DISTINCT y.CampaignId) FROM ESF_ChipAttempt y WHERE y.CompanyId=a.CompanyId
-                        AND y.PhoneDigits=r.PhoneDigits AND y.Purpose='campaign' AND y.Outcome='enviado')
+                    (SELECT count(DISTINCT CASE WHEN yc.KonfiansaCredor > 0 THEN 'k' || yc.KonfiansaCredor ELSE 'c' || y.CampaignId END)
+                        FROM ESF_ChipAttempt y LEFT JOIN ESF_Campaign yc ON yc.CampaignId=y.CampaignId
+                        WHERE y.CompanyId=a.CompanyId AND y.PhoneDigits=r.PhoneDigits AND y.Purpose='campaign' AND y.Outcome='enviado')
              FROM ESF_ReplyInbound r
              JOIN ESF_ChipAttempt a ON a.AttemptId = (SELECT max(x.AttemptId) FROM ESF_ChipAttempt x
                     WHERE x.PhoneDigits=r.PhoneDigits AND x.SourceDeviceId=r.DeviceId AND x.Purpose='campaign'
@@ -8035,5 +8050,78 @@ mod extra_fields_tests {
         db.update_contact_status(c.id, "sent").unwrap();
         db.mark_contact_blocked_missing_var(c.id, id, "outro").unwrap();
         assert_eq!(db.get_contacts(id)[0].status, "sent");
+    }
+}
+
+#[cfg(test)]
+mod regua_retorno_tests {
+    use super::*;
+
+    struct Fx { db: Database, chip: i64, dev: i32 }
+
+    fn fixture(nome: &str) -> Fx {
+        let path = std::env::temp_dir().join(format!("esfera_regua_ret_{}_{}.db", nome, std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
+        db.conn().execute("INSERT INTO ESF_Device(AdbDeviceId,DeviceName,CompanyId,EsferaDeviceId) VALUES('usbR','R',1,'ESF-R')", []).unwrap();
+        let dev = db.get_all_devices().into_iter().find(|d| d.serial == "usbR").unwrap().id;
+        let chip = db.add_chip(dev, "4799990366", "RESERVA").unwrap() as i64;
+        Fx { db, chip, dev }
+    }
+
+    fn campanha(fx: &Fx, nome: &str, credor: i32) -> i32 {
+        fx.db.conn().execute("INSERT INTO ESF_Campaign(CampaignName,MessageBody,CompanyId,Status,SelectedDevices,ReturnNumber,KonfiansaCredor) VALUES(?1,'Oi',1,'running','[\"ESF-R\"]','*',?2)",
+            params![nome, credor]).unwrap();
+        fx.db.conn().last_insert_rowid() as i32
+    }
+
+    fn enviado(fx: &Fx, campaign: i32, phone: &str, at: &str) {
+        fx.db.conn().execute("INSERT INTO ESF_Contact(CampaignId,ContactName,Phone,Status,SentAt) VALUES(?1,'Cliente',?2,'sent',?3)", params![campaign, phone, at]).unwrap();
+        fx.db.conn().execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Outcome,CreatedAt,SourceNumber,SourceDeviceId,TargetNumber,CompletedAt)
+            VALUES(?1,1,?2,?3,'enviado',?4,'554799990366',?5,?6,?4)",
+            params![fx.chip, campaign, Database::opt_out_key(phone), at, fx.dev, normalize_brazil_phone(phone).unwrap()]).unwrap();
+    }
+
+    #[test]
+    fn return_replies_mesmo_credor_roteia_pelo_envio_mais_recente() {
+        let fx = fixture("mesmo_credor");
+        let c15 = campanha(&fx, "REGUA 15D", 598);
+        let c30 = campanha(&fx, "REGUA 30D", 598);
+        enviado(&fx, c15, "+5527999990001", "2026-11-10 12:00:00");
+        enviado(&fx, c30, "+5527999990001", "2026-11-20 12:00:00");
+        fx.db.remember_reply("r1", 1, "usbR", "Esfera 5527999990001", "2026-11-20 12:30:00", "Já paguei").unwrap();
+        let r = fx.db.return_replies("2026-11-01").unwrap();
+        assert_eq!(r.iter().map(|x| x.campaign_id).collect::<Vec<_>>(), vec![c30], "15d seguido de 30d: vai para o envio mais recente");
+    }
+
+    #[test]
+    fn return_replies_credores_diferentes_ou_desconhecidos_continuam_descartados() {
+        let fx = fixture("credores");
+        let tecno = campanha(&fx, "TECNOPONTO", 598);
+        let outro = campanha(&fx, "OUTRO", 777);
+        enviado(&fx, tecno, "+5527999990002", "2026-11-10 12:00:00");
+        enviado(&fx, outro, "+5527999990002", "2026-11-11 12:00:00");
+        fx.db.remember_reply("r2", 1, "usbR", "Esfera 5527999990002", "2026-11-11 12:30:00", "oi").unwrap();
+        assert!(fx.db.return_replies("2026-11-01").unwrap().is_empty(), "credores diferentes: não dá para saber a qual responde");
+        let a = campanha(&fx, "SEM CREDOR A", 0);
+        let b = campanha(&fx, "SEM CREDOR B", 0);
+        enviado(&fx, a, "+5527999990003", "2026-11-10 12:00:00");
+        enviado(&fx, b, "+5527999990003", "2026-11-11 12:00:00");
+        fx.db.remember_reply("r3", 1, "usbR", "Esfera 5527999990003", "2026-11-11 12:30:00", "oi").unwrap();
+        assert!(fx.db.return_replies("2026-11-01").unwrap().is_empty(), "credor desconhecido (0) não agrupa");
+        // Um só envio continua valendo como antes.
+        enviado(&fx, a, "+5527999990004", "2026-11-12 12:00:00");
+        fx.db.remember_reply("r4", 1, "usbR", "Esfera 5527999990004", "2026-11-12 12:30:00", "oi").unwrap();
+        assert_eq!(fx.db.return_replies("2026-11-01").unwrap().iter().map(|x| x.campaign_id).collect::<Vec<_>>(), vec![a]);
+    }
+
+    #[test]
+    fn is_opted_out_any_company_acha_descadastro_de_outra_empresa() {
+        let fx = fixture("optout_global");
+        assert!(!fx.db.is_opted_out_any_company("+55 75 98805-2539"));
+        fx.db.conn().execute("INSERT INTO ESF_OptOut(CompanyId,PhoneDigits,Reason) VALUES(7,?1,'SAIR')", params![Database::opt_out_key("5575988052539")]).unwrap();
+        assert!(fx.db.is_opted_out_any_company("+55 75 98805-2539"), "descadastro em qualquer empresa vale para a régua");
+        assert!(fx.db.is_opted_out_any_company("557588052539"), "com e sem o 9");
+        assert!(!fx.db.is_opted_out_any_company("5575988050000"));
     }
 }
