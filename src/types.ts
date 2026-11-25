@@ -454,3 +454,28 @@ export interface LiveCadenceState {
   lastCycle?: LiveCadenceCycleReport | null;
   canManage: boolean;
 }
+
+/** Saúde em tempo real de um aparelho (memória dos vigias do Esfera): versão do agente e tela ligada. */
+export interface DeviceRuntimeHealth {
+  serial: string;
+  agentVersionName: string | null;
+  agentVersionCode: number | null;
+  bundledAgentVersionName: string;
+  bundledAgentVersionCode: number;
+  agentNeedsUpdate: boolean;
+  agentUpdating: boolean;
+  agentLastError: string | null;
+  agentUpdateFailures: number;
+  agentCheckedAt: string | null;
+  screenAwakeConfirmed: boolean;
+  screenTimeoutMs: number | null;
+  screenCheckedAt: string | null;
+}
+
+export interface ForceUpdateAllAgentsResult {
+  updated: number;
+  already_current: number;
+  failed: number;
+  busy: number;
+  errors: string[];
+}

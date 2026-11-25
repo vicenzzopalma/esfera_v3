@@ -3,13 +3,14 @@
 // Os callbacks recebem o aparelho: o pai passa funções estáveis e o memo evita
 // redesenhar todos os cards a cada clique ou atualização.
 import { memo, useState } from "react";
-import type { Device, DevicePermissionRequest } from "../../types";
+import type { Device, DevicePermissionRequest, DeviceRuntimeHealth } from "../../types";
 import { getConnectionOrigin } from "../../types";
 import Button from "../ui/Button";
 import Badge from "../ui/Badge";
-import { Monitor, Camera, Zap, Copy, Check, Info, Settings2, Bell, User, Hand, CardSim, Plug, ChevronRight, Globe, RefreshCw } from "lucide-react";
+import { Monitor, Camera, Zap, Copy, Check, Info, Settings2, Bell, User, Hand, CardSim, Plug, ChevronRight, Globe, RefreshCw, Package, Sun, SunDim } from "lucide-react";
 import { RowMenu } from "./RowMenu";
 import {
+  isOnlineStatus,
   StatusDot,
   BatteryMeter,
   ORIGIN_LABEL,
@@ -54,6 +55,10 @@ export interface DeviceNetworkSummary {
 export interface DeviceItemProps {
   device: Device;
   agentStatus?: AgentUpdateStatus;
+  runtimeHealth?: DeviceRuntimeHealth;
+  /** Atualização manual do APK em andamento neste aparelho (clique no card ou "em todos"). */
+  updatingAgent?: boolean;
+  onForceUpdateAgent?: (device: Device) => void;
   networkSummary?: DeviceNetworkSummary;
   activeUserDisplayName?: string;
   pendingRequest?: DevicePermissionRequest;
@@ -92,6 +97,8 @@ function itemPropsEqual(a: DeviceItemProps, b: DeviceItemProps) {
       if (!sameShallow(a.device, b.device, ["lastSeenUtc", "lastSeen"])) return false;
     } else if (k === "agentStatus") {
       if (!sameShallow(a.agentStatus, b.agentStatus)) return false;
+    } else if (k === "runtimeHealth") {
+      if (!sameShallow(a.runtimeHealth, b.runtimeHealth, ["agentCheckedAt"])) return false;
     } else if (k === "networkSummary") {
       if (!sameShallow(a.networkSummary, b.networkSummary)) return false;
     } else if (k === "pendingRequest") {
@@ -246,6 +253,103 @@ function AgentStatus({ status }: { status?: AgentUpdateStatus }) {
   );
 }
 
+// ---------- Versão do APK do agente e tela ligada (visíveis sem abrir modal) ----------
+
+function formatHour(iso: string | null | undefined) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+}
+
+export function describeScreenTimeout(ms: number | null | undefined) {
+  if (ms == null) return "tempo de tela desconhecido";
+  if (ms >= 2_000_000_000) return "Stay-on + sem apagar";
+  const min = Math.round(ms / 60000);
+  return min >= 60 ? `Stay-on + ${Math.round(min / 60)}h` : `Stay-on + ${min} min`;
+}
+
+/** Versão a mostrar: nome lido do aparelho ou, sem ele, o código. */
+function agentVersionLabel(h: DeviceRuntimeHealth) {
+  if (h.agentVersionCode == null) return null;
+  return h.agentVersionName ? `v${h.agentVersionName}` : `código ${h.agentVersionCode}`;
+}
+
+export function AgentVersionBadge({
+  device,
+  health,
+  updating,
+  onUpdate,
+}: {
+  device: Device;
+  health?: DeviceRuntimeHealth;
+  updating?: boolean;
+  onUpdate?: (device: Device) => void;
+}) {
+  if (!health || !health.agentCheckedAt) {
+    if (!isOnlineStatus(device.status)) return null;
+    return (
+      <Badge variant="neutral" title="O Esfera ainda não leu a versão do agente neste aparelho">
+        <Package size={11} /> APK verificando…
+      </Badge>
+    );
+  }
+  const busy = updating || health.agentUpdating;
+  const label = agentVersionLabel(health);
+  const bundled = `v${health.bundledAgentVersionName}`;
+  if (!health.agentNeedsUpdate && !busy) {
+    return (
+      <Badge variant="success" dot title={`Agente em dia (${bundled}, código ${health.bundledAgentVersionCode})`}>
+        APK {label}
+      </Badge>
+    );
+  }
+  const tip = busy
+    ? `Instalando o APK ${bundled} no aparelho…`
+    : `${label ? `Instalado ${label} (código ${health.agentVersionCode})` : "Agente não instalado"}; o Esfera traz ${bundled} (código ${health.bundledAgentVersionCode}).${
+        health.agentLastError ? ` Último erro: ${health.agentLastError}` : ""
+      }`;
+  return (
+    <span className="inline-flex max-w-full flex-wrap items-center gap-1.5">
+      <Badge variant={label ? "warning" : "danger"} dot pulse={!busy} title={tip}>
+        {busy ? "Atualizando APK…" : label ? `APK ${label} (atualizar)` : "Sem APK"}
+      </Badge>
+      {onUpdate && isOnlineStatus(device.status) && (
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={() => onUpdate(device)}
+          loading={busy}
+          disabled={busy}
+          icon={<RefreshCw size={11} />}
+          title={`Instala agora o APK ${bundled} neste aparelho`}
+        >
+          {busy ? "Atualizando..." : "Atualizar APK"}
+        </Button>
+      )}
+    </span>
+  );
+}
+
+export function ScreenAwakeBadge({ device, health }: { device: Device; health?: DeviceRuntimeHealth }) {
+  if (device.status !== "online") return null;
+  const hour = formatHour(health?.screenCheckedAt);
+  if (health?.screenAwakeConfirmed) {
+    return (
+      <Badge variant="success" dot title={`${describeScreenTimeout(health.screenTimeoutMs)} · confirmado às ${hour}`}>
+        <Sun size={11} /> Tela ligada
+      </Badge>
+    );
+  }
+  const tip = health?.screenCheckedAt
+    ? `Última leitura às ${hour}: tela apagada ou tempo de tela ainda não aplicado (${describeScreenTimeout(health.screenTimeoutMs)}). O vigia tenta de novo a cada 45 s.`
+    : "O vigia de tela ligada ainda não passou neste aparelho (a cada 45 s).";
+  return (
+    <Badge variant="warning" dot pulse title={tip}>
+      <SunDim size={11} /> {health?.screenCheckedAt ? "Tela apagada" : "Verificando tela"}
+    </Badge>
+  );
+}
+
 // Gaveta com os chips que o CRM de celulares do VERITAS tem para este aparelho.
 // Fechada mostra só a contagem; os números aparecem ao clicar. É só leitura.
 function CrmChips({ chips, compact = false }: { chips?: CrmChip[]; compact?: boolean }) {
@@ -322,6 +426,11 @@ export const DeviceCard = memo(function DeviceCard(props: DeviceItemProps) {
         <StatusDot status={device.status} />
         <BatteryMeter level={device.battery} />
         <Badge variant="neutral">{ORIGIN_LABEL[origin]}</Badge>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        <AgentVersionBadge device={device} health={props.runtimeHealth} updating={props.updatingAgent} onUpdate={props.onForceUpdateAgent} />
+        <ScreenAwakeBadge device={device} health={props.runtimeHealth} />
       </div>
 
       {device.status === "connecting" && (
@@ -463,6 +572,10 @@ export const DeviceRow = memo(function DeviceRow(props: DeviceItemProps) {
         </p>
         <p className="max-w-[16rem] truncate text-[0.75rem] text-secondary">{model}</p>
         <div className="max-w-[16rem]">
+          <div className="my-1 flex flex-wrap items-center gap-1">
+            <AgentVersionBadge device={device} health={props.runtimeHealth} updating={props.updatingAgent} onUpdate={props.onForceUpdateAgent} />
+            <ScreenAwakeBadge device={device} health={props.runtimeHealth} />
+          </div>
           <AgentStatus status={props.agentStatus} />
 
       {props.networkSummary && (

@@ -252,6 +252,11 @@ pub fn agent_update_statuses(company: i32) -> Vec<AgentUpdateStatus> {
     AGENT_MONITOR.lock().map(|m| m.statuses.values().filter(|s| s.company_id == company).cloned().collect()).unwrap_or_default()
 }
 
+/// Pede ao vigia do agente uma nova verificação do aparelho na próxima volta (após atualização manual).
+pub fn agent_monitor_recheck(company_id: i32, device_key: &str) {
+    if let Ok(mut state) = AGENT_MONITOR.lock() { state.last_check.remove(&format!("{}|{}", company_id, device_key)); }
+}
+
 fn update_agent_status(db: &Database, key: &str, status: AgentUpdateStatus, audit: bool) {
     let mut log = None;
     if let Ok(mut state) = AGENT_MONITOR.lock() {
@@ -2802,6 +2807,7 @@ impl Dispatcher {
                             }).await;
                             match checked {
                                 Ok(Ok(installed)) => {
+                                    AdbManager::record_agent_version(&device.serial, installed.clone().map(|(c,n)| (n,c)));
                                     if let Some((code,name)) = installed { status.version_code=Some(code); status.version_name=name; }
                                     else { status.version_name="não instalado".into(); }
                                     if status.version_code.unwrap_or(0) >= expected {
@@ -2845,14 +2851,22 @@ impl Dispatcher {
                                             }
                                             Err(e) => { status.status="error".into(); status.detail=format!("Falha ao consultar serviços do agente: {}",e); update_agent_status(&db,&key,status.clone(),true); }
                                         }
+                                    } else if !AdbManager::agent_auto_update_allowed(&device.serial) {
+                                        // Anti-laço: 3 falhas seguidas e a reinstalação automática espera (10 min a 1 h).
+                                        // O botão "Atualizar APK" do card ignora a espera.
+                                        status.status="error".into();
+                                        status.detail="Falha ao instalar o agente 3 vezes seguidas; nova tentativa automática mais tarde".into();
+                                        update_agent_status(&db,&key,status.clone(),true);
                                     } else {
                                         status.status="updating".into(); status.detail="Atualizando agente…".into();
                                         update_agent_status(&db,&key,status.clone(),false);
+                                        AdbManager::record_agent_updating(&device.serial, true);
                                         let prepared = db.set_agent_restore_pending(device.id,true);
                                         let result = match prepared {
                                             Ok(()) => match spawn_blocking(move || AdbManager::auto_update_agent_unlocked(&serial,expected)).await { Ok(r) => r, Err(e) => Err(e.to_string()) },
                                             Err(e) => Err(format!("Não foi possível registrar a atualização: {}",e)),
                                         };
+                                        AdbManager::record_agent_update_result(&device.serial, result.clone().map(|(c,n)| (n,c)));
                                         match result {
                                             Ok((code,name)) => {
                                                 status.version_code=Some(code); status.version_name=name;

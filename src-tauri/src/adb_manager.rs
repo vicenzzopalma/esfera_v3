@@ -7090,13 +7090,23 @@ impl AdbManager {
         if aplicado != Some(KEEP_AWAKE_TIMEOUT_MS) {
             Self::execute_shell(address, &format!("settings put system screen_off_timeout {}", KEEP_AWAKE_FALLBACK_TIMEOUT_MS), 4)?;
         }
-        let tela = Self::execute_shell(address, "dumpsys power | grep -E 'mWakefulness=|Display Power'", 5).unwrap_or_default();
+        let timeout_final = if aplicado == Some(KEEP_AWAKE_TIMEOUT_MS) {
+            aplicado
+        } else {
+            Self::execute_shell(address, "settings get system screen_off_timeout", 4)
+                .ok().and_then(|s| s.trim().parse::<u64>().ok())
+        };
+        const POWER_QUERY: &str = "dumpsys power | grep -E 'mWakefulness=|Display Power'";
+        let mut tela = Self::execute_shell(address, POWER_QUERY, 5).unwrap_or_default();
         if is_screen_off_from_dumpsys(&tela) {
             println!("[TELA] {} com a tela apagada: acordando.", address);
             for c in screen_wake_commands() {
                 let _ = Self::execute_shell(address, &c.join(" "), 4);
             }
+            // Relê para o card mostrar o estado real depois de acordar.
+            tela = Self::execute_shell(address, POWER_QUERY, 5).unwrap_or_default();
         }
+        Self::record_screen_status(key, &tela, timeout_final);
         Ok(())
     }
 
@@ -7115,6 +7125,7 @@ impl AdbManager {
                     let address = dev.current_adb_address.clone().filter(|a| !a.trim().is_empty()).unwrap_or_else(|| dev.serial.clone());
                     if let Err(e) = Self::apply_keep_screen_awake(&dev.serial, &address) {
                         println!("[TELA] {} sem tela ligada nesta rodada: {}", address, e);
+                        Self::record_screen_status(&dev.serial, "", None);
                     }
                 }
                 std::thread::sleep(KEEP_AWAKE_INTERVAL);
@@ -7152,6 +7163,189 @@ impl AdbManager {
         }
         println!("[TELA] restauração ao fechar: {}/{} aparelhos.", confirmados, total);
         confirmados
+    }
+}
+
+// ---------- Saúde em tempo real por aparelho: versão do agente e tela ligada ----------
+// Só memória: some ao fechar o Esfera e é refeita pelos vigias (agente a cada 60 s, tela a cada 45 s).
+
+/// Versão do `Esfera_Agent_ADB.apk` empacotado. Um teste confere contra o Gradle.
+pub const BUNDLED_AGENT_VERSION_NAME: &str = "1.0.5";
+pub const BUNDLED_AGENT_VERSION_CODE: u32 = 6;
+/// Falhas seguidas de instalação automática antes de começar a esperar.
+pub const AGENT_UPDATE_MAX_FAILS: u32 = 3;
+const AGENT_UPDATE_BACKOFF_BASE: Duration = Duration::from_secs(600);
+const AGENT_UPDATE_BACKOFF_MAX: Duration = Duration::from_secs(3600);
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceRuntimeHealth {
+    pub serial: String,
+    pub agent_version_name: Option<String>,
+    pub agent_version_code: Option<u32>,
+    pub bundled_agent_version_name: String,
+    pub bundled_agent_version_code: u32,
+    pub agent_needs_update: bool,
+    pub agent_updating: bool,
+    pub agent_last_error: Option<String>,
+    pub agent_update_failures: u32,
+    pub agent_checked_at: Option<String>,
+    pub screen_awake_confirmed: bool,
+    pub screen_timeout_ms: Option<u64>,
+    pub screen_checked_at: Option<String>,
+}
+
+impl DeviceRuntimeHealth {
+    pub fn new(serial: &str) -> Self {
+        Self {
+            serial: serial.to_string(),
+            agent_version_name: None,
+            agent_version_code: None,
+            bundled_agent_version_name: BUNDLED_AGENT_VERSION_NAME.to_string(),
+            bundled_agent_version_code: BUNDLED_AGENT_VERSION_CODE,
+            agent_needs_update: true,
+            agent_updating: false,
+            agent_last_error: None,
+            agent_update_failures: 0,
+            agent_checked_at: None,
+            screen_awake_confirmed: false,
+            screen_timeout_ms: None,
+            screen_checked_at: None,
+        }
+    }
+
+    /// `None` = agente ausente no aparelho.
+    pub fn set_agent_version(&mut self, version: Option<(String, u32)>, at: &str) {
+        self.agent_version_code = version.as_ref().map(|v| v.1);
+        self.agent_version_name = version.map(|v| v.0).filter(|n| !n.is_empty());
+        self.agent_needs_update = agent_needs_update(self.agent_version_code);
+        self.agent_checked_at = Some(at.to_string());
+    }
+
+    pub fn set_screen(&mut self, power_dump: &str, timeout_ms: Option<u64>, at: &str) {
+        self.screen_awake_confirmed = screen_awake_confirmed(power_dump, timeout_ms);
+        self.screen_timeout_ms = timeout_ms;
+        self.screen_checked_at = Some(at.to_string());
+    }
+
+    /// Resultado de uma instalação. Sucesso zera as falhas; erro soma e guarda a mensagem.
+    pub fn note_update_result(&mut self, result: Result<(String, u32), String>, at: &str) {
+        self.agent_updating = false;
+        match result {
+            Ok(v) => {
+                self.agent_update_failures = 0;
+                self.agent_last_error = None;
+                self.set_agent_version(Some(v), at);
+            }
+            Err(e) => {
+                self.agent_update_failures = self.agent_update_failures.saturating_add(1);
+                self.agent_last_error = Some(e);
+            }
+        }
+    }
+}
+
+/// Ausente ou abaixo do empacotado = precisa atualizar.
+pub fn agent_needs_update(version_code: Option<u32>) -> bool {
+    version_code.map_or(true, |c| c < BUNDLED_AGENT_VERSION_CODE)
+}
+
+/// Lê `versionName` e `versionCode` de `dumpsys package com.esfera.agent`.
+/// Ausente, offline ou saída sem versão viram `None`.
+pub fn parse_agent_package_version(dumpsys_output: &str) -> Option<(String, u32)> {
+    parse_installed_agent_version(dumpsys_output).ok().flatten().map(|(code, name)| (name, code))
+}
+
+/// Tela confirmada: `dumpsys power` diz acordada E o tempo de apagar está no valor do vigia.
+pub fn screen_awake_confirmed(power_dump: &str, timeout_ms: Option<u64>) -> bool {
+    let low = power_dump.to_lowercase();
+    let awake = low.contains("mwakefulness=awake") || low.contains("display power: state=on");
+    awake && !is_screen_off_from_dumpsys(power_dump) && timeout_ms.map_or(false, |t| t >= KEEP_AWAKE_FALLBACK_TIMEOUT_MS)
+}
+
+/// Espera antes da próxima tentativa automática. Até 3 falhas seguidas não espera (o vigia já
+/// passa a cada 60 s); depois, 10 min dobrando até 1 h, para não reinstalar em laço.
+pub fn agent_update_backoff(failures: u32) -> Option<Duration> {
+    if failures < AGENT_UPDATE_MAX_FAILS { return None; }
+    let exp = (failures - AGENT_UPDATE_MAX_FAILS).min(6);
+    Some((AGENT_UPDATE_BACKOFF_BASE * 2u32.pow(exp)).min(AGENT_UPDATE_BACKOFF_MAX))
+}
+
+static RUNTIME_HEALTH: std::sync::LazyLock<std::sync::Mutex<HashMap<String, DeviceRuntimeHealth>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+static AGENT_UPDATE_BLOCKED_UNTIL: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Instant>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn now_iso() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
+impl AdbManager {
+    fn with_health<R>(serial: &str, f: impl FnOnce(&mut DeviceRuntimeHealth) -> R) -> Option<R> {
+        let mut map = RUNTIME_HEALTH.lock().ok()?;
+        let entry = map.entry(serial.to_string()).or_insert_with(|| DeviceRuntimeHealth::new(serial));
+        Some(f(entry))
+    }
+
+    /// Saúde dos aparelhos pedidos (serial do banco). Quem ainda não foi visto volta com o padrão.
+    pub fn runtime_health_for(serials: &[String]) -> Vec<DeviceRuntimeHealth> {
+        let map = RUNTIME_HEALTH.lock().map(|m| m.clone()).unwrap_or_default();
+        serials.iter().map(|s| map.get(s).cloned().unwrap_or_else(|| DeviceRuntimeHealth::new(s))).collect()
+    }
+
+    pub fn record_agent_version(serial: &str, version: Option<(String, u32)>) {
+        let at = now_iso();
+        Self::with_health(serial, |h| h.set_agent_version(version, &at));
+    }
+
+    pub fn record_agent_updating(serial: &str, updating: bool) {
+        Self::with_health(serial, |h| h.agent_updating = updating);
+    }
+
+    pub fn record_screen_status(serial: &str, power_dump: &str, timeout_ms: Option<u64>) {
+        let at = now_iso();
+        Self::with_health(serial, |h| h.set_screen(power_dump, timeout_ms, &at));
+    }
+
+    /// Registra o fim de uma instalação e arma a espera quando as falhas passam do limite.
+    pub fn record_agent_update_result(serial: &str, result: Result<(String, u32), String>) {
+        let at = now_iso();
+        let failures = Self::with_health(serial, |h| { h.note_update_result(result, &at); h.agent_update_failures }).unwrap_or(0);
+        if let Ok(mut blocked) = AGENT_UPDATE_BLOCKED_UNTIL.lock() {
+            match agent_update_backoff(failures) {
+                Some(wait) => { blocked.insert(serial.to_string(), Instant::now() + wait); }
+                None => { blocked.remove(serial); }
+            }
+        }
+    }
+
+    /// A atualização automática pode tentar agora? (falso enquanto durar a espera anti-laço)
+    pub fn agent_auto_update_allowed(serial: &str) -> bool {
+        AGENT_UPDATE_BLOCKED_UNTIL.lock()
+            .map(|m| m.get(serial).map_or(true, |until| Instant::now() >= *until))
+            .unwrap_or(true)
+    }
+
+    /// Relê a versão instalada e atualiza o card.
+    pub fn refresh_agent_version(serial: &str, address: &str) -> Result<Option<(String, u32)>, String> {
+        let installed = Self::installed_agent_version(address)?.map(|(code, name)| (name, code));
+        Self::record_agent_version(serial, installed.clone());
+        Ok(installed)
+    }
+
+    /// Atualização manual: ignora a espera anti-laço, instala o APK empacotado e relê a versão.
+    /// Quem chama segura a trava do aparelho (nunca no meio de um envio).
+    pub fn force_update_agent_unlocked(serial: &str, address: &str) -> Result<(String, u32), String> {
+        if let Ok(mut blocked) = AGENT_UPDATE_BLOCKED_UNTIL.lock() { blocked.remove(serial); }
+        Self::with_health(serial, |h| { h.agent_update_failures = 0; h.agent_updating = true; });
+        let expected = expected_agent_version().unwrap_or(BUNDLED_AGENT_VERSION_CODE);
+        let result = Self::auto_update_agent_unlocked(address, expected).map(|(code, name)| (name, code));
+        Self::record_agent_update_result(serial, result.clone());
+        if result.is_err() {
+            // Mesmo com falha, o card precisa mostrar o que ficou no aparelho.
+            let _ = Self::refresh_agent_version(serial, address);
+        }
+        result
     }
 }
 
@@ -8848,8 +9042,8 @@ fn parse_installed_agent_version(output: &str) -> Result<Option<(u32,String)>, S
 fn find_matching_agent_apk(expected: u32) -> Result<PathBuf, String> {
     let mut paths=Vec::new();
     for dir in tools_dir_candidates() { paths.push(dir.join("Esfera_Agent_ADB.apk")); }
-    paths.extend([PathBuf::from("src-tauri/binaries/Esfera_Agent_ADB.apk"), PathBuf::from("binaries/Esfera_Agent_ADB.apk"), PathBuf::from("../src-tauri/binaries/Esfera_Agent_ADB.apk")]);
-    if let Ok(exe)=std::env::current_exe() { if let Some(dir)=exe.parent() { paths.push(dir.join("binaries/Esfera_Agent_ADB.apk")); paths.push(dir.join("Esfera_Agent_ADB.apk")); } }
+    paths.extend([PathBuf::from("src-tauri/binaries/Esfera_Agent_ADB.apk"), PathBuf::from("binaries/Esfera_Agent_ADB.apk"), PathBuf::from("../src-tauri/binaries/Esfera_Agent_ADB.apk"), PathBuf::from("public/Esfera_Agent_ADB.apk"), PathBuf::from("../public/Esfera_Agent_ADB.apk")]);
+    if let Ok(exe)=std::env::current_exe() { if let Some(dir)=exe.parent() { paths.push(dir.join("binaries/Esfera_Agent_ADB.apk")); paths.push(dir.join("resources/Esfera_Agent_ADB.apk")); paths.push(dir.join("Esfera_Agent_ADB.apk")); } }
     let mut found=false;
     for path in paths { if path.is_file() { found=true; if apk_agent_version(&path).ok()==Some(expected) { return Ok(path); } } }
     if found { Err(format!("O APK empacotado ainda não é a versão {}. Atualize o APK do agente.",expected)) }
@@ -8865,6 +9059,102 @@ mod agent_installed_version_tests {
         assert_eq!(parse_installed_agent_version("Unable to find package: com.esfera.agent").unwrap(),None);
         assert_eq!(parse_installed_agent_version("ESFERA_AGENT_NOT_INSTALLED").unwrap(),None);
         assert!(parse_installed_agent_version("dispositivo offline").is_err());
+    }
+}
+
+#[cfg(test)]
+mod runtime_health_tests {
+    use super::*;
+
+    #[test]
+    fn constantes_batem_com_o_gradle() {
+        assert_eq!(expected_agent_version().unwrap(), BUNDLED_AGENT_VERSION_CODE);
+        let gradle = include_str!("../../src-agent/app/build.gradle.kts");
+        assert!(gradle.contains(&format!("versionName = \"{}\"", BUNDLED_AGENT_VERSION_NAME)));
+    }
+
+    #[test]
+    fn le_versao_do_dumpsys_package() {
+        let v104 = "Packages:\n  Package [com.esfera.agent] (abc):\n    versionCode=5 minSdk=26 targetSdk=34\n    versionName=1.0.4\n";
+        let v105 = "    versionCode=6 minSdk=26 targetSdk=34\n    versionName=1.0.5\n";
+        assert_eq!(parse_agent_package_version(v104), Some(("1.0.4".into(), 5)));
+        assert_eq!(parse_agent_package_version(v105), Some(("1.0.5".into(), 6)));
+        assert_eq!(parse_agent_package_version("ESFERA_AGENT_NOT_INSTALLED"), None);
+        assert_eq!(parse_agent_package_version("Unable to find package: com.esfera.agent"), None);
+        assert_eq!(parse_agent_package_version("lixo sem versao"), None);
+        assert_eq!(parse_agent_package_version(""), None);
+    }
+
+    #[test]
+    fn precisa_atualizar_quando_ausente_ou_abaixo() {
+        assert!(agent_needs_update(Some(5)));
+        assert!(!agent_needs_update(Some(6)));
+        assert!(!agent_needs_update(Some(7)));
+        assert!(agent_needs_update(None));
+    }
+
+    #[test]
+    fn saude_registra_versao_e_falhas() {
+        let mut h = DeviceRuntimeHealth::new("abc");
+        assert!(h.agent_needs_update);
+        assert_eq!(h.bundled_agent_version_code, 6);
+        h.set_agent_version(Some(("1.0.4".into(), 5)), "t1");
+        assert!(h.agent_needs_update);
+        h.note_update_result(Err("falhou".into()), "t2");
+        assert_eq!(h.agent_update_failures, 1);
+        assert_eq!(h.agent_last_error.as_deref(), Some("falhou"));
+        h.note_update_result(Ok(("1.0.5".into(), 6)), "t3");
+        assert!(!h.agent_needs_update && !h.agent_updating);
+        assert_eq!(h.agent_update_failures, 0);
+        assert_eq!(h.agent_last_error, None);
+        assert_eq!(h.agent_version_name.as_deref(), Some("1.0.5"));
+    }
+
+    #[test]
+    fn espera_anti_laco_so_depois_de_tres_falhas() {
+        assert_eq!(agent_update_backoff(0), None);
+        assert_eq!(agent_update_backoff(2), None);
+        assert_eq!(agent_update_backoff(3), Some(Duration::from_secs(600)));
+        assert_eq!(agent_update_backoff(4), Some(Duration::from_secs(1200)));
+        assert_eq!(agent_update_backoff(50), Some(Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn falhas_seguidas_bloqueiam_e_sucesso_libera() {
+        let serial = "teste-backoff-item34";
+        for _ in 0..3 { AdbManager::record_agent_update_result(serial, Err("x".into())); }
+        assert!(!AdbManager::agent_auto_update_allowed(serial));
+        AdbManager::record_agent_update_result(serial, Ok(("1.0.5".into(), 6)));
+        assert!(AdbManager::agent_auto_update_allowed(serial));
+    }
+
+    #[test]
+    fn tela_confirmada_so_acordada_e_com_timeout_do_vigia() {
+        let acordada = "mWakefulness=Awake\nDisplay Power: state=ON\n";
+        let apagada = "mWakefulness=Asleep\nDisplay Power: state=OFF\n";
+        assert!(screen_awake_confirmed(acordada, Some(KEEP_AWAKE_TIMEOUT_MS)));
+        assert!(screen_awake_confirmed(acordada, Some(KEEP_AWAKE_FALLBACK_TIMEOUT_MS)));
+        assert!(!screen_awake_confirmed(acordada, Some(60_000)));
+        assert!(!screen_awake_confirmed(acordada, None));
+        assert!(!screen_awake_confirmed(apagada, Some(KEEP_AWAKE_TIMEOUT_MS)));
+        assert!(!screen_awake_confirmed("", Some(KEEP_AWAKE_TIMEOUT_MS)));
+
+        let mut h = DeviceRuntimeHealth::new("abc");
+        h.set_screen(acordada, Some(KEEP_AWAKE_TIMEOUT_MS), "2026-11-25T13:55:00Z");
+        assert!(h.screen_awake_confirmed);
+        assert_eq!(h.screen_timeout_ms, Some(KEEP_AWAKE_TIMEOUT_MS));
+        assert_eq!(h.screen_checked_at.as_deref(), Some("2026-11-25T13:55:00Z"));
+        h.set_screen(apagada, Some(KEEP_AWAKE_TIMEOUT_MS), "t");
+        assert!(!h.screen_awake_confirmed);
+    }
+
+    #[test]
+    fn registro_global_de_tela_aparece_no_snapshot() {
+        let serial = "teste-tela-item34".to_string();
+        AdbManager::record_screen_status(&serial, "mWakefulness=Awake", Some(KEEP_AWAKE_TIMEOUT_MS));
+        let snap = AdbManager::runtime_health_for(&[serial.clone(), "nunca-visto".into()]);
+        assert!(snap[0].screen_awake_confirmed);
+        assert!(!snap[1].screen_awake_confirmed && snap[1].agent_needs_update);
     }
 }
 
