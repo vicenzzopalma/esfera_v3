@@ -2916,6 +2916,7 @@ mod ai_wait_tests {
             phone: "5575988052539".into(),
             status: "pending".into(),
             sent_at: None,
+            extra_fields: Default::default(),
         }
     }
 
@@ -3730,7 +3731,7 @@ mod finalize_contact_message_tests {
     }
 
     fn campanha(greeting: &str, message: &str, use_spintax: bool) -> Campaign {
-        Campaign { id: 0, name: "Teste".into(), greeting: greeting.into(), message: message.into(), closing: "Para deixar de receber, responda SAIR.".into(), delay_min: 30, delay_max: 60, use_spintax, use_ai: false, ai_model: String::new(), ai_provider: String::new(), ai_prompt: String::new(), device_ids: vec![], status: "draft".into(), contacts_count: 0, sent_count: 0, failed_count: 0, company_id: 1, updated_at: String::new(), pause_reason: None }
+        Campaign { id: 0, return_number: String::new(), name: "Teste".into(), greeting: greeting.into(), message: message.into(), closing: "Para deixar de receber, responda SAIR.".into(), delay_min: 30, delay_max: 60, use_spintax, use_ai: false, ai_model: String::new(), ai_provider: String::new(), ai_prompt: String::new(), device_ids: vec![], status: "draft".into(), contacts_count: 0, sent_count: 0, failed_count: 0, company_id: 1, updated_at: String::new(), pause_reason: None }
     }
 
     #[test]
@@ -3792,11 +3793,11 @@ mod finalize_contact_message_tests {
         let db = Arc::new(Database::init(path.to_string_lossy().as_ref()).unwrap());
         let camp = campanha("{Oi|Olá} [NOME],", "sua visita em {DATA CONVIDADA} está confirmada.", true);
         for _ in 0..5 {
-            let ok = build_message(db.clone(), camp.clone(), contato("Cliente Teste", &[("data_convidada", "10/12")]), None).await;
+            let ok = build_message(db.clone(), camp.clone(), contato("Cliente Teste", &[("data_convidada", "10/12")]), None).await.text;
             assert!(ok.ends_with("Cliente Teste,\n\nsua visita em 10/12 está confirmada.\n\nPara deixar de receber, responda SAIR."), "{}", ok);
             assert_eq!(finalize_contact_message(&ok, &contato("Cliente Teste", &[])).unwrap(), ok);
             // Célula vazia: o spintax não engole as chaves e a trava final barra o contato.
-            let vazio = build_message(db.clone(), camp.clone(), contato("Cliente Teste", &[("Data Convidada", "")]), None).await;
+            let vazio = build_message(db.clone(), camp.clone(), contato("Cliente Teste", &[("Data Convidada", "")]), None).await.text;
             assert!(vazio.contains("{DATA CONVIDADA}"), "{}", vazio);
             assert!(finalize_contact_message(&vazio, &contato("Cliente Teste", &[])).is_err());
         }

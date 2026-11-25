@@ -6426,11 +6426,7 @@ mod teto_por_envios_tests {
     }
 }
 
-// =====================================================
-    }
-}
-
-#[cfg(test)]
+// ============================================================
 // Histórico do WhatsApp do disparo -> Konfiansa (registro de prova)
 // ============================================================
 
@@ -7949,7 +7945,10 @@ mod detector_tests {
         enviado(&fx, fx.c19, (fx.dev22, W4B, 0), "+5527999990002", "2026-11-17 12:00:00", "554799254497");
         db.conn().execute("INSERT INTO ESF_ReplyInbound(EventId,DeviceId,PhoneDigits,ReceivedAt,Text) VALUES('sem_pacote_business',?1,'2799990002','2026-11-17 12:05:00','oi')", params![fx.dev22]).unwrap();
         assert_eq!(ids(db, "2026-11-17"), vec!["normal", "sem_pacote"]);
-=======
+    }
+}
+
+#[cfg(test)]
 mod extra_fields_tests {
     use super::{Campaign, Database};
     use rusqlite::params;
@@ -7962,7 +7961,7 @@ mod extra_fields_tests {
     }
 
     fn campanha(db: &Database) -> i32 {
-        db.create_campaign(&Campaign { id: 0, name: "Teste".into(), greeting: "Olá".into(), message: "Corpo".into(), closing: "SAIR".into(), delay_min: 30, delay_max: 60, use_spintax: false, use_ai: false, ai_model: String::new(), ai_provider: String::new(), ai_prompt: String::new(), device_ids: vec![], status: "draft".into(), contacts_count: 0, sent_count: 0, failed_count: 0, company_id: 1, updated_at: String::new(), pause_reason: None }).unwrap()
+        db.create_campaign(&Campaign { id: 0, return_number: String::new(), name: "Teste".into(), greeting: "Olá".into(), message: "Corpo".into(), closing: "SAIR".into(), delay_min: 30, delay_max: 60, use_spintax: false, use_ai: false, ai_model: String::new(), ai_provider: String::new(), ai_prompt: String::new(), device_ids: vec![], status: "draft".into(), contacts_count: 0, sent_count: 0, failed_count: 0, company_id: 1, updated_at: String::new(), pause_reason: None }).unwrap()
     }
 
     fn campos(pares: &[(&str, &str)]) -> HashMap<String, String> {
