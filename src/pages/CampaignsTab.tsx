@@ -7,7 +7,7 @@
 
 import { type ReactNode, useEffect, useRef, useState, useMemo, useDeferredValue, useCallback, useId, useSyncExternalStore } from "react";
 import { Search, X, MoreHorizontal, Check, CheckCheck, ChevronLeft, ChevronRight, Shuffle, AlertCircle, Sparkles, ChevronDown, UserRound, Clock, AlertTriangle, Battery, RefreshCw, Smartphone, ArrowDown, Terminal, Upload, Users, FileUp, CheckCircle2, Eye, EyeOff, PlugZap, ArrowLeft, ArrowRight, Circle, LayoutDashboard, Pause, Pencil, Play, RotateCcw, Send, Settings2, Square, XCircle, Brain, Building2, Megaphone, Plus, Ban, Trash2, Download, Info } from "lucide-react";
-import type { Campaign, CampaignStatus, Contact, Device, Chip, AiConfig } from "../types";
+import type { Campaign, CampaignStatus, Contact, Device, Chip, AiConfig, LiveCadenceConfig, LiveCadenceCycleReport, LiveCadenceMode30d, LiveCadenceState } from "../types";
 import { AI_PROVIDERS, DEFAULT_WHATSAPP_SYSTEM_PROMPT, getAiProviderInfo } from "../constants/aiProviders";
 import Modal from "../components/ui/Modal";
 import Button from "../components/ui/Button";
@@ -41,6 +41,7 @@ export const STATUS_CONFIG: Record<CampaignStatus | "stopped", { variant: BadgeV
 };
 
 export function statusInfo(status: string) {
+  if (status === "system") return { variant: "info" as BadgeVariant, label: "Régua (sistema)" };
   return STATUS_CONFIG[status as CampaignStatus] || STATUS_CONFIG.draft;
 }
 
@@ -6090,6 +6091,7 @@ function sortCampaigns(list: Campaign[]) {
 
 export default function CampaignsTab() {
   const { selectedCompanyId, user } = useAuth();
+  const [cadenceOpen, setCadenceOpen] = useState(false);
   const [campaignsList, setCampaignsList] = useState<Campaign[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
@@ -6426,6 +6428,7 @@ export default function CampaignsTab() {
 
   return (
     <div className="space-y-6 animate-fade-in">
+      <LiveCadenceModal isOpen={cadenceOpen} onClose={() => setCadenceOpen(false)} companyId={selectedCompanyId} />
       <PageHeader
         title="Campanhas"
         description="Crie, acompanhe e controle os disparos de WhatsApp da empresa."
@@ -6438,6 +6441,9 @@ export default function CampaignsTab() {
                   {reviewCount}
                 </span>
               )}
+            </Button>
+            <Button variant="secondary" icon={<Clock size={15} />} onClick={() => setCadenceOpen(true)} disabled={!selectedCompanyId}>
+              Régua Ao Vivo
             </Button>
             <Button variant="secondary" icon={<Brain size={15} />} onClick={() => setAiGlobalModalOpen(true)} disabled={!selectedCompanyId}>
               Configurar IA
@@ -6892,6 +6898,340 @@ function OptOutModal({ companyId, onClose }: { companyId: number; onClose: () =>
               ))}
             </ul>
           </div>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+// ============================================================
+// Régua Ao Vivo 15d/30d (Tecnoponto — carteira da Marcela)
+// ============================================================
+
+const CADENCE_KONFIANSA_KEYS = ["empresa", "cnpj", "processo", "titulos", "vencimento", "nome"];
+const CADENCE_LOCKED_30D = ["[EMPRESA]", "[CNPJ]", "[PROCESSO]", "[TITULOS]"];
+
+const CADENCE_STATUS: Record<string, { variant: BadgeVariant; label: string }> = {
+  dry_run: { variant: "neutral", label: "Simulação" },
+  pending_approval: { variant: "warning", label: "Aguardando aprovação" },
+  approved: { variant: "info", label: "Aprovado" },
+  sent: { variant: "success", label: "Enviado" },
+  skipped: { variant: "neutral", label: "Pulado" },
+  sem_whatsapp: { variant: "warning", label: "Sem WhatsApp" },
+  failed: { variant: "danger", label: "Falhou" },
+  incerto: { variant: "danger", label: "Incerto" },
+  bloqueado: { variant: "warning", label: "Bloqueado na revalidação" },
+};
+
+const CADENCE_REASONS: Record<string, string> = {
+  acordo_ativo: "Acordo ou cobrança no prazo",
+  ja_pago: "Já pago / em baixa",
+  conversa_ativa: "Conversa ativa (7 dias)",
+  aguardando_humano: "Aguardando atendimento humano",
+  arquivada: "Conversa arquivada",
+  optout_telefone: "Opt-out em todos os celulares",
+  sem_whatsapp: "Sem WhatsApp",
+  campo_vazio: "Campo vazio no texto",
+  ja_enviado: "Já enviado",
+  sem_telefone_valido: "Sem celular válido",
+  abaixo_15d: "Menos de 15 dias de atraso",
+  situacao_fora: "Situação fora da régua",
+  cnpj_intervalo: "Outro processo do CNPJ há menos de 7 dias",
+  cnpj_outro_processo: "Outro processo do CNPJ na frente",
+  vps_sem_resposta: "VPS sem resposta para o CNPJ",
+};
+
+/** Selos dos marcadores dos modelos da régua: Konfiansa (verde) ou sem origem (vermelho). */
+export function cadenceVariableBadges(text: string): { raw: string; ok: boolean }[] {
+  return templateVariables(text, false).map((raw) => ({
+    raw,
+    ok: CADENCE_KONFIANSA_KEYS.includes(varKey(raw.replace(/^[[{<]+|[\]}>]+$/g, ""))),
+  }));
+}
+
+/** Problemas do modelo de 30d que a tela já mostra antes de salvar (o backend confere de novo). */
+export function cadence30dProblems(text: string): string[] {
+  const out: string[] = [];
+  for (const m of CADENCE_LOCKED_30D) if (!text.includes(m)) out.push(`Falta ${m} no bloco jurídico.`);
+  if (!text.includes("48h")) out.push("Falta o prazo de 48h.");
+  if (!text.includes("(SPC/Serasa)") || !text.includes("protesto em cartório")) out.push("O aviso de SPC/Serasa e protesto em cartório não pode mudar.");
+  if (/taxa/i.test(text)) out.push("Nunca mencione taxa.");
+  return out;
+}
+
+function CadenceTemplateEditor({ label, value, onChange, disabled, problems }: { label: string; value: string; onChange: (v: string) => void; disabled: boolean; problems: string[] }) {
+  const badges = cadenceVariableBadges(value);
+  return (
+    <div className="space-y-2">
+      <div className="text-[0.8125rem] font-medium text-primary">{label}</div>
+      <textarea
+        className="h-40 w-full rounded-lg border border-border bg-secondary p-3 font-mono text-[0.75rem] text-primary disabled:opacity-60"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        disabled={disabled}
+        aria-label={label}
+      />
+      <div className="flex flex-wrap gap-1.5">
+        {badges.length === 0 && <span className="text-[0.75rem] text-tertiary">Sem marcadores.</span>}
+        {badges.map((b) => (
+          <Badge key={b.raw} variant={b.ok ? "success" : "danger"}>{b.raw} · {b.ok ? "Konfiansa" : "Sem origem configurada"}</Badge>
+        ))}
+      </div>
+      {problems.map((p) => (
+        <div key={p} className="text-[0.75rem] text-red-600 dark:text-red-400">{p}</div>
+      ))}
+    </div>
+  );
+}
+
+export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boolean; onClose: () => void; companyId: number | null | undefined }) {
+  const [state, setState] = useState<LiveCadenceState | null>(null);
+  const [draft, setDraft] = useState<LiveCadenceConfig | null>(null);
+  const [devices, setDevices] = useState<Device[]>([]);
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [expanded, setExpanded] = useState<number | null>(null);
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+
+  const load = useCallback(async () => {
+    try {
+      const s = await api<LiveCadenceState>("get_live_cadence_state");
+      setState(s);
+      setDraft((d) => d ?? s.config);
+      setError("");
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setDraft(null);
+    load();
+    if (companyId) api<Device[]>("get_devices", { companyId }).then(setDevices).catch(() => setDevices([]));
+    const t = window.setInterval(load, 20000);
+    return () => window.clearInterval(t);
+  }, [isOpen, companyId, load]);
+
+  const canManage = Boolean(state?.canManage);
+  const items = state?.items ?? [];
+  const pending30d = items.filter((i) => i.stage === "30d" && i.status === "pending_approval");
+  const problems30d = draft ? cadence30dProblems(draft.template30d) : [];
+  const patch = (p: Partial<LiveCadenceConfig>) => setDraft((d) => (d ? { ...d, ...p } : d));
+
+  const run = async (label: string, fn: () => Promise<void>) => {
+    setBusy(label);
+    setError("");
+    try {
+      await fn();
+      await load();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const save = () => run("save", async () => {
+    if (!draft) return;
+    const saved = await api<LiveCadenceConfig>("save_live_cadence_config", { config: draft });
+    setDraft(saved);
+    toast.success("Régua Ao Vivo salva.");
+  });
+
+  const scan = () => run("scan", async () => {
+    const r = await api<LiveCadenceCycleReport>("run_live_cadence_scan_now");
+    toast.success(`Varredura: ${formatNumber(r.candidatos)} processos, ${formatNumber(r.elegiveis)} elegíveis${r.dryRun ? " (simulação)" : ""}.`);
+  });
+
+  const approve = () => run("approve", async () => {
+    const n = await api<number>("approve_live_cadence_30d_items", { itemIds: Array.from(selected) });
+    setSelected(new Set());
+    toast.success(`${formatNumber(n)} avisos de 30d aprovados.`);
+  });
+
+  const skip = (itemId: number) => run(`skip-${itemId}`, async () => {
+    await api<boolean>("skip_live_cadence_item", { itemId });
+  });
+
+  const deviceKey = (d: Device) => d.esferaDeviceId || d.serial;
+  const toggleDevice = (key: string) => {
+    if (!draft) return;
+    const has = draft.deviceIds.includes(key);
+    patch({ deviceIds: has ? draft.deviceIds.filter((x) => x !== key) : [...draft.deviceIds, key] });
+  };
+
+  const reasons = Object.entries(state?.lastCycle?.porMotivo ?? {}).sort((a, b) => b[1] - a[1]);
+
+  return (
+    <Modal
+      isOpen={isOpen}
+      onClose={onClose}
+      size="2xl"
+      title="Régua Ao Vivo (Tecnoponto — Carteira Marcela)"
+      description="Lembrete de 15 dias e Aviso de Negativação e Protesto de 30 dias, lidos do Konfiansa e conferidos na VPS antes de cada envio."
+    >
+      <div className="space-y-6">
+        {error && (
+          <InlineAlert tone="danger" icon={<AlertCircle size={15} />} title="Não foi possível concluir a ação" onDismiss={() => setError("")}>
+            {error}
+          </InlineAlert>
+        )}
+        {!canManage && state && (
+          <InlineAlert tone="info" icon={<Info size={15} />} title="Somente leitura">
+            Apenas master e gestor ligam a régua, editam os textos e aprovam lotes.
+          </InlineAlert>
+        )}
+        {!state || !draft ? (
+          <div className="text-[0.8125rem] text-tertiary">Carregando…</div>
+        ) : (
+          <>
+            <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+              <StatCard label="Enviados" value={formatNumber(state.statusCounts.sent ?? 0)} icon={<Send size={14} />} tone="success" />
+              <StatCard label="Aguardando aprovação" value={formatNumber(state.statusCounts.pending_approval ?? 0)} icon={<Clock size={14} />} tone="accent" />
+              <StatCard label="Simulação" value={formatNumber(state.statusCounts.dry_run ?? 0)} icon={<Eye size={14} />} tone="info" />
+              <StatCard
+                label="Último ciclo"
+                value={state.lastCycle ? `${formatNumber(state.lastCycle.elegiveis)}/${formatNumber(state.lastCycle.candidatos)}` : "—"}
+                icon={<RefreshCw size={14} />}
+                hint={state.lastCycle ? "elegíveis / processos" : "nenhuma varredura ainda"}
+              />
+            </div>
+
+            <FormSection title="Controle" description="Começa desligada, em simulação e com o 30d exigindo confirmação do lote.">
+              <div className="space-y-4">
+                <Toggle checked={draft.enabled} onChange={(v) => patch({ enabled: v })} label="Ao vivo" disabled={!canManage} />
+                <Toggle checked={draft.dryRun} onChange={(v) => patch({ dryRun: v })} label="Simulação (Dry-run): monta a fila sem enviar" disabled={!canManage} />
+                <div className="space-y-1.5">
+                  <div className="text-[0.8125rem] text-secondary">Avisos de 30+ dias</div>
+                  {canManage ? (
+                    <SegmentedControl<LiveCadenceMode30d>
+                      items={[{ id: "confirm", label: "Confirmar lote" }, { id: "auto", label: "Automático" }]}
+                      value={draft.mode30d}
+                      onChange={(v) => patch({ mode30d: v })}
+                    />
+                  ) : (
+                    <Badge variant="neutral">{draft.mode30d === "auto" ? "Automático" : "Confirmar lote"}</Badge>
+                  )}
+                </div>
+                <div className="space-y-1.5">
+                  <div className="text-[0.8125rem] text-secondary">Celulares autorizados</div>
+                  <div className="flex flex-wrap gap-2">
+                    {devices.length === 0 && <span className="text-[0.75rem] text-tertiary">Nenhum celular da empresa.</span>}
+                    {devices.map((d) => {
+                      const key = deviceKey(d);
+                      const on = draft.deviceIds.includes(key);
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          disabled={!canManage}
+                          onClick={() => toggleDevice(key)}
+                          className={`rounded-lg border px-2.5 py-1 text-[0.75rem] ${on ? "border-[var(--color-accent)] text-primary" : "border-border text-tertiary"} disabled:opacity-60`}
+                          aria-pressed={on}
+                        >
+                          {on ? <Check size={12} className="mr-1 inline" /> : null}
+                          {d.name || d.serial} · {d.status}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            </FormSection>
+
+            <FormSection title="Textos" description="Sem SAIR e sem valores. No 30d o bloco jurídico é travado: só o fechamento pode mudar.">
+              <div className="grid gap-4 lg:grid-cols-2">
+                <CadenceTemplateEditor label="15 dias — lembrete de fatura vencida" value={draft.template15d} onChange={(v) => patch({ template15d: v })} disabled={!canManage} problems={/taxa/i.test(draft.template15d) ? ["Nunca mencione taxa."] : []} />
+                <CadenceTemplateEditor label="30+ dias — Aviso de Negativação e Protesto" value={draft.template30d} onChange={(v) => patch({ template30d: v })} disabled={!canManage} problems={problems30d} />
+              </div>
+            </FormSection>
+
+            {canManage && (
+              <div className="flex flex-wrap gap-2">
+                <Button icon={<Check size={15} />} loading={busy === "save"} disabled={!!busy || problems30d.length > 0} onClick={save}>Salvar régua</Button>
+                <Button variant="secondary" icon={<RefreshCw size={15} />} loading={busy === "scan"} disabled={!!busy} onClick={scan}>Varrer agora</Button>
+              </div>
+            )}
+
+            <FormSection title={`Lote de 30 dias para aprovar (${pending30d.length})`} description="Confira a prévia completa de cada aviso antes de liberar o envio.">
+              {pending30d.length === 0 ? (
+                <div className="text-[0.8125rem] text-tertiary">Nenhum aviso aguardando aprovação.</div>
+              ) : (
+                <div className="space-y-2">
+                  {pending30d.map((i) => (
+                    <div key={i.itemId} className="rounded-lg border border-border p-3">
+                      <div className="flex flex-wrap items-center gap-3">
+                        {canManage && (
+                          <input
+                            type="checkbox"
+                            aria-label={`Selecionar processo ${i.processo}`}
+                            checked={selected.has(i.itemId)}
+                            onChange={() => setSelected((s) => { const n = new Set(s); if (n.has(i.itemId)) n.delete(i.itemId); else n.add(i.itemId); return n; })}
+                          />
+                        )}
+                        <span className="text-[0.8125rem] font-medium text-primary">Processo {i.processo}</span>
+                        <span className="text-[0.75rem] text-tertiary">{i.empresa} · {formatPhoneBr(i.phone)} · {i.titulos.length} títulos</span>
+                        <Button size="sm" variant="ghost" icon={<Eye size={13} />} onClick={() => setExpanded(expanded === i.itemId ? null : i.itemId)}>Prévia</Button>
+                        {canManage && <Button size="sm" variant="ghost" icon={<XCircle size={13} />} loading={busy === `skip-${i.itemId}`} onClick={() => skip(i.itemId)}>Pular</Button>}
+                      </div>
+                      {expanded === i.itemId && <pre className="mt-2 whitespace-pre-wrap rounded-lg bg-secondary p-3 text-[0.75rem] text-primary">{i.message}</pre>}
+                    </div>
+                  ))}
+                  {canManage && (
+                    <Button icon={<CheckCheck size={15} />} loading={busy === "approve"} disabled={selected.size === 0 || !!busy} onClick={approve}>
+                      Aprovar selecionados ({selected.size})
+                    </Button>
+                  )}
+                </div>
+              )}
+            </FormSection>
+
+            <FormSection title="Bloqueios do último ciclo" description="Por que cada processo ficou fora (sem dados do devedor).">
+              {reasons.length === 0 ? (
+                <div className="text-[0.8125rem] text-tertiary">Nenhum bloqueio registrado.</div>
+              ) : (
+                <table className="w-full text-[0.8125rem]">
+                  <tbody>
+                    {reasons.map(([k, n]) => (
+                      <tr key={k} className="border-b border-border last:border-0">
+                        <td className="py-1.5 text-secondary">{CADENCE_REASONS[k] ?? k}</td>
+                        <td className="py-1.5 text-right tabular-nums text-primary">{formatNumber(n)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </FormSection>
+
+            <FormSection title="Fila recente" description="Últimos itens da régua.">
+              <div className="max-h-72 overflow-auto">
+                <table className="w-full text-[0.75rem]">
+                  <thead>
+                    <tr className="text-left text-tertiary">
+                      <th className="py-1">Processo</th><th>Estágio</th><th>Status</th><th>Motivo</th><th>Atualizado</th><th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {items.slice(0, 100).map((i) => {
+                      const st = CADENCE_STATUS[i.status] ?? { variant: "neutral" as BadgeVariant, label: i.status };
+                      const canSkip = canManage && !["sent", "skipped", "incerto"].includes(i.status);
+                      return (
+                        <tr key={i.itemId} className="border-b border-border last:border-0">
+                          <td className="py-1.5 tabular-nums">{i.processo}</td>
+                          <td>{i.stage}</td>
+                          <td><Badge variant={st.variant}>{st.label}</Badge></td>
+                          <td className="text-tertiary">{CADENCE_REASONS[i.reason] ?? i.reason}</td>
+                          <td className="text-tertiary">{formatDate(i.updatedAt)}</td>
+                          <td>{canSkip && <Button size="sm" variant="ghost" onClick={() => skip(i.itemId)}>Pular</Button>}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </FormSection>
+          </>
         )}
       </div>
     </Modal>
