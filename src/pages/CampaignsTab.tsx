@@ -22,6 +22,7 @@ import { listen } from "@tauri-apps/api/event";
 import StatCard from "../components/ui/StatCard";
 import PageHeader from "../components/ui/PageHeader";
 import { toast } from "../components/ui/ToastContainer";
+import { KonfiansaImportButton } from "../components/campaigns/KonfiansaImportModal";
 
 // ============================================================
 // shared
@@ -3890,6 +3891,13 @@ function ContactImportModal({
               A prévia não marca quem pediu SAIR. O disparo confere de novo antes de cada envio, e quem pediu para sair não recebe.
             </InlineAlert>
           )}
+
+          <KonfiansaImportButton
+            campaign={campaign}
+            disabled={blockedByRunning || importing}
+            onImported={(s) => onImported({ imported: s.imported, mode: "add", optedOut: 0, alreadyInCampaign: s.alreadyInCampaign, replacedPending: 0 })}
+            onDone={onClose}
+          />
 
           <input
             ref={fileInputRef}

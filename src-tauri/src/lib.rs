@@ -30,6 +30,7 @@ mod tunnel_server;
 pub mod veritas_crm;
 pub mod konfiansa_history;
 pub mod live_cadence;
+pub mod konfiansa_fast;
 pub mod retorno_negociador;
 pub mod atendimento_celular;
 mod write_queue;
@@ -245,6 +246,8 @@ pub fn run() {
             approve_live_cadence_30d_items,
             skip_live_cadence_item,
             live_cadence_synthetic_30d_test,
+            konfiansa_fast_fetch_portfolio,
+            konfiansa_fast_warmup,
             get_campaign_sent_report,
             get_konfiansa_histories,
             // Números de disparo (Evolution + repasse, via hub)
