@@ -4608,7 +4608,7 @@ function ReturnNumberSelector({ companyId, devices, selected, value, onChange }:
         <select className="w-full rounded-lg border border-border bg-surface px-3 py-2" value={matchingOption?.phone || value} onChange={(e) => onChange(e.target.value)}>
           <option value="">Desativado</option>
           <option value="*" disabled={selected.length === 0}>Todos os aparelhos desta campanha</option>
-          {value && value !== "*" && !available && <option value={value}>{formatPhoneBr(value)} — indisponível na seleção atual</option>}
+          {value && value !== "*" && !available && <option value={value}>{formatPhoneBr(value)} · indisponível na seleção atual</option>}
           {uniqueOptions.map((option) => <option key={option.phone} value={option.phone}>{option.label}</option>)}
         </select>
       </label>
@@ -4862,11 +4862,11 @@ function CampaignWizard({
   const providerName = form.aiProvider ? getAiProviderInfo(form.aiProvider)?.name || form.aiProvider : "Padrão da empresa";
 
   const footer = (
-    <div className="flex w-full items-center justify-between gap-2">
+    <div className="flex w-full flex-wrap items-center justify-between gap-2">
       <Button variant="ghost" onClick={requestClose} disabled={saving}>
         Cancelar
       </Button>
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center justify-end gap-2">
         {!isEdit && !isLast && (
           <Button variant="ghost" onClick={() => save("draft")} disabled={saving}>
             Salvar rascunho
@@ -6701,6 +6701,7 @@ export default function CampaignsTab() {
       <PageHeader
         title="Campanhas"
         description="Crie, acompanhe e controle os disparos de WhatsApp da empresa."
+        className="sm:flex-wrap [&>div:last-child]:min-w-0 [&>div:last-child]:shrink [&>div:last-child]:justify-end"
         actions={
           <>
             <Button variant="secondary" icon={<Ban size={15} />} onClick={() => setOptOutOpen(true)} disabled={!selectedCompanyId}>
@@ -7162,7 +7163,7 @@ function OptOutModal({ companyId, onClose }: { companyId: number; onClose: () =>
             <ul className="max-h-32 space-y-1 overflow-y-auto text-[0.75rem] text-tertiary custom-scrollbar">
               {removedAudits.slice(0, 20).map((a) => (
                 <li key={a.id} className="font-mono">
-                  {formatOptOutPhone(a.phone)} — removido por {a.actorName || "operador"} em {formatDate(a.createdAt)}
+                  {formatOptOutPhone(a.phone)} · removido por {a.actorName || "operador"} em {formatDate(a.createdAt)}
                 </li>
               ))}
             </ul>
@@ -7231,10 +7232,10 @@ export function cadence30dProblems(text: string): string[] {
 function CadenceTemplateEditor({ label, value, onChange, disabled, problems }: { label: string; value: string; onChange: (v: string) => void; disabled: boolean; problems: string[] }) {
   const badges = cadenceVariableBadges(value);
   return (
-    <div className="space-y-2">
+    <div className="min-w-0 space-y-2">
       <div className="text-[0.8125rem] font-medium text-primary">{label}</div>
       <textarea
-        className="h-40 w-full rounded-lg border border-border bg-secondary p-3 font-mono text-[0.75rem] text-primary disabled:opacity-60"
+        className="h-40 w-full min-w-0 resize-y rounded-lg border border-border bg-secondary p-3 font-mono text-[0.75rem] text-primary disabled:opacity-60"
         value={value}
         onChange={(e) => onChange(e.target.value)}
         disabled={disabled}
@@ -7380,25 +7381,62 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
     syntheticPreview();
   };
 
+  // Por que o Salvar está travado, em português claro (nunca desabilitar em silêncio).
+  const saveBlockedReason = !draft
+    ? "Aguarde: a régua ainda está carregando."
+    : problems30d.length > 0
+      ? `Salvar bloqueado: o texto de 30+ dias tem ${problems30d.length === 1 ? "1 problema" : `${problems30d.length} problemas`} (${problems30d[0]}${problems30d.length > 1 ? " …" : ""}). Corrija na aba Mensagens.`
+      : busy
+        ? "Aguarde a ação em andamento terminar."
+        : "";
+  const deviceCount = draft?.deviceIds.length ?? 0;
+
   const footer = (
-    <div className="flex w-full flex-wrap items-center gap-2">
-      <div className="mr-auto min-w-0 text-[0.75rem]">
-        {dirty && <span className="block font-medium text-amber-600 dark:text-amber-400">Alterações não salvas: clique em Salvar régua.</span>}
-        {canManage && problems30d.length > 0 && (
-          <span className="block text-red-600 dark:text-red-400">Salvar bloqueado: corrija o texto de 30+ dias na aba Mensagens.</span>
+    <div className="flex w-full min-w-0 flex-wrap items-center gap-2">
+      <div className="min-w-0 flex-1 basis-full text-[0.75rem] break-words sm:basis-0">
+        {canManage && draft && problems30d.length > 0 ? (
+          <button
+            type="button"
+            onClick={() => setTab("mensagens")}
+            className="flex w-full items-start gap-1.5 rounded-lg border border-red-300 bg-red-50 px-2.5 py-1.5 text-left text-red-700 cursor-pointer hover:bg-red-100 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300 dark:hover:bg-red-500/20"
+            title="Abrir a aba Mensagens"
+          >
+            <AlertCircle size={14} className="mt-0.5 shrink-0" aria-hidden />
+            <span className="min-w-0">{saveBlockedReason}</span>
+          </button>
+        ) : dirty ? (
+          <span className="flex items-center gap-1.5 font-medium text-amber-700 dark:text-amber-400">
+            <span className="inline-block h-2 w-2 shrink-0 rounded-full bg-amber-500 animate-pulse" aria-hidden />
+            Alterações não salvas: clique em Salvar régua.
+          </span>
+        ) : state && draft ? (
+          <span className="text-tertiary">Tudo salvo.</span>
+        ) : null}
+      </div>
+      <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+        {isMaster && (
+          <Button variant="ghost" icon={<Eye size={15} />} loading={busy === "synthetic-preview"} disabled={!!busy || !draft} onClick={openSyntheticTest}>
+            Teste (75) 98805-2539
+          </Button>
+        )}
+        {canManage && (
+          <>
+            <Button variant="secondary" icon={<RefreshCw size={15} />} loading={busy === "scan"} disabled={!!busy || !draft} onClick={scan} title={busy ? "Aguarde a ação em andamento terminar." : "Varre o Konfiansa agora e monta a fila"}>
+              Varrer agora
+            </Button>
+            <Button
+              icon={<Check size={15} />}
+              loading={busy === "save"}
+              disabled={!!saveBlockedReason}
+              onClick={save}
+              title={saveBlockedReason || (dirty ? "Há alterações não salvas" : "Nada novo para salvar")}
+              className={dirty && !saveBlockedReason ? "ring-2 ring-amber-400 ring-offset-2" : ""}
+            >
+              {dirty ? "Salvar régua •" : "Salvar régua"}
+            </Button>
+          </>
         )}
       </div>
-      {isMaster && (
-        <Button variant="ghost" icon={<Eye size={15} />} loading={busy === "synthetic-preview"} disabled={!!busy || !draft} onClick={openSyntheticTest}>
-          Teste (75) 98805-2539
-        </Button>
-      )}
-      {canManage && (
-        <>
-          <Button variant="secondary" icon={<RefreshCw size={15} />} loading={busy === "scan"} disabled={!!busy || !draft} onClick={scan}>Varrer agora</Button>
-          <Button icon={<Check size={15} />} loading={busy === "save"} disabled={!!busy || !draft || problems30d.length > 0} onClick={save}>Salvar régua</Button>
-        </>
-      )}
     </div>
   );
 
@@ -7406,10 +7444,10 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
     <Modal
       isOpen={isOpen}
       onClose={onClose}
-      size="2xl"
+      size="xl"
       title={
-        <span className="inline-flex flex-wrap items-center gap-2">
-          Régua Ao Vivo (Tecnoponto — Carteira Marcela)
+        <span className="inline-flex flex-wrap items-center gap-2 break-words">
+          Régua Ao Vivo (Tecnoponto · Carteira Marcela)
           {savedMode && <Badge variant={MODE_BADGE[savedMode].variant}>{MODE_BADGE[savedMode].label}</Badge>}
           {dirty && <Badge variant="warning">Não salvo</Badge>}
         </span>
@@ -7418,7 +7456,7 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
       closeOnOverlayClick={false}
       footer={footer}
     >
-      <div className="space-y-5">
+      <div className="min-w-0 space-y-5 overflow-x-hidden break-words">
         {error && (
           <InlineAlert tone="danger" icon={<AlertCircle size={15} />} title="Não foi possível concluir a ação" onDismiss={() => setError("")}>
             {error}
@@ -7433,6 +7471,8 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
           <div className="text-[0.8125rem] text-tertiary">Carregando…</div>
         ) : (
           <>
+            {/* Abas presas no topo da área rolável: sempre visíveis em janelas baixas (1280x720). */}
+            <div className="sticky -top-4 z-10 -mx-5 bg-card px-5 pt-1">
             <Tabs<LiveCadenceTab>
               ariaLabel="Seções da Régua Ao Vivo"
               value={tab}
@@ -7443,10 +7483,11 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
                 { id: "mensagens", label: "Mensagens", count: problems30d.length > 0 ? problems30d.length : undefined },
               ]}
             />
+            </div>
 
             {tab === "operacao" && (
               <div className="space-y-5">
-                <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                <div className="grid grid-cols-1 gap-3 min-[420px]:grid-cols-2 md:grid-cols-4">
                   <StatCard label="Enviados" value={formatNumber(state.statusCounts.sent ?? 0)} icon={<Send size={14} />} tone="success" />
                   <StatCard label="Aguardando aprovação" value={formatNumber(state.statusCounts.pending_approval ?? 0)} icon={<Clock size={14} />} tone="accent" />
                   <StatCard label="Simulação" value={formatNumber(state.statusCounts.dry_run ?? 0)} icon={<Eye size={14} />} tone="info" />
@@ -7476,7 +7517,17 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
                 </FormSection>
 
                 <FormSection
-                  title={`Celulares autorizados (${draft.deviceIds.length} marcados)`}
+                  title={
+                    <span className="inline-flex flex-wrap items-center gap-2">
+                      Celulares autorizados
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[0.6875rem] font-semibold tabular-nums ${deviceCount > 0 ? "bg-emerald-600 text-white" : "bg-secondary text-tertiary"}`}
+                        aria-live="polite"
+                      >
+                        {deviceCount === 1 ? "1 selecionado" : `${deviceCount} selecionados`}
+                      </span>
+                    </span>
+                  }
                   description="Clique para marcar ou desmarcar. Online primeiro; depois de escolher, clique em Salvar régua."
                 >
                   <div className="space-y-2">
@@ -7491,7 +7542,7 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
                         const isOnline = d.status === "online";
                         const tone = on
                           ? isOnline
-                            ? "border-emerald-600 bg-emerald-600 text-white shadow-sm"
+                            ? "border-emerald-700 bg-emerald-600 text-white shadow-md ring-2 ring-emerald-300 dark:ring-emerald-500/50"
                             : "border-[var(--color-accent)] bg-[var(--color-accent)] text-white opacity-80"
                           : isOnline
                             ? "border-emerald-400 bg-emerald-50 text-primary hover:bg-emerald-100 dark:border-emerald-600 dark:bg-emerald-500/10 dark:hover:bg-emerald-500/20"
@@ -7502,7 +7553,7 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
                             type="button"
                             disabled={!canManage}
                             onClick={() => toggleDevice(key)}
-                            className={`inline-flex items-center gap-1.5 rounded-lg border-2 px-3 py-1.5 text-[0.8125rem] font-medium transition-colors cursor-pointer disabled:cursor-not-allowed ${tone}`}
+                            className={`inline-flex max-w-full items-center gap-1.5 rounded-lg border-2 px-3 py-1.5 text-left text-[0.8125rem] font-medium break-all transition-colors cursor-pointer disabled:cursor-not-allowed ${tone}`}
                             aria-pressed={on}
                             title={on ? "Marcado: clique para desmarcar" : "Clique para marcar"}
                           >
@@ -7569,11 +7620,11 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
                               />
                             )}
                             <span className="text-[0.8125rem] font-medium text-primary">Processo {i.processo}</span>
-                            <span className="text-[0.75rem] text-tertiary">{i.empresa} · {formatPhoneBr(i.phone)} · {i.titulos.length} títulos</span>
+                            <span className="min-w-0 break-words text-[0.75rem] text-tertiary">{i.empresa} · {formatPhoneBr(i.phone)} · {i.titulos.length} títulos</span>
                             <Button size="sm" variant="ghost" icon={<Eye size={13} />} onClick={() => setExpanded(expanded === i.itemId ? null : i.itemId)}>Prévia</Button>
                             {canManage && <Button size="sm" variant="ghost" icon={<XCircle size={13} />} loading={busy === `skip-${i.itemId}`} onClick={() => skip(i.itemId)}>Pular</Button>}
                           </div>
-                          {expanded === i.itemId && <pre className="mt-2 whitespace-pre-wrap rounded-lg bg-secondary p-3 text-[0.75rem] text-primary">{i.message}</pre>}
+                          {expanded === i.itemId && <pre className="mt-2 max-w-full whitespace-pre-wrap break-words rounded-lg bg-secondary p-3 text-[0.75rem] text-primary">{i.message}</pre>}
                         </div>
                       ))}
                       {canManage && (
@@ -7609,14 +7660,14 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
                         <Button variant="secondary" icon={<Eye size={15} />} loading={busy === "synthetic-preview"} disabled={!!busy} onClick={syntheticPreview}>Gerar prévia</Button>
                         <Button variant="secondary" icon={<Send size={15} />} loading={busy === "synthetic-send"} disabled={!!busy || !synthetic} onClick={syntheticSend}>Enviar ao número de teste</Button>
                       </div>
-                      {synthetic && <pre className="whitespace-pre-wrap rounded-lg bg-secondary p-3 text-[0.75rem] text-primary">{synthetic}</pre>}
+                      {synthetic && <pre className="max-w-full whitespace-pre-wrap break-words rounded-lg bg-secondary p-3 text-[0.75rem] text-primary">{synthetic}</pre>}
                     </div>
                   </FormSection>
                 )}
 
                 <FormSection title="Fila recente" description="Últimos itens da régua.">
-                  <div className="max-h-72 overflow-auto">
-                    <table className="w-full text-[0.75rem]">
+                  <div className="max-h-72 overflow-auto custom-scrollbar">
+                    <table className="w-full min-w-[560px] text-[0.75rem]">
                       <thead>
                         <tr className="text-left text-tertiary">
                           <th className="py-1">Processo</th><th>Estágio</th><th>Status</th><th>Motivo</th><th>Atualizado</th><th />
@@ -7646,9 +7697,9 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
 
             {tab === "mensagens" && (
               <FormSection title="Textos" description="Sem SAIR e sem valores. No 30d o bloco jurídico é travado: só o fechamento pode mudar.">
-                <div className="grid gap-4 lg:grid-cols-2">
-                  <CadenceTemplateEditor label="15 dias — lembrete de fatura vencida" value={draft.template15d} onChange={(v) => patch({ template15d: v })} disabled={!canManage} problems={/taxa/i.test(draft.template15d) ? ["Nunca mencione taxa."] : []} />
-                  <CadenceTemplateEditor label="30+ dias — Aviso de Negativação e Protesto" value={draft.template30d} onChange={(v) => patch({ template30d: v })} disabled={!canManage} problems={problems30d} />
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                  <CadenceTemplateEditor label="15 dias · lembrete de fatura vencida" value={draft.template15d} onChange={(v) => patch({ template15d: v })} disabled={!canManage} problems={/taxa/i.test(draft.template15d) ? ["Nunca mencione taxa."] : []} />
+                  <CadenceTemplateEditor label="30+ dias · Aviso de Negativação e Protesto" value={draft.template30d} onChange={(v) => patch({ template30d: v })} disabled={!canManage} problems={problems30d} />
                 </div>
               </FormSection>
             )}
