@@ -8,8 +8,18 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.graphics.Color
+import android.os.SystemClock
+import android.text.InputType
+import android.util.Log
+import android.view.Gravity
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import com.esfera.agent.accessibility.EsferaAccessibilityService
 
 /**
  * Assistente de primeira execução: deixa o agente "indestrutível" sem depender
@@ -30,10 +40,76 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val REQ_IGNORE_BATTERY = 1001
         private const val REQ_DEVICE_ADMIN = 1002
+        const val EXTRA_MAP_KEYBOARD = "map_keyboard"
+        private const val MAP_TIMEOUT_MS = 230_000L
+    }
+
+    /**
+     * Tela de ajuste do teclado (pedida pelo Desktop ao conectar o aparelho): um campo de texto
+     * próprio do agente, igual ao da conversa do WhatsApp, onde o mapeamento de acentos e símbolos
+     * roda sem tocar em conversa nenhuma. Fecha sozinha ao terminar.
+     */
+    private fun startKeyboardMapping(id: String, reset: Boolean) {
+        val edit = EditText(this).apply {
+            hint = "Esfera: ajustando o teclado"
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
+            setTextColor(Color.BLACK)
+            setPadding(32, 48, 32, 48)
+        }
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.WHITE)
+            addView(edit, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP
+            ))
+        }
+        setContentView(root)
+        window.setSoftInputMode(
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE or
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        )
+        edit.requestFocus()
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+        edit.postDelayed({ imm.showSoftInput(edit, InputMethodManager.SHOW_IMPLICIT) }, 250)
+
+        val started = SystemClock.uptimeMillis()
+        edit.postDelayed(object : Runnable {
+            var launched = false
+            override fun run() {
+                val svc = EsferaAccessibilityService.instance
+                if (!launched) {
+                    if (svc == null) {
+                        Log.w("EsferaTyping", "MAPA $id FAIL servico de acessibilidade inativo")
+                        finish()
+                        return
+                    }
+                    val r = svc.mapKeyboardAsync(id, reset)
+                    if (r != 1) {
+                        Log.w("EsferaTyping", "MAPA $id FAIL agente ocupado ou sem campo (codigo $r)")
+                        finish()
+                        return
+                    }
+                    launched = true
+                } else if (svc == null || !svc.isTyping() || SystemClock.uptimeMillis() - started > MAP_TIMEOUT_MS) {
+                    finish()
+                    return
+                }
+                edit.postDelayed(this, 500)
+            }
+        }, 1200)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        if (intent?.getBooleanExtra(EXTRA_MAP_KEYBOARD, false) == true) {
+            startKeyboardMapping(intent.getStringExtra("id") ?: "sem-id", intent.getBooleanExtra("reset", false))
+            return
+        }
 
         // 1. Agenda autostart (idempotente).
         BootJobService.schedule(this)

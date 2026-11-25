@@ -7,7 +7,7 @@ import type { Device, DevicePermissionRequest } from "../../types";
 import { getConnectionOrigin } from "../../types";
 import Button from "../ui/Button";
 import Badge from "../ui/Badge";
-import { Monitor, Camera, Zap, Copy, Check, Info, Settings2, Bell, User, Hand, CardSim, Plug, ChevronRight } from "lucide-react";
+import { Monitor, Camera, Zap, Copy, Check, Info, Settings2, Bell, User, Hand, CardSim, Plug, ChevronRight, Globe, RefreshCw } from "lucide-react";
 import { RowMenu } from "./RowMenu";
 import {
   StatusDot,
@@ -39,9 +39,22 @@ export interface AgentUpdateStatus {
   accessibility?: string;
 }
 
+export interface DeviceNetworkSummary {
+  deviceId: number;
+  mode: string;
+  status: string;
+  pauseReason: string;
+  lastEgressIp: string;
+  lastEgressResult: string;
+  batchConfirmed: number;
+  batchTarget: number;
+  rotating?: boolean;
+}
+
 export interface DeviceItemProps {
   device: Device;
   agentStatus?: AgentUpdateStatus;
+  networkSummary?: DeviceNetworkSummary;
   activeUserDisplayName?: string;
   pendingRequest?: DevicePermissionRequest;
   chips?: DeviceChip[];
@@ -79,6 +92,8 @@ function itemPropsEqual(a: DeviceItemProps, b: DeviceItemProps) {
       if (!sameShallow(a.device, b.device, ["lastSeenUtc", "lastSeen"])) return false;
     } else if (k === "agentStatus") {
       if (!sameShallow(a.agentStatus, b.agentStatus)) return false;
+    } else if (k === "networkSummary") {
+      if (!sameShallow(a.networkSummary, b.networkSummary)) return false;
     } else if (k === "pendingRequest") {
       if (a.pendingRequest?.requestId !== b.pendingRequest?.requestId) return false;
     } else if (a[k] !== b[k]) {
@@ -322,6 +337,39 @@ export const DeviceCard = memo(function DeviceCard(props: DeviceItemProps) {
 
       <AgentStatus status={props.agentStatus} />
 
+      {props.networkSummary && (
+        <button
+          type="button"
+          onClick={() => props.onOpenConfig(device, "network")}
+          title={props.networkSummary.pauseReason || `Modo ${props.networkSummary.mode} · ${props.networkSummary.batchConfirmed}/${props.networkSummary.batchTarget} envios até troca de IP`}
+          className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-[0.75rem] transition-colors cursor-pointer ${
+            props.networkSummary.rotating
+              ? "border-sky-500/40 bg-sky-500/10 text-sky-600 dark:text-sky-400"
+              : props.networkSummary.status !== "ativo"
+              ? "border-red-500/40 bg-red-500/10 text-red-600 dark:text-red-400"
+              : "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+          }`}
+        >
+          <span className="flex min-w-0 items-center gap-1.5 truncate font-mono">
+            {props.networkSummary.rotating ? (
+              <RefreshCw size={12} className="shrink-0 animate-spin" />
+            ) : (
+              <Globe size={12} className="shrink-0" />
+            )}
+            <span className="truncate">
+              {props.networkSummary.rotating
+                ? "Trocando IP..."
+                : props.networkSummary.status !== "ativo"
+                ? "Rede pausada"
+                : `IP ${props.networkSummary.lastEgressIp || "—"}`}
+            </span>
+          </span>
+          <span className="shrink-0 font-mono text-[0.6875rem] font-semibold">
+            {props.networkSummary.batchConfirmed}/{props.networkSummary.batchTarget}
+          </span>
+        </button>
+      )}
+
       {activeUserDisplayName && (
         <div className="flex items-center gap-1.5 rounded-lg bg-emerald-500/10 px-2.5 py-1.5 text-[0.75rem] text-emerald-700 dark:text-emerald-400">
           <User size={12} className="shrink-0" />
@@ -416,6 +464,39 @@ export const DeviceRow = memo(function DeviceRow(props: DeviceItemProps) {
         <p className="max-w-[16rem] truncate text-[0.75rem] text-secondary">{model}</p>
         <div className="max-w-[16rem]">
           <AgentStatus status={props.agentStatus} />
+
+      {props.networkSummary && (
+        <button
+          type="button"
+          onClick={() => props.onOpenConfig(device, "network")}
+          title={props.networkSummary.pauseReason || `Modo ${props.networkSummary.mode} · ${props.networkSummary.batchConfirmed}/${props.networkSummary.batchTarget} envios até troca de IP`}
+          className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-[0.75rem] transition-colors cursor-pointer ${
+            props.networkSummary.rotating
+              ? "border-sky-500/40 bg-sky-500/10 text-sky-600 dark:text-sky-400"
+              : props.networkSummary.status !== "ativo"
+              ? "border-red-500/40 bg-red-500/10 text-red-600 dark:text-red-400"
+              : "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+          }`}
+        >
+          <span className="flex min-w-0 items-center gap-1.5 truncate font-mono">
+            {props.networkSummary.rotating ? (
+              <RefreshCw size={12} className="shrink-0 animate-spin" />
+            ) : (
+              <Globe size={12} className="shrink-0" />
+            )}
+            <span className="truncate">
+              {props.networkSummary.rotating
+                ? "Trocando IP..."
+                : props.networkSummary.status !== "ativo"
+                ? "Rede pausada"
+                : `IP ${props.networkSummary.lastEgressIp || "—"}`}
+            </span>
+          </span>
+          <span className="shrink-0 font-mono text-[0.6875rem] font-semibold">
+            {props.networkSummary.batchConfirmed}/{props.networkSummary.batchTarget}
+          </span>
+        </button>
+      )}
         </div>
       </td>
       <td className="px-3 py-2.5">

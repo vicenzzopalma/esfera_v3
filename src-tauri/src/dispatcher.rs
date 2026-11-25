@@ -15,25 +15,8 @@ use tokio::task::spawn_blocking;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::{sleep, timeout, Duration};
 
-// Sem identificação confiável da sub-rede, todos os aparelhos desta instalação
-// (USB e Wi-Fi) compartilham a mesma fila conservadora. Aparelhos com perfil de
-// rede isolado (network_manager) têm portão próprio e não esperam os demais.
-pub(crate) static NETWORK_SEND_GATE: std::sync::LazyLock<AsyncMutex<Option<(i32, Instant)>>> =
-    std::sync::LazyLock::new(|| AsyncMutex::new(None));
 static NETWORK_LIMITED_CAMPAIGNS: std::sync::LazyLock<Mutex<std::collections::HashSet<i32>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
-
-struct NetworkSendGuard(tokio::sync::MutexGuard<'static, Option<(i32, Instant)>>, i32);
-impl Drop for NetworkSendGuard {
-    fn drop(&mut self) { *self.0 = Some((self.1, Instant::now())); }
-}
-
-fn network_gap(last: Option<(i32, u64)>, device_id: i32, interval: u64) -> u64 {
-    match last {
-        Some((previous, elapsed)) if previous != device_id => interval.saturating_sub(elapsed),
-        _ => 0,
-    }
-}
 
 /// Aparelho ocupado (ex.: instalando o agente) sai da rodada por este tempo; o contato volta para a fila.
 const DEVICE_BUSY_RETRY_SECS: u64 = 15;
@@ -102,8 +85,122 @@ pub(crate) fn parts_over_network_limit(parts: usize, hourly: i64, daily: i64) ->
         parts, period, limit))
 }
 
-static CAMPAIGN_DEVICE_INDEX: std::sync::LazyLock<Mutex<HashMap<i32, usize>>> =
+/// Contatos em andamento por aparelho: impede dois aparelhos no mesmo contato ou telefone.
+#[derive(Default)]
+struct ClaimRegistry {
+    contacts: std::collections::HashSet<(i32, i32)>,
+    phones: std::collections::HashSet<(i32, String)>,
+    completing: std::collections::HashSet<i32>,
+}
+
+static CONTACT_CLAIMS: std::sync::LazyLock<Arc<Mutex<ClaimRegistry>>> =
+    std::sync::LazyLock::new(|| Arc::new(Mutex::new(ClaimRegistry::default())));
+
+/// Reivindicação RAII de um contato: libera no Drop, inclusive em panic ou abort.
+struct ContactClaim {
+    registry: Arc<Mutex<ClaimRegistry>>,
+    campaign_id: i32,
+    contact_id: i32,
+    company_id: i32,
+    phone_key: String,
+}
+
+impl Drop for ContactClaim {
+    fn drop(&mut self) {
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.contacts.remove(&(self.campaign_id, self.contact_id));
+        reg.phones.remove(&(self.company_id, self.phone_key.clone()));
+    }
+}
+
+/// Guarda RAII para garantir que apenas uma tarefa conclua e emita o fim da campanha.
+struct CompletingGuard {
+    registry: Arc<Mutex<ClaimRegistry>>,
+    campaign_id: i32,
+}
+
+impl Drop for CompletingGuard {
+    fn drop(&mut self) {
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.completing.remove(&self.campaign_id);
+    }
+}
+
+impl ClaimRegistry {
+    /// Reivindica o primeiro contato livre da lista sob o mesmo lock.
+    fn claim_first_free(
+        registry: &Arc<Mutex<Self>>,
+        company_id: i32,
+        contacts: &[crate::db::Contact],
+    ) -> Option<(crate::db::Contact, ContactClaim)> {
+        let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+        for contact in contacts {
+            let contact_key = (contact.campaign_id, contact.id);
+            let phone_key = Database::opt_out_key(&contact.phone);
+            let company_phone = (company_id, phone_key.clone());
+            if !reg.contacts.contains(&contact_key) && !reg.phones.contains(&company_phone) {
+                reg.contacts.insert(contact_key);
+                reg.phones.insert(company_phone);
+                return Some((
+                    contact.clone(),
+                    ContactClaim {
+                        registry: registry.clone(),
+                        campaign_id: contact.campaign_id,
+                        contact_id: contact.id,
+                        company_id,
+                        phone_key,
+                    },
+                ));
+            }
+        }
+        None
+    }
+
+    fn is_contact_claimed(&self, campaign_id: i32, contact_id: i32) -> bool {
+        self.contacts.contains(&(campaign_id, contact_id))
+    }
+
+    fn is_free(&self, company_id: i32, contact: &crate::db::Contact) -> bool {
+        !self.contacts.contains(&(contact.campaign_id, contact.id))
+            && !self.phones.contains(&(company_id, Database::opt_out_key(&contact.phone)))
+    }
+
+    fn has_claimed_for_campaign(&self, campaign_id: i32) -> bool {
+        self.contacts.iter().any(|&(cid, _)| cid == campaign_id)
+    }
+}
+
+fn begin_campaign_completion(registry: &Arc<Mutex<ClaimRegistry>>, campaign_id: i32) -> Option<CompletingGuard> {
+    let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+    if reg.has_claimed_for_campaign(campaign_id) || !reg.completing.insert(campaign_id) {
+        return None;
+    }
+    Some(CompletingGuard {
+        registry: registry.clone(),
+        campaign_id,
+    })
+}
+
+/// Última campanha atendida por cada aparelho (para revezamento justo entre campanhas).
+static DEVICE_LAST_CAMPAIGN: std::sync::LazyLock<Mutex<HashMap<i32, i32>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Ordem de revezamento das campanhas de um aparelho: começa na campanha seguinte à última
+/// atendida, em ciclo; se a última saiu da lista, começa no primeiro id maior que ela, senão no menor.
+fn rotation_order(ids: &[i32], last: Option<i32>) -> Vec<i32> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted = ids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let start = match last {
+        None => 0,
+        Some(prev) => sorted.iter().position(|&id| id > prev).unwrap_or(0),
+    };
+    sorted.rotate_left(start);
+    sorted
+}
 static KEEPALIVE_LAST_ATTEMPT: std::sync::LazyLock<Mutex<HashMap<String, (i64, bool)>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 #[allow(dead_code)]
@@ -707,11 +804,6 @@ pub fn cleanup_campaign_contacts(db: Arc<Database>, company_id: i32, device_ids:
             let Some(device) = device else { continue; };
             let device_lock = device_operation_lock_for_id(device.id);
             let Ok(_guard) = device_lock.try_lock() else { continue; };
-            if let Ok(campaigns) = db.get_running_campaigns() {
-                if !campaigns.iter().any(|c| campaign_uses_keyboard(c, device)) {
-                    let _ = AdbManager::restore_campaign_keyboard(&serial, device.id);
-                }
-            }
             if db.device_has_open_campaign(company_id, &device.serial, device.esfera_device_id.as_deref()).unwrap_or(true) { continue; }
             if let Err(e) = crate::contact_backup::snapshot_device_contacts(&db, &serial) { eprintln!("[CONTATOS] Limpeza adiada em {}: a cópia dos contatos falhou: {}", serial, e); continue; }
             let _ = AdbManager::cleanup_all_temporary_contacts(&serial);
@@ -731,28 +823,6 @@ pub fn forget_device_temp_contacts(serial: &str) {
     }
     if let Ok(mut loaded) = TEMP_CONTACTS_LOADED_DEVICES.lock() {
         loaded.remove(serial);
-    }
-}
-
-fn campaign_uses_keyboard(campaign: &crate::db::Campaign, device: &crate::db::Device) -> bool {
-    campaign.company_id == device.company_id && campaign.device_ids.iter().any(|id| {
-        id == &device.serial || device.esfera_device_id.as_deref() == Some(id.as_str())
-    })
-}
-
-// Também cobre pausa, remoção do aparelho e limpeza que encontrou o envio ainda ocupado.
-fn restore_unused_campaign_keyboards(db: &Database) {
-    let pending = AdbManager::campaign_keyboard_device_ids();
-    if pending.is_empty() { return; }
-    for device in db.get_all_devices().into_iter().filter(|d| pending.contains(&d.id) && d.status == "online") {
-        let lock = device_operation_lock_for_id(device.id);
-        let Ok(_guard) = lock.try_lock() else { continue; };
-        let Ok(campaigns) = db.get_running_campaigns() else { continue; };
-        if campaigns.iter().any(|c| campaign_uses_keyboard(c, &device)) { continue; }
-        let serial = device.current_adb_address.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&device.serial);
-        if let Err(e) = AdbManager::restore_campaign_keyboard(serial, device.id) {
-            eprintln!("[TECLADO] Restauração pendente em {}: {}", serial, e);
-        }
     }
 }
 
@@ -1227,29 +1297,49 @@ async fn build_message_with_wait(
     BuiltMessage { text: AiEngine::replace_contact_name(&campaign_text, &next_contact.contact_name), fallback: false }
 }
 
-/// Pré-carrega o mesmo contato que o laço de envio selecionará.
+/// Pré-carrega o primeiro contato pendente livre da campanha sem abortar contatos em andamento.
 fn prefetch_next_message(db_arc: Arc<Database>, campaign: crate::db::Campaign, _after_id: i32, app_handle: Option<AppHandle>) {
     tauri::async_runtime::spawn(async move {
         let db = db_arc.clone();
         let cid = campaign.id;
-        let next = match spawn_blocking(move || db.try_get_next_pending_contact(cid)).await {
-            Ok(Ok(Some(c))) => c,
+        let pending = match spawn_blocking(move || db.try_get_pending_contacts(cid, 64)).await {
+            Ok(Ok(v)) => v,
             _ => return,
         };
-        let key = (campaign.id, next.id);
+        let pending_ids: std::collections::HashSet<i32> = pending.iter().map(|c| c.id).collect();
+        let next = {
+            let reg = CONTACT_CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
+            pending.iter().find(|c| reg.is_free(campaign.company_id, c)).cloned()
+        };
         let fingerprint = campaign_fingerprint(&campaign);
-        if RETRY_MESSAGES.lock().map(|m| m.get(&key).map_or(false, |(fp,name,_)| *fp == fingerprint && *name == next.contact_name)).unwrap_or(false) { return; }
-        let handle = tokio::spawn(build_message(db_arc, campaign, next, app_handle));
+
         if let Ok(mut m) = PREFETCHED_MESSAGES.lock() {
-            // Uma pré-carga por campanha: descarta as antigas (contato já tratado ou pulado).
-            m.retain(|k, (_, h)| {
-                let keep = k.0 != key.0;
+            // Descarta só pré-cargas de contatos que não estão mais pendentes nem reivindicados.
+            let reg = CONTACT_CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
+            m.retain(|&(k_cid, k_contact_id), (_, h)| {
+                let keep = k_cid != cid
+                    || pending_ids.contains(&k_contact_id)
+                    || reg.is_contact_claimed(k_cid, k_contact_id);
                 if !keep {
                     h.abort();
                 }
                 keep
             });
-            m.insert(key, (fingerprint, handle));
+        }
+
+        let Some(next) = next else { return; };
+        let key = (campaign.id, next.id);
+        if RETRY_MESSAGES.lock().map(|m| m.get(&key).map_or(false, |(fp, name, _)| *fp == fingerprint && *name == next.contact_name)).unwrap_or(false) {
+            return;
+        }
+        if PREFETCHED_MESSAGES.lock().map(|m| m.get(&key).map_or(false, |(fp, _)| *fp == fingerprint)).unwrap_or(false) {
+            return;
+        }
+        let handle = tokio::spawn(build_message(db_arc, campaign, next, app_handle));
+        if let Ok(mut m) = PREFETCHED_MESSAGES.lock() {
+            if let Some((_, old)) = m.insert(key, (fingerprint, handle)) {
+                old.abort();
+            }
         }
     });
 }
@@ -1405,13 +1495,19 @@ fn reply_notice_kind(state: &str) -> &'static str {
 /// Último aviso de espera de cada campanha (só é emitido de novo quando muda).
 static LAST_NETWORK_WARNING: std::sync::LazyLock<Mutex<HashMap<i32, WaitNotice>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn emit_network_warning(campaign: &crate::db::Campaign, app_handle: &Option<AppHandle>, notice: WaitNotice) {
+/// Contagem atual de enviados da campanha no banco, com reserva na foto da campanha.
+fn fresh_sent_count(db: &Database, campaign: &crate::db::Campaign, fallback: i32) -> i32 {
+    db.campaign_sent_count(campaign.id).unwrap_or(fallback)
+}
+
+fn emit_network_warning(db: &Database, campaign: &crate::db::Campaign, app_handle: &Option<AppHandle>, notice: WaitNotice) {
     let changed = LAST_NETWORK_WARNING.lock().map(|mut m| {
         if m.get(&campaign.id) == Some(&notice) { false } else { m.insert(campaign.id, notice.clone()); true }
     }).unwrap_or(false);
     if changed {
         if let Some(handle) = app_handle {
-            let _ = handle.emit("campaign-progress", notice.event(campaign));
+            let sent_count = fresh_sent_count(db, campaign, campaign.sent_count);
+            let _ = handle.emit("campaign-progress", CampaignProgressEvent { sent_count, ..notice.event(campaign) });
         }
     }
 }
@@ -1426,8 +1522,9 @@ fn pause_campaign_with_reason(db: &Database, campaign: &crate::db::Campaign, app
     let _ = db.pause_campaign_auto(campaign.id, &reason);
     db.queue_add_log(campaign.company_id, "warning", "Disparador", &format!("Campanha \"{}\" pausada: {}", campaign.name, reason));
     if let Some(handle) = app_handle {
+        let sent_count = fresh_sent_count(db, campaign, campaign.sent_count);
         let event = CampaignProgressEvent::of(campaign, format!("Campanha pausada: {}", reason), "auto_paused");
-        let _ = handle.emit("campaign-progress", CampaignProgressEvent { device_name: device.map(str::to_string), ..event });
+        let _ = handle.emit("campaign-progress", CampaignProgressEvent { sent_count, device_name: device.map(str::to_string), ..event });
     }
 }
 
@@ -1456,16 +1553,70 @@ fn pause_unrecorded_send(db: &Database, campaign: &crate::db::Campaign, app_hand
     pause_campaign_with_reason(db, campaign, app_handle, "Falha ao registrar envio; contato requer revisão.", device);
 }
 
+fn device_serial(d: &crate::db::Device) -> &str {
+    d.current_adb_address.as_deref().filter(|a| !a.trim().is_empty()).unwrap_or(&d.serial)
+}
+
+fn device_ready_for_campaign(d: &crate::db::Device, campaign: &crate::db::Campaign) -> bool {
+    if d.status != "online" || d.company_id != campaign.company_id {
+        return false;
+    }
+    let serial = device_serial(d);
+    let cooling_down = DEVICE_UNAVAILABLE_UNTIL.lock()
+        .map(|m| m.get(serial).map(|t| *t > Instant::now()).unwrap_or(false))
+        .unwrap_or(true);
+    !cooling_down && campaign.device_ids.iter().any(|id| {
+        d.esfera_device_id.as_deref() == Some(id.as_str()) || d.serial == *id
+    })
+}
+
 /// Aparelhos da campanha que podem enviar agora: online e fora de qualquer espera (descanso do freio,
 /// chip banido, trava...). Lista vazia: a campanha segue `running` e espera um aparelho voltar.
+#[cfg(test)]
 fn devices_ready_for(campaign: &crate::db::Campaign, devices: Vec<crate::db::Device>) -> Vec<crate::db::Device> {
-    devices.into_iter().filter(|d| {
-        let serial = d.current_adb_address.as_deref().filter(|a| !a.trim().is_empty()).unwrap_or(&d.serial);
-        let cooling_down = DEVICE_UNAVAILABLE_UNTIL.lock().map(|m| m.get(serial).map(|t| *t > Instant::now()).unwrap_or(false)).unwrap_or(true);
-        !cooling_down && d.status == "online" && campaign.device_ids.iter().any(|id| {
-            d.esfera_device_id.as_deref() == Some(id.as_str()) || d.serial == *id
-        })
-    }).collect()
+    devices.into_iter().filter(|d| device_ready_for_campaign(d, campaign)).collect()
+}
+
+/// O keepalive roda 20 comandos e religa o agente: nunca em aparelho ocupado nem online em campanha
+/// rodando (sem saber das campanhas, também não). Aparelho offline continua sendo recuperado.
+fn keepalive_allowed(device: &crate::db::Device, running: Option<&[crate::db::Campaign]>, busy: bool) -> bool {
+    if busy {
+        return false;
+    }
+    device.status != "online"
+        || running.is_some_and(|campaigns| !campaigns.iter().any(|c| c.device_ids.iter().any(|id| {
+            device.esfera_device_id.as_deref() == Some(id.as_str()) || device.serial == *id
+        })))
+}
+
+/// Monta o plano de trabalho por aparelho: cada aparelho pronto recebe suas campanhas ordenadas por id.
+fn device_work_plan(campaigns: &[crate::db::Campaign], devices: &[crate::db::Device]) -> Vec<(crate::db::Device, Vec<crate::db::Campaign>)> {
+    let mut seen_devices = std::collections::HashSet::new();
+    let mut seen_phones = std::collections::HashSet::new();
+    let mut plan = Vec::new();
+    for device in devices {
+        if !seen_devices.insert(device.id) {
+            continue;
+        }
+        let mut matched: Vec<crate::db::Campaign> = campaigns
+            .iter()
+            .filter(|c| device_ready_for_campaign(device, c))
+            .cloned()
+            .collect();
+        if matched.is_empty() {
+            continue;
+        }
+        // Duas linhas do cadastro para o mesmo celular nunca digitam juntas.
+        let phone_keys: Vec<String> = [device.esfera_device_id.as_deref().unwrap_or(""), device_serial(device)]
+            .iter().map(|k| k.trim().to_uppercase()).filter(|k| !k.is_empty()).collect();
+        if phone_keys.iter().any(|k| seen_phones.contains(k)) {
+            continue;
+        }
+        seen_phones.extend(phone_keys);
+        matched.sort_by_key(|c| c.id);
+        plan.push((device.clone(), matched));
+    }
+    plan
 }
 
 /// Como terminou o tratamento do erro de um envio que não saiu.
@@ -1481,9 +1632,9 @@ enum Settled {
 
 /// Tira só o aparelho da fila por `seconds` e avisa a tela; a campanha não pausa e o contato
 /// continua pendente, sem contar falha.
-fn bench_device(campaign: &crate::db::Campaign, app_handle: &Option<AppHandle>, serial: &str, seconds: u64, notice: WaitNotice) {
+fn bench_device(db: &Database, campaign: &crate::db::Campaign, app_handle: &Option<AppHandle>, serial: &str, seconds: u64, notice: WaitNotice) {
     mark_device_unavailable(serial, seconds);
-    emit_network_warning(campaign, app_handle, notice);
+    emit_network_warning(db, campaign, app_handle, notice);
 }
 
 /// Erro de um envio que não saiu, pelo que ele pede. Pausa a campanha só quando alguém precisa mudar
@@ -1512,12 +1663,12 @@ fn settle_send_error(db: &Database, campaign: &crate::db::Campaign, app_handle: 
                 let notice = brake_rest_notice(name, rest);
                 db.queue_add_log(campaign.company_id, "warning", "Disparador", &format!("Campanha \"{}\": {} ({}ª vez hoje). {}",
                     campaign.name, notice.status, rest.count, error.trim_start_matches("FREIO:").trim()));
-                bench_device(campaign, app_handle, serial, rest.seconds.min(CHIP_WAIT_RECHECK_SECS), notice);
+                bench_device(db, campaign, app_handle, serial, rest.seconds.min(CHIP_WAIT_RECHECK_SECS), notice);
             }
             // Sem gravar o descanso, o aparelho tenta de novo em 1 min (o freio continua barrando o chip).
             other => {
                 eprintln!("[DISPATCHER] Descanso do freio não gravado para o aparelho {}: {:?}", name, other.map(|r| r.err()));
-                bench_device(campaign, app_handle, serial, DEVICE_TRAVA_RETRY_SECS, device_trava_notice(name, "TRAVA: freio de falhas acionado"));
+                bench_device(db, campaign, app_handle, serial, DEVICE_TRAVA_RETRY_SECS, device_trava_notice(name, "TRAVA: freio de falhas acionado"));
             }
         }
         return Settled::Benched;
@@ -1537,14 +1688,14 @@ fn settle_send_error(db: &Database, campaign: &crate::db::Campaign, app_handle: 
         db.queue_add_log(campaign.company_id, "warning", "Disparador", &format!(
             "Campanha \"{}\": aparelho {} fora da fila; o WhatsApp indica conta restrita ou banida (chip marcado como banido). A campanha segue com os outros aparelhos.",
             campaign.name, name));
-        bench_device(campaign, app_handle, serial, CHIP_WAIT_RECHECK_SECS, chip_out_notice(name, "o WhatsApp indica conta restrita ou banida"));
+        bench_device(db, campaign, app_handle, serial, CHIP_WAIT_RECHECK_SECS, chip_out_notice(name, "o WhatsApp indica conta restrita ou banida"));
         return Settled::Benched;
     }
     match chip.filter(chip_out_of_queue) {
-        Some(c) => bench_device(campaign, app_handle, serial, CHIP_WAIT_RECHECK_SECS, chip_out_notice(name, &chip_block_reason(&c))),
+        Some(c) => bench_device(db, campaign, app_handle, serial, CHIP_WAIT_RECHECK_SECS, chip_out_notice(name, &chip_block_reason(&c))),
         None => {
             let seconds = if error.starts_with(CHIP_CADASTRO) { DEVICE_SETUP_RETRY_SECS } else { DEVICE_TRAVA_RETRY_SECS };
-            bench_device(campaign, app_handle, serial, seconds, device_trava_notice(name, error))
+            bench_device(db, campaign, app_handle, serial, seconds, device_trava_notice(name, error))
         }
     }
     Settled::Benched
@@ -1556,12 +1707,12 @@ fn settle_send_error(db: &Database, campaign: &crate::db::Campaign, app_handle: 
 fn bench_before_send(db: &Database, campaign: &crate::db::Campaign, app_handle: &Option<AppHandle>, serial: &str, device_id: i32, device_name: &str) -> bool {
     let Some(chip) = db.get_chips(device_id).into_iter().next() else { return false; };
     if chip_out_of_queue(&chip) {
-        bench_device(campaign, app_handle, serial, CHIP_WAIT_RECHECK_SECS, chip_out_notice(device_name, &chip_block_reason(&chip)));
+        bench_device(db, campaign, app_handle, serial, CHIP_WAIT_RECHECK_SECS, chip_out_notice(device_name, &chip_block_reason(&chip)));
         return true;
     }
     match db.chip_brake_rest(chip.id) {
         Ok(Some(rest)) => {
-            bench_device(campaign, app_handle, serial, rest.seconds.min(CHIP_WAIT_RECHECK_SECS), brake_rest_notice(device_name, rest));
+            bench_device(db, campaign, app_handle, serial, rest.seconds.min(CHIP_WAIT_RECHECK_SECS), brake_rest_notice(device_name, rest));
             true
         }
         // Erro ao ler segue para o envio: o freio em `reserve_attempt` continua barrando o chip.
@@ -1607,6 +1758,749 @@ fn device_trava_notice(device_name: &str, error: &str) -> WaitNotice {
         "device_unavailable").on_device(device_name)
 }
 
+/// Resultado de tentar atender uma campanha no turno de um aparelho.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchStep {
+    /// Chegou ao envio (enviou ou tentou enviar): grava esta campanha como última e encerra o turno.
+    Attempted,
+    /// Contato resolvido sem usar o aparelho (já enviado, descadastrado, sem WhatsApp, pausa do texto):
+    /// encerra o turno sem consumir a vez da campanha.
+    ResolvedWithoutDevice,
+    /// Sem contato livre nesta campanha: passa para a próxima campanha do aparelho.
+    NoFreeContact,
+    /// Trava do aparelho ou global: encerra o turno sem consumir a vez da campanha.
+    Blocked,
+}
+
+/// Conclui a campanha uma única vez quando não há pendente nem contato reivindicado.
+async fn try_complete_campaign_with(
+    registry: &Arc<Mutex<ClaimRegistry>>,
+    db_arc: &Arc<Database>,
+    app_handle: &Option<AppHandle>,
+    campaign: &crate::db::Campaign,
+) -> bool {
+    let Some(_guard) = begin_campaign_completion(registry, campaign.id) else {
+        return false;
+    };
+    let db = db_arc.clone();
+    let campaign_id = campaign.id;
+    let should_complete = spawn_blocking(move || {
+        let still_running = db
+            .get_running_campaigns()
+            .map(|list| list.iter().any(|c| c.id == campaign_id))
+            .unwrap_or(false);
+        still_running && !db.has_pending_contact(campaign_id)
+    })
+    .await
+    .unwrap_or(false);
+    if !should_complete {
+        return false;
+    }
+    if registry.lock().unwrap_or_else(|e| e.into_inner()).has_claimed_for_campaign(campaign.id) {
+        return false;
+    }
+    let db_done = db_arc.clone();
+    let marked = spawn_blocking(move || db_done.set_campaign_status(campaign_id, "completed").is_ok())
+        .await
+        .unwrap_or(false);
+    if !marked {
+        return false;
+    }
+    cleanup_campaign_contacts(db_arc.clone(), campaign.company_id, campaign.device_ids.clone());
+    if let Some(ref handle) = app_handle {
+        let sent_count = fresh_sent_count(db_arc, campaign, campaign.sent_count);
+        let _ = handle.emit(
+            "campaign-progress",
+            CampaignProgressEvent {
+                sent_count,
+                ..CampaignProgressEvent::of(campaign, "completed", "completed")
+            },
+        );
+    }
+    true
+}
+
+/// Manutenção de campanha running sem nenhum aparelho pronto e sem contato em andamento.
+async fn maintain_campaign_without_device(
+    db_arc: Arc<Database>,
+    app_handle: Option<AppHandle>,
+    campaign: crate::db::Campaign,
+) {
+    let db = db_arc.clone();
+    let cid = campaign.id;
+    let pending = match spawn_blocking(move || db.try_get_pending_contacts(cid, 1)).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(error)) => {
+            eprintln!("[DISPATCHER DB] Falha ao buscar contato da campanha {}: {}", campaign.id, error);
+            sleep(Duration::from_secs(5)).await;
+            return;
+        }
+        Err(error) => {
+            eprintln!("[DISPATCHER DB] Falha na tarefa de busca da campanha {}: {}", campaign.id, error);
+            sleep(Duration::from_secs(5)).await;
+            return;
+        }
+    };
+    if pending.is_empty() {
+        if try_complete_campaign_with(&CONTACT_CLAIMS, &db_arc, &app_handle, &campaign).await {
+            Dispatcher::wake();
+        }
+        return;
+    }
+    if let Some(ref handle) = app_handle {
+        let sent_count = fresh_sent_count(&db_arc, &campaign, campaign.sent_count);
+        let state = LAST_NETWORK_WARNING.lock().ok()
+            .and_then(|m| m.get(&campaign.id).map(|n| n.event(&campaign)))
+            .unwrap_or_else(|| CampaignProgressEvent::of(&campaign, "waiting_device", "device_offline"));
+        let progress = CampaignProgressEvent {
+            sent_count,
+            last_contact_phone: pending[0].phone.clone(),
+            ..state
+        };
+        let _ = handle.emit("campaign-progress", progress);
+    }
+    // O aviso repete no ritmo da campanha, sem encher o console; aparelho que volta entra pelo laço.
+    sleep(Duration::from_secs(campaign.delay_min.max(15) as u64)).await;
+}
+
+/// Trata um contato já reivindicado para `target_device`. A reivindicação vive até o fim do
+/// tratamento (inclusive `record_contact_send_failure` após a pausa).
+async fn dispatch_claimed_contact(
+    db_arc: Arc<Database>,
+    app_handle: Option<AppHandle>,
+    campaign: crate::db::Campaign,
+    target_device: crate::db::Device,
+    next_contact: crate::db::Contact,
+    _claim: ContactClaim,
+) -> DispatchStep {
+    let lookup_started = Instant::now();
+    let phone = next_contact.phone.clone();
+    let phone_check = phone.clone();
+    let db_check = db_arc.clone();
+    let already_sent = match spawn_blocking(move || db_check.try_was_already_sent(&phone_check, campaign.id)).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(error)) => {
+            eprintln!("[DISPATCHER DB] Falha na deduplicação da campanha {}: {}", campaign.id, error);
+            sleep(Duration::from_secs(1)).await;
+            return DispatchStep::Blocked;
+        }
+        Err(error) => {
+            eprintln!("[DISPATCHER DB] Falha na tarefa de deduplicação da campanha {}: {}", campaign.id, error);
+            sleep(Duration::from_secs(1)).await;
+            return DispatchStep::Blocked;
+        }
+    };
+
+    if already_sent {
+        let db2 = db_arc.clone();
+        let cid = next_contact.id;
+        let _ = spawn_blocking(move || db2.update_contact_status(cid, "already_sent")).await;
+        return DispatchStep::ResolvedWithoutDevice;
+    }
+
+    // Descadastro: quem pediu para não receber nunca recebe (política do WhatsApp + LGPD).
+    if db_arc.is_opted_out(campaign.company_id, &phone) {
+        let db2 = db_arc.clone();
+        let cid = next_contact.id;
+        let _ = spawn_blocking(move || db2.update_contact_status(cid, "opt_out")).await;
+        println!("[DISPATCHER] {} está descadastrado; contato pulado.", phone);
+        return DispatchStep::ResolvedWithoutDevice;
+    }
+
+    // Lista "não disparar": número já identificado sem WhatsApp não é tentado de novo.
+    if db_arc.is_no_whatsapp(campaign.company_id, &phone) {
+        let db2 = db_arc.clone();
+        let cid = next_contact.id;
+        let _ = spawn_blocking(move || db2.update_contact_status(cid, "no_whatsapp")).await;
+        println!("[DISPATCHER] {} não tem WhatsApp (lista não disparar); contato pulado.", phone);
+        return DispatchStep::ResolvedWithoutDevice;
+    }
+
+    // Horário de envio: seg-sex 8h-20h, sáb 8h-14h, domingo não (CDC art. 71: descanso e lazer).
+    if !within_send_window() {
+        if let Some(ref handle) = app_handle {
+            let until = send_window_state_at(chrono::Local::now().naive_local()).2
+                .and_then(|t| chrono::TimeZone::from_local_datetime(&chrono::Local, &t).earliest())
+                .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, false));
+            let sent_count = fresh_sent_count(&db_arc, &campaign, campaign.sent_count);
+            let _ = handle.emit("campaign-progress", CampaignProgressEvent {
+                sent_count,
+                until,
+                ..CampaignProgressEvent::of(&campaign, "waiting_window", "window")
+            });
+        }
+        sleep(Duration::from_secs(60)).await;
+        return DispatchStep::Blocked;
+    }
+    let lookup_ms = lookup_started.elapsed().as_millis();
+    let preparation_started = Instant::now();
+
+    // Mantém a mesma variação quando a tentativa volta sem enviar, sem apagar contatos reivindicados por outro aparelho.
+    let fingerprint = campaign_fingerprint(&campaign);
+    let cached = RETRY_MESSAGES.lock().ok().and_then(|mut m| {
+        let reg = CONTACT_CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|&(campaign_id, contact_id), _| {
+            campaign_id != campaign.id || contact_id == next_contact.id || reg.is_contact_claimed(campaign_id, contact_id)
+        });
+        drop(reg);
+        m.get(&(campaign.id, next_contact.id))
+            .filter(|(fp, name, _)| *fp == fingerprint && *name == next_contact.contact_name)
+            .map(|(_, _, text)| text.clone())
+    });
+    // Mensagem: usa a pré-carregada durante a pausa do contato anterior, se houver.
+    let prefetched = if cached.is_none() { PREFETCHED_MESSAGES.lock().ok().and_then(|mut m| m.remove(&(campaign.id, next_contact.id))) } else { None };
+    let message_to_send = if let Some(text) = cached { text } else {
+        let built = match prefetched {
+            // Só vale se a campanha não mudou desde a pré-carga (texto, spintax, IA). Se a IA
+            // ainda está enchendo o banco, espera essa pré-carga em vez de refazer do zero.
+            Some((fp, handle)) if fp == campaign_fingerprint(&campaign) => match handle.await {
+                Ok(m) => {
+                    println!("[DISPATCHER] Mensagem de {} já estava pronta (pré-carregada).", next_contact.phone);
+                    m
+                }
+                Err(_) => build_message(db_arc.clone(), campaign.clone(), next_contact.clone(), app_handle.clone()).await,
+            },
+            Some((_, handle)) => {
+                handle.abort();
+                println!("[DISPATCHER] Campanha editada depois da pré-carga: refazendo a mensagem de {}.", next_contact.phone);
+                build_message(db_arc.clone(), campaign.clone(), next_contact.clone(), app_handle.clone()).await
+            }
+            None => build_message(db_arc.clone(), campaign.clone(), next_contact.clone(), app_handle.clone()).await,
+        };
+        // A IA atrasou e a variação ficou pronta depois: troca o original por ela.
+        let built = upgrade_fallback(&campaign, &next_contact.contact_name, built);
+        // O original não fica guardado para a nova tentativa: ela espera a IA de novo.
+        if !built.fallback {
+            if let Ok(mut m) = RETRY_MESSAGES.lock() {
+                m.insert((campaign.id, next_contact.id), (fingerprint, next_contact.contact_name.clone(), built.text.clone()));
+            }
+        }
+        built.text
+    };
+
+    // Link para contato novo ou mais partes que o teto: pausa, alguém precisa mudar o texto.
+    if pause_for_message(&db_arc, &campaign, &app_handle, &message_to_send) {
+        return DispatchStep::ResolvedWithoutDevice;
+    }
+
+    let preparation_ms = preparation_started.elapsed().as_millis();
+    let send_started = Instant::now();
+    // Regra da empresa: nenhuma mensagem pode citar valores (nem quando a IA falha e volta o original).
+    use rand::Rng;
+    let low = (campaign.delay_min * 1000).max(1000);
+    let high = (campaign.delay_max * 1000).max(low.saturating_mul(2));
+    let base_delay_ms = rand::thread_rng().gen_range(low..=high);
+    let mut ritmo_reduzido = false;
+    let mut reply_warning = false;
+    // Aparelho escolhido nesta tentativa (nome cadastrado), para o motivo de uma pausa.
+    let mut attempt_device: Option<String> = None;
+    // Aparelho que efetivamente enviou, para o gerenciador de rede fechar o lote dele.
+    let mut send_device_id: i32 = 0;
+    let mut send_serial = String::new();
+    let mut reached_send = false;
+    let outcome = if AiEngine::has_money(&message_to_send) {
+        eprintln!("[DISPATCHER] Envio bloqueado para {}: a mensagem cita valores.", phone);
+        SendOutcome::SendFailed("Mensagem cita valores (proibido)".to_string())
+    } else {
+        let serial = device_serial(&target_device).to_string();
+        let device_id = target_device.id;
+        send_device_id = device_id;
+        send_serial = serial.clone();
+        // Gerenciador central de rede: aparelho com rota pausada (vazamento ou pausa
+        // manual) sai desta rodada; os demais aparelhos seguem normalmente.
+        if let Some(reason) = db_arc.network_send_block_reason(device_id) {
+            mark_device_unavailable(&serial, 30);
+            emit_network_warning(&db_arc, &campaign, &app_handle, WaitNotice::new(
+                format!("Rede deste aparelho pausada: {}", reason), "network_paused")
+                .on_device(&target_device.name));
+            sleep(Duration::from_secs(2)).await;
+            return DispatchStep::Blocked;
+        }
+        // Portão pré-lote: antes de começar um lote novo, a rota do aparelho
+        // isolado é verificada de dentro dele (IP público, integridade e
+        // disponibilidade). Sem prova, só este aparelho sai da rodada.
+        {
+            let db_pre = db_arc.clone();
+            let serial_pre = serial.clone();
+            let company_pre = campaign.company_id;
+            let liberado = spawn_blocking(move || {
+                let probe = crate::network_manager::AdbRouteProbe;
+                crate::network_manager::ensure_route_before_batch(&db_pre, device_id, &serial_pre, company_pre, &probe)
+            }).await.unwrap_or(false);
+            if !liberado {
+                let reason = db_arc.network_send_block_reason(device_id)
+                    .unwrap_or_else(|| "rota de saída não pôde ser verificada".to_string());
+                mark_device_unavailable(&serial, 60);
+                emit_network_warning(&db_arc, &campaign, &app_handle, WaitNotice::new(
+                    format!("Rede deste aparelho pausada: {}", reason), "network_paused")
+                    .on_device(&target_device.name));
+                sleep(Duration::from_secs(2)).await;
+                return DispatchStep::Blocked;
+            }
+        }
+        attempt_device = Some(target_device.name.clone());
+        // Atualiza a capacidade de captura antes de avaliar uma amostra antiga.
+        let db_capture = db_arc.clone();
+        let serial_capture = serial.clone();
+        let company_capture = campaign.company_id;
+        if !spawn_blocking(move || import_opt_out_from_device(&db_capture, &serial_capture, company_capture)).await.unwrap_or(false) {
+            eprintln!("[DISPATCHER REDE] Falha ao verificar respostas do aparelho.");
+            sleep(Duration::from_secs(10)).await;
+            return DispatchStep::Blocked;
+        }
+        let chips = db_arc.get_chips(device_id);
+        if chips.len() == 1 {
+            match db_arc.apply_reply_brake(&chips[0], &target_device) {
+                Ok(status) => {
+                    ritmo_reduzido = status.state == "reduzido";
+                    if status.state != "normal" {
+                        reply_warning = true;
+                        let limited = NETWORK_LIMITED_CAMPAIGNS.lock().map(|s| s.contains(&campaign.id)).unwrap_or(true);
+                        if !limited { emit_network_warning(&db_arc, &campaign, &app_handle, WaitNotice::new(status.reason.clone(), reply_notice_kind(&status.state)).on_device(&target_device.name)); }
+                    }
+                    if status.state == "pausado" {
+                        if let Ok(mut unavailable) = DEVICE_UNAVAILABLE_UNTIL.lock() { unavailable.insert(serial.clone(), Instant::now() + std::time::Duration::from_secs(30)); }
+                        sleep(Duration::from_secs(2)).await;
+                        return DispatchStep::Blocked;
+                    }
+                }
+                Err(e) => { eprintln!("[DISPATCHER REDE] {}", e); sleep(Duration::from_secs(10)).await; return DispatchStep::Blocked; }
+            }
+        }
+        // Chip banido ou restrito no cadastro, ou descansando pelo freio de falhas: só este
+        // aparelho sai da fila, sem pegar a vez na rede; a campanha segue com os outros.
+        if bench_before_send(&db_arc, &campaign, &app_handle, &serial, device_id, &target_device.name) {
+            sleep(Duration::from_secs(1)).await;
+            return DispatchStep::Blocked;
+        }
+
+        // Portão dedicado ao aparelho: aparelhos diferentes disparam em paralelo.
+        let device_network_gate = crate::network_manager::gate_for(&db_arc, device_id);
+        let network_guard = match device_network_gate.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                let was_limited = NETWORK_LIMITED_CAMPAIGNS.lock().map(|s| s.contains(&campaign.id)).unwrap_or(true);
+                if !reply_warning && !was_limited {
+                    // O portão é do aparelho: o aviso é dele e não apaga quem está enviando em outro.
+                    emit_network_warning(&db_arc, &campaign, &app_handle, WaitNotice::new("Aguardando vez na rede", "network_turn").on_device(&target_device.name));
+                }
+                device_network_gate.lock().await
+            }
+        };
+        let limit_result = db_arc.network_limit_wait();
+        let wait = limit_result.as_ref().copied().unwrap_or(30);
+        if wait > 0 {
+            if let Ok(mut limited) = NETWORK_LIMITED_CAMPAIGNS.lock() { limited.insert(campaign.id); }
+            drop(network_guard);
+            emit_network_warning(&db_arc, &campaign, &app_handle, if limit_result.is_ok() { network_cap_notice(wait) } else { WaitNotice::new("Não foi possível verificar o teto da rede; tentando novamente.", "network_check") });
+            sleep(Duration::from_secs(wait.min(30))).await;
+            return DispatchStep::Blocked;
+        }
+        if let Ok(mut limited) = NETWORK_LIMITED_CAMPAIGNS.lock() { limited.remove(&campaign.id); }
+        if let Some(chip) = db_arc.get_chips(device_id).first() {
+            let cooldown = db_arc.chip_cooldown_seconds(chip.id);
+            let resting = *cooldown.as_ref().unwrap_or(&30);
+            if resting > 0 {
+                drop(network_guard);
+                mark_device_unavailable(&serial, resting.min(CHIP_WAIT_RECHECK_SECS));
+                // Só avisa descanso de verdade; falha ao ler tenta de novo em 30 s, sem aviso.
+                if cooldown.is_ok() { emit_network_warning(&db_arc, &campaign, &app_handle, chip_rest_notice(&target_device.name, resting)); }
+                sleep(Duration::from_secs(1)).await;
+                return DispatchStep::Blocked;
+            }
+            // Limite do chip por hora ou por dia: o aparelho espera, a campanha não pausa.
+            // Erro ao conferir cai na checagem com o aparelho travado (falha fechada).
+            if let Ok(wait) = db_arc.chip_limit_wait_seconds(chip) {
+                if wait > 0 {
+                    drop(network_guard);
+                    mark_device_unavailable(&serial, wait.min(CHIP_WAIT_RECHECK_SECS));
+                    emit_network_warning(&db_arc, &campaign, &app_handle, chip_limit_notice(&target_device.name, wait));
+                    sleep(Duration::from_secs(1)).await;
+                    return DispatchStep::Blocked;
+                }
+            }
+        }
+        // Aparelho ocupado (ex.: instalando o agente) não segura a rede: o portão já foi
+        // solto e o contato volta para a fila, para outro aparelho ou para depois.
+        let Some((network_guard, device_guard)) = lock_device_after_gate(network_guard, device_id) else {
+            mark_device_unavailable(&serial, DEVICE_BUSY_RETRY_SECS);
+            sleep(Duration::from_secs(1)).await;
+            return DispatchStep::Blocked;
+        };
+        // Espaçamento só no início: os aparelhos trabalham juntos sem começar no mesmo instante.
+        sleep(crate::network_manager::reserve_send_start()).await;
+        let failed_serial = serial.clone();
+        let msg = message_to_send.clone();
+        let phone2 = phone.clone();
+        let contact_name = next_contact.contact_name.clone();
+        let db_last = db_arc.clone();
+        let company_last = campaign.company_id;
+        let campaign_last = campaign.id;
+        let contact_id_for_safety = next_contact.id;
+        // O envio leva minutos (digitação): avisa que começou, para a tela não ficar
+        // mostrando a última espera ("Aguardando aparelho") enquanto a mensagem sai.
+        if let Some(ref handle) = app_handle {
+            let sent_count = fresh_sent_count(&db_arc, &campaign, campaign.sent_count);
+            let _ = handle.emit("campaign-progress", CampaignProgressEvent {
+                sent_count,
+                last_contact_phone: phone.clone(),
+                device_name: Some(target_device.name.clone()),
+                ..CampaignProgressEvent::of(&campaign, "dispatching", "sending")
+            });
+        }
+        reached_send = true;
+        let send_res = spawn_blocking(move || {
+            // As duas travas vivem até o fim do envio, mesmo se a tarefa de cima for cancelada.
+            let _network_guard = network_guard;
+            let _device_guard = device_guard;
+            // Pausada enquanto esperava a vez: nada saiu, não conta tentativa nem falha.
+            if !db_last.get_running_campaigns().map(|l| l.iter().any(|c| c.id == campaign_last)).unwrap_or(false) {
+                return Err("PARADA: campanha não está mais rodando".to_string());
+            }
+            AdbManager::ensure_dispatch_target(&serial).map_err(|e| format!("APARELHO: {}", e))?;
+            // Traz os "SAIR" capturados pelo agente agora, e revalida o descadastro no último instante.
+            if !import_opt_out_from_device(&db_last, &serial, company_last) {
+                return Err("TRAVA: Não foi possível ler ou registrar as respostas do aparelho; verifique a conexão e o banco.".into());
+            }
+            if db_last.is_opted_out(company_last, &phone2) {
+                return Err("Contato descadastrado durante o preparo; envio cancelado".to_string());
+            }
+            let chips = db_last.get_chips(device_id);
+            if chips.len() != 1 {
+                return Err(format!("{} no aparelho para aplicar os limites de envio.", CHIP_CADASTRO));
+            }
+            let chip = &chips[0];
+            // Descanso do chip não é cumprido aqui, com o portão pego: o contato volta depois.
+            let cooldown = db_last.chip_cooldown_seconds(chip.id).map_err(|e| format!("TRAVA: {}", e))?;
+            if cooldown > 0 { return Err(ritmo_error(cooldown)); }
+            // Limite do chip por hora ou por dia: espera do aparelho, nunca pausa da campanha.
+            let limit_wait = db_last.chip_limit_wait_seconds(chip).map_err(|e| format!("TRAVA: {}", e))?;
+            if limit_wait > 0 { return Err(chip_limit_error(limit_wait)); }
+            let parts = AdbManager::split_human_parts(&msg);
+            let (hourly, daily) = db_last.network_limits().map_err(|e| format!("REDE: falha ao verificar limites: {}", e))?;
+            if let Some(reason) = parts_over_network_limit(parts.len(), hourly, daily) { return Err(format!("PARTES: {}", reason)); }
+            // Teto da rede atômico: dois aparelhos não passam juntos pela última vaga.
+            let attempt = {
+                let _cap = crate::network_manager::network_cap_guard();
+                let wait = db_last.network_limit_wait_for(parts.len().max(1) as i64).map_err(|e| format!("REDE: falha ao verificar teto: {}", e))?;
+                if wait > 0 { return Err(format!("REDE: teto da rede atingido para {} partes; aguardando a próxima janela", parts.len())); }
+                let attempt = db_last.reserve_chip_attempt(chip, company_last, campaign_last, &phone2, false)
+                    .map_err(|e| if e.starts_with("Limite do chip atingido") {
+                        chip_limit_error(db_last.chip_limit_wait_seconds(chip).unwrap_or(60).max(1))
+                    } else {
+                        reserve_refusal(e)
+                    })?;
+                if let Err(e) = db_last.reserve_network_extra(attempt, parts.len()) {
+                    let _ = db_last.finish_chip_attempt(attempt, false);
+                    return Err(format!("REDE: falha ao registrar reserva: {}", e));
+                }
+                attempt
+            };
+            let name_ref = if contact_name.trim().is_empty() { None } else { Some(contact_name.as_str()) };
+            println!("[DISPATCHER] Disparando contato '{}' ({}) via navegacao nativa WhatsApp no aparelho {}", contact_name, phone2, serial);
+            // Garante o contato na agenda; espera só o que falta para o WhatsApp indexar.
+            prepare_temp_contact_for_send(&serial, &phone2);
+            let _ = name_ref;
+            // Antes de cada parte: dentro do horário e ainda não descadastrado. A campanha
+            // rodando só conta antes da 1ª parte: pausar não corta a mensagem no meio.
+            let check = check_before_parts(
+                || db_last
+                    .get_running_campaigns()
+                    .map(|l| l.iter().any(|c| c.id == campaign_last))
+                    .unwrap_or(false),
+                || import_opt_out_from_device(&db_last, &serial, company_last)
+                    && within_send_window()
+                    && !db_last.is_opted_out(company_last, &phone2),
+            );
+            let _ = AdbManager::ensure_native_keyboard_restored(&serial);
+            let result = AdbManager::send_whatsapp_parts(&serial, &phone2, &parts, None, &check);
+            record_send_source(&db_last, attempt, &serial);
+            if let Err(ref e) = result {
+                if e.starts_with("CONTA_RESTRITA:") {
+                    let _ = db_last.set_chip_restriction(chip.id, "banido", "9999-12-31 23:59:59");
+                }
+            }
+            if ritmo_reduzido {
+                let seconds = (base_delay_ms as u64 * 2 + 999) / 1000;
+                if let Err(e) = db_last.extend_chip_cooldown(chip.id, seconds) {
+                    let _ = db_last.update_contact_status(contact_id_for_safety, "partial");
+                    return Err(format!("{} ritmo reduzido: {}", REGISTRO_FALHOU, e));
+                }
+            }
+            if let Err(e) = db_last.finish_chip_attempt(attempt, result.is_ok()) {
+                // A mensagem pode ter saído: não deixe este contato elegível para reenvio.
+                let _ = db_last.update_contact_status(contact_id_for_safety, "partial");
+                return Err(format!("{} tentativa; contato enviado para revisão: {}", REGISTRO_FALHOU, e));
+            }
+            result
+        }).await;
+
+        match send_res {
+            Ok(Ok(_)) => {
+                println!("[DISPATCHER] Mensagem enviada com sucesso para {} via navegacao nativa!", phone);
+                SendOutcome::Sent
+            }
+            Ok(Err(e)) => {
+                if e.starts_with("APARELHO:") {
+                    if let Ok(mut unavailable) = DEVICE_UNAVAILABLE_UNTIL.lock() { unavailable.insert(failed_serial, Instant::now() + std::time::Duration::from_secs(60)); }
+                } else if e.starts_with("RITMO:") {
+                    let seconds = ritmo_seconds(&e).unwrap_or(30).max(1);
+                    mark_device_unavailable(&failed_serial, seconds.min(CHIP_WAIT_RECHECK_SECS));
+                    emit_network_warning(&db_arc, &campaign, &app_handle, chip_rest_notice(&target_device.name, seconds));
+                } else if e.starts_with("LIMITE_CHIP:") {
+                    let seconds = chip_limit_seconds(&e).unwrap_or(60).max(1);
+                    mark_device_unavailable(&failed_serial, seconds.min(CHIP_WAIT_RECHECK_SECS));
+                    emit_network_warning(&db_arc, &campaign, &app_handle, chip_limit_notice(&target_device.name, seconds));
+                }
+                eprintln!("[DISPATCHER] Erro no envio para {}: {}", phone, e);
+                SendOutcome::SendFailed(e)
+            }
+            Err(e) => {
+                eprintln!("[DISPATCHER] Falha de execucao no worker para {}: {}", phone, e);
+                SendOutcome::SendFailed(e.to_string())
+            }
+        }
+    };
+    if let SendOutcome::SendFailed(ref error) = outcome {
+        if error.starts_with("PARADA:") {
+            return DispatchStep::Blocked;
+        }
+        // Chip em descanso ou no limite (aviso já emitido): o contato volta para a fila,
+        // sem contar falha e sem pausar a campanha.
+        if error.starts_with("RITMO:") || error.starts_with("LIMITE_CHIP:") {
+            sleep(Duration::from_secs(1)).await;
+            return DispatchStep::Blocked;
+        }
+        if error.starts_with("REDE:") {
+            if let Ok(mut limited) = NETWORK_LIMITED_CAMPAIGNS.lock() { limited.insert(campaign.id); }
+            let reason = error.trim_start_matches("REDE: ");
+            let notice = if reason.starts_with("teto da rede atingido") {
+                let parts = AdbManager::split_human_parts(&message_to_send).len().max(1) as i64;
+                network_cap_notice(db_arc.network_limit_wait_for(parts).unwrap_or(30))
+            } else {
+                WaitNotice::new(reason, "network_check")
+            };
+            emit_network_warning(&db_arc, &campaign, &app_handle, notice);
+            sleep(Duration::from_secs(30)).await;
+            return DispatchStep::Blocked;
+        }
+        if error.starts_with("APARELHO:") {
+            if let Some(ref handle) = app_handle {
+                let sent_count = fresh_sent_count(&db_arc, &campaign, campaign.sent_count);
+                let _ = handle.emit("campaign-progress", CampaignProgressEvent {
+                    sent_count,
+                    device_name: Some(target_device.name.clone()),
+                    ..CampaignProgressEvent::of(&campaign,
+                        format!("Aparelho temporariamente indisponível: {}. Tentando outro aparelho; o contato continua pendente.", error.trim_start_matches("APARELHO: ")),
+                        "device_unavailable")
+                });
+            }
+            return DispatchStep::Blocked;
+        }
+        // Mensagem maior que o teto ou falha ao gravar depois do envio: pausa com o motivo.
+        // Freio de falhas, chip banido ou restrito e trava do aparelho: só ele sai da fila.
+        match settle_send_error(&db_arc, &campaign, &app_handle, &send_serial, send_device_id, attempt_device.as_deref(), error) {
+            Settled::Paused => return DispatchStep::Blocked,
+            Settled::Benched => {
+                sleep(Duration::from_secs(1)).await;
+                return DispatchStep::Blocked;
+            }
+            Settled::Open => {}
+        }
+    }
+    // Envio parcial/incerto: grava "partial" AGORA (antes da pausa), para nunca reenviar.
+    if let SendOutcome::SendFailed(ref e) = outcome {
+        if e.starts_with("PARCIAL:") || e.starts_with("INCERTO:") {
+            let db_partial = db_arc.clone();
+            let contact_id = next_contact.id;
+            let _ = spawn_blocking(move || db_partial.update_contact_status(contact_id, "partial")).await;
+        }
+    }
+    let send_ms = send_started.elapsed().as_millis();
+    if lookup_ms > 500 || preparation_ms > 3000 || send_ms > 8000 {
+        eprintln!(
+            "[DISPATCHER PERF] campanha={} busca={}ms preparo={}ms envio={}ms",
+            campaign.id, lookup_ms, preparation_ms, send_ms
+        );
+    }
+
+    let gaussian_delay_ms = if ritmo_reduzido { base_delay_ms.saturating_mul(2) } else { base_delay_ms };
+    if matches!(outcome, SendOutcome::Sent) {
+        let db3 = db_arc.clone();
+        let phone3 = phone.clone();
+        let cid = campaign.id;
+        let contact_id = next_contact.id;
+        let persisted = spawn_blocking(move || db3.complete_send_now(&phone3, cid, contact_id)).await;
+        if !matches!(persisted, Ok(Ok(()))) {
+            pause_unrecorded_send(&db_arc, &campaign, &app_handle, contact_id, attempt_device.as_deref());
+            return DispatchStep::Attempted;
+        }
+        // Texto exato que saiu, para o relatório de enviados (falha aqui não afeta o envio).
+        if let Err(e) = db_arc.set_sent_message(contact_id, &message_to_send) {
+            eprintln!("[DISPATCHER] Mensagem enviada a {} não foi registrada no relatório: {}", phone, e);
+        }
+        if let Ok(mut m) = RETRY_MESSAGES.lock() { m.remove(&(campaign.id, next_contact.id)); }
+        if let Ok(mut m) = LAST_NETWORK_WARNING.lock() { m.remove(&campaign.id); }
+        if let Some(ref handle) = app_handle {
+            let sent_count = fresh_sent_count(&db_arc, &campaign, campaign.sent_count + 1);
+            let _ = handle.emit("campaign-progress", CampaignProgressEvent {
+                sent_count,
+                last_contact_phone: phone.clone(),
+                delay_used_ms: gaussian_delay_ms,
+                device_name: attempt_device.clone(),
+                ..CampaignProgressEvent::of(&campaign, "running", "sending")
+            });
+        }
+        // Borda de lote do gerenciador de rede: a cada N confirmações o lote fecha,
+        // a rota de saída é verificada de dentro do aparelho e, se não conferir,
+        // só este aparelho pausa. Falha aqui nunca derruba o envio já concluído.
+        if send_device_id > 0 {
+            crate::network_manager::on_confirmed_send(db_arc.clone(), send_device_id, send_serial.clone(), campaign.company_id, app_handle.clone()).await;
+        }
+    }
+
+    // A IA do próximo contato trabalha durante a pausa, não depois dela.
+    prefetch_next_message(db_arc.clone(), campaign.clone(), next_contact.id, app_handle.clone());
+    sleep(Duration::from_millis(gaussian_delay_ms as u64)).await;
+
+    match outcome {
+        SendOutcome::Sent => {}
+        SendOutcome::SendFailed(ref e) if e.starts_with("PARCIAL:") || e.starts_with("INCERTO:") => {
+            // Parte já pode ter chegado: NÃO reenviar (duplicaria). Fica para revisão do operador.
+            let db_partial = db_arc.clone();
+            let contact_id = next_contact.id;
+            let _ = spawn_blocking(move || db_partial.update_contact_status(contact_id, "partial")).await;
+        }
+        SendOutcome::SendFailed(ref e) if e.starts_with("CANCELADO:") => {
+            // Descadastro ou campanha parada antes da 1ª parte: nada foi enviado.
+            if db_arc.is_opted_out(campaign.company_id, &phone) {
+                let db2 = db_arc.clone();
+                let contact_id = next_contact.id;
+                let _ = spawn_blocking(move || db2.update_contact_status(contact_id, "opt_out")).await;
+            }
+        }
+        SendOutcome::SendFailed(ref e) if e.starts_with("SEM_WHATSAPP:") => {
+            // Sem WhatsApp: vai para a lista "não disparar" já na 1ª vez, sem novas tentativas.
+            let db_nowa = db_arc.clone();
+            let company_id = campaign.company_id;
+            let phone_nowa = phone.clone();
+            let reason = format!("aviso do WhatsApp na campanha {}", campaign.id);
+            let _ = spawn_blocking(move || db_nowa.add_no_whatsapp(company_id, &phone_nowa, &reason)).await;
+        }
+        SendOutcome::SendFailed(_) => {
+            let db_failure = db_arc.clone();
+            let campaign_id = campaign.id;
+            let contact_id = next_contact.id;
+            let _ = spawn_blocking(move || db_failure.record_contact_send_failure(campaign_id, contact_id)).await;
+        }
+        SendOutcome::SkippedDuplicate | SendOutcome::NoOnlineDevice => {
+            // não contabiliza como enviado; mantém contato pendente para próxima rodada
+        }
+    }
+
+    if let Some(ref handle) = app_handle {
+        let fallback = campaign.sent_count + if matches!(outcome, SendOutcome::Sent) { 1 } else { 0 };
+        let sent_count = fresh_sent_count(&db_arc, &campaign, fallback);
+        let state = match &outcome {
+            SendOutcome::NoOnlineDevice => LAST_NETWORK_WARNING.lock().ok()
+                .and_then(|m| m.get(&campaign.id).map(|n| n.event(&campaign)))
+                .unwrap_or_else(|| CampaignProgressEvent::of(&campaign, "waiting_device", "device_offline")),
+            SendOutcome::SendFailed(_) => CampaignProgressEvent::of(&campaign, "send_error", "send_error"),
+            _ => CampaignProgressEvent::of(&campaign, "running", "sending"),
+        };
+        let progress = CampaignProgressEvent {
+            sent_count,
+            last_contact_phone: next_contact.phone.clone(),
+            delay_used_ms: gaussian_delay_ms,
+            device_name: attempt_device.clone(),
+            ..state
+        };
+        let _ = handle.emit("campaign-progress", progress);
+    }
+    if reached_send { DispatchStep::Attempted } else { DispatchStep::ResolvedWithoutDevice }
+}
+
+/// Busca e reivindica um contato livre desta campanha para o aparelho; se não houver, tenta concluir.
+async fn attempt_campaign_for_device(
+    db_arc: Arc<Database>,
+    app_handle: Option<AppHandle>,
+    campaign: crate::db::Campaign,
+    device: crate::db::Device,
+    did_work: &mut bool,
+) -> DispatchStep {
+    let db1 = db_arc.clone();
+    let campaign_id = campaign.id;
+    let pending = match spawn_blocking(move || db1.try_get_pending_contacts(campaign_id, 64)).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(error)) => {
+            eprintln!("[DISPATCHER DB] Falha ao buscar contato da campanha {}: {}", campaign.id, error);
+            sleep(Duration::from_secs(1)).await;
+            return DispatchStep::Blocked;
+        }
+        Err(error) => {
+            eprintln!("[DISPATCHER DB] Falha na tarefa de busca da campanha {}: {}", campaign.id, error);
+            sleep(Duration::from_secs(1)).await;
+            return DispatchStep::Blocked;
+        }
+    };
+    if pending.is_empty() {
+        if try_complete_campaign_with(&CONTACT_CLAIMS, &db_arc, &app_handle, &campaign).await {
+            *did_work = true;
+        }
+        return DispatchStep::NoFreeContact;
+    }
+    let Some((contact, claim)) = ClaimRegistry::claim_first_free(&CONTACT_CLAIMS, campaign.company_id, &pending) else {
+        return DispatchStep::NoFreeContact;
+    };
+    dispatch_claimed_contact(db_arc, app_handle, campaign, device, contact, claim).await
+}
+
+/// Turno de um aparelho: percorre suas campanhas na ordem de revezamento até atender um contato ou travar.
+/// Retorna true se fez trabalho ou concluiu campanha (deve acordar o laço sem esperar os 2 s).
+async fn run_device_turn(
+    db_arc: Arc<Database>,
+    app_handle: Option<AppHandle>,
+    device: crate::db::Device,
+    campaigns: Vec<crate::db::Campaign>,
+) -> bool {
+    let last = DEVICE_LAST_CAMPAIGN.lock().ok().and_then(|m| m.get(&device.id).copied());
+    let ids: Vec<i32> = campaigns.iter().map(|c| c.id).collect();
+    let order = rotation_order(&ids, last);
+    let mut by_id: HashMap<i32, crate::db::Campaign> = campaigns.into_iter().map(|c| (c.id, c)).collect();
+    let mut did_work = false;
+
+    for campaign_id in order {
+        let Some(campaign) = by_id.remove(&campaign_id) else { continue; };
+        match attempt_campaign_for_device(db_arc.clone(), app_handle.clone(), campaign, device.clone(), &mut did_work).await {
+            DispatchStep::Attempted => {
+                if let Ok(mut map) = DEVICE_LAST_CAMPAIGN.lock() {
+                    map.insert(device.id, campaign_id);
+                }
+                return true;
+            }
+            DispatchStep::ResolvedWithoutDevice | DispatchStep::Blocked => return true,
+            DispatchStep::NoFreeContact => continue,
+        }
+    }
+    did_work
+}
+
+/// Remove o aparelho do conjunto ativo antes de acordar o laço, evitando perda de wakeup.
+struct DeviceTurnGuard {
+    active: Arc<Mutex<std::collections::HashSet<i32>>>,
+    device_id: i32,
+    should_wake: bool,
+}
+
+impl Drop for DeviceTurnGuard {
+    fn drop(&mut self) {
+        self.active.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.device_id);
+        if self.should_wake {
+            Dispatcher::wake();
+        }
+    }
+}
+
 /// Acorda o worker sem esperar o ciclo de polling (clique em iniciar/retomar campanha).
 static WORKER_WAKE: std::sync::LazyLock<tokio::sync::Notify> = std::sync::LazyLock::new(tokio::sync::Notify::new);
 
@@ -1618,24 +2512,20 @@ impl Dispatcher {
     }
 
     /// Inicia o worker assíncrono do motor de disparos em background com suporte a AppHandle.
-    /// Mantém fluidez por: polling menor, lote limitado e backpressure artificial.
+    /// Um trabalhador por aparelho: aparelhos distintos disparam em paralelo e revezam suas campanhas.
     pub fn start_worker(db_arc: Arc<Database>, app_handle: Option<AppHandle>) {
         tauri::async_runtime::spawn(async move {
             let mut poll_delay = Duration::ZERO;
-            // Uma tarefa por campanha: uma campanha em pausa não segura o início de outra.
             let mut running: HashMap<i32, tokio::task::JoinHandle<()>> = HashMap::new();
-            let mut keyboard_cleanup: Option<tokio::task::JoinHandle<()>> = None;
+            let active_devices: Arc<Mutex<std::collections::HashSet<i32>>> =
+                Arc::new(Mutex::new(std::collections::HashSet::new()));
+            let mut maintenance: HashMap<i32, tokio::task::JoinHandle<()>> = HashMap::new();
             loop {
-                // Ocioso: acorda no clique em iniciar (wake) ou no próximo ciclo de 2 s.
+                // Ocioso: acorda no clique em iniciar (wake), ao fim de um turno ou no ciclo de 2 s.
                 let _ = timeout(poll_delay, WORKER_WAKE.notified()).await;
 
-                if keyboard_cleanup.as_ref().map_or(true, |task| task.is_finished()) {
-                    let keyboard_db = db_arc.clone();
-                    keyboard_cleanup = Some(spawn_blocking(move || restore_unused_campaign_keyboards(&keyboard_db)));
-                }
-
                 let db = db_arc.clone();
-                let active_campaigns = match spawn_blocking(move || db.get_running_campaigns()).await {
+                let mut active_campaigns = match spawn_blocking(move || db.get_running_campaigns()).await {
                     Ok(Ok(v)) => v,
                     _ => continue,
                 };
@@ -1645,570 +2535,76 @@ impl Dispatcher {
                     continue;
                 }
                 poll_delay = Duration::from_secs(2);
+                active_campaigns.sort_by_key(|c| c.id);
 
-                // Cada campanha mantém sua própria cadência. Campanhas diferentes
-                // podem avançar juntas sem somar os intervalos HCP umas às outras.
-                running.retain(|_, h| !h.is_finished());
-                for campaign in active_campaigns {
-                    if running.contains_key(&campaign.id) {
+                let company_ids: Vec<i32> = active_campaigns
+                    .iter()
+                    .map(|c| c.company_id)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let db_devs = db_arc.clone();
+                let all_devices = match spawn_blocking(move || {
+                    let mut devs = Vec::new();
+                    for company_id in company_ids {
+                        devs.extend(db_devs.get_devices(company_id));
+                    }
+                    devs
+                }).await {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+
+                let plan = device_work_plan(&active_campaigns, &all_devices);
+                let campaigns_with_ready: std::collections::HashSet<i32> = plan
+                    .iter()
+                    .flat_map(|(_, cs)| cs.iter().map(|c| c.id))
+                    .collect();
+
+                {
+                    let active = active_devices.lock().unwrap_or_else(|e| e.into_inner());
+                    running.retain(|id, h| !h.is_finished() && active.contains(id));
+                }
+                for (device, dev_campaigns) in plan {
+                    let device_id = device.id;
+                    let inserted = active_devices.lock().unwrap_or_else(|e| e.into_inner()).insert(device_id);
+                    if !inserted {
                         continue;
                     }
-                    let campaign_id = campaign.id;
-                    let db_arc = db_arc.clone();
-                    let app_handle = app_handle.clone();
+                    let db_turn = db_arc.clone();
+                    let app_turn = app_handle.clone();
+                    let active_ref = active_devices.clone();
                     let task = tokio::spawn(async move {
-                    let lookup_started = Instant::now();
-                    let db1 = db_arc.clone();
-                    let next_contact = match spawn_blocking(move || db1.try_get_next_pending_contact(campaign.id)).await {
-                        Ok(Ok(Some(c))) => c,
-                        Ok(Ok(None)) => {
-                            let db_done = db_arc.clone();
-                            let campaign_id = campaign.id;
-                            let _ = spawn_blocking(move || db_done.set_campaign_status(campaign_id, "completed")).await;
-                            cleanup_campaign_contacts(db_arc.clone(), campaign.company_id, campaign.device_ids.clone());
-                            if let Some(ref handle) = app_handle {
-                                let _ = handle.emit("campaign-progress", CampaignProgressEvent::of(&campaign, "completed", "completed"));
-                            }
-                            return;
-                        }
-                        Ok(Err(error)) => {
-                            eprintln!("[DISPATCHER DB] Falha ao buscar contato da campanha {}: {}", campaign.id, error);
-                            return;
-                        }
-                        Err(error) => {
-                            eprintln!("[DISPATCHER DB] Falha na tarefa de busca da campanha {}: {}", campaign.id, error);
-                            return;
-                        }
-                    };
-
-                    let phone = next_contact.phone.clone();
-                    let phone_check = phone.clone();
-                    let db_check = db_arc.clone();
-                    let already_sent = match spawn_blocking(move || db_check.try_was_already_sent(&phone_check, campaign.id)).await {
-                        Ok(Ok(v)) => v,
-                        Ok(Err(error)) => {
-                            eprintln!("[DISPATCHER DB] Falha na deduplicação da campanha {}: {}", campaign.id, error);
-                            return;
-                        }
-                        Err(error) => {
-                            eprintln!("[DISPATCHER DB] Falha na tarefa de deduplicação da campanha {}: {}", campaign.id, error);
-                            return;
-                        }
-                    };
-
-                    if already_sent {
-                        let db2 = db_arc.clone();
-                        let cid = next_contact.id;
-                        let _ = spawn_blocking(move || db2.update_contact_status(cid, "already_sent")).await;
-                        return;
-                    }
-
-                    // Descadastro: quem pediu para não receber nunca recebe (política do WhatsApp + LGPD).
-                    if db_arc.is_opted_out(campaign.company_id, &phone) {
-                        let db2 = db_arc.clone();
-                        let cid = next_contact.id;
-                        let _ = spawn_blocking(move || db2.update_contact_status(cid, "opt_out")).await;
-                        println!("[DISPATCHER] {} está descadastrado; contato pulado.", phone);
-                        return;
-                    }
-
-                    // Lista "não disparar": número já identificado sem WhatsApp não é tentado de novo.
-                    if db_arc.is_no_whatsapp(campaign.company_id, &phone) {
-                        let db2 = db_arc.clone();
-                        let cid = next_contact.id;
-                        let _ = spawn_blocking(move || db2.update_contact_status(cid, "no_whatsapp")).await;
-                        println!("[DISPATCHER] {} não tem WhatsApp (lista não disparar); contato pulado.", phone);
-                        return;
-                    }
-
-                    // Horário de envio: seg-sex 8h-20h, sáb 8h-14h, domingo não (CDC art. 71: descanso e lazer).
-                    if !within_send_window() {
-                        if let Some(ref handle) = app_handle {
-                            let until = send_window_state_at(chrono::Local::now().naive_local()).2
-                                .and_then(|t| chrono::TimeZone::from_local_datetime(&chrono::Local, &t).earliest())
-                                .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, false));
-                            let _ = handle.emit("campaign-progress", CampaignProgressEvent { until, ..CampaignProgressEvent::of(&campaign, "waiting_window", "window") });
-                        }
-                        sleep(Duration::from_secs(60)).await;
-                        return;
-                    }
-                    let lookup_ms = lookup_started.elapsed().as_millis();
-                    let preparation_started = Instant::now();
-
-                    // Mantém a mesma variação quando a tentativa volta sem enviar.
-                    let fingerprint = campaign_fingerprint(&campaign);
-                    let cached = RETRY_MESSAGES.lock().ok().and_then(|mut m| {
-                        m.retain(|(campaign_id, contact_id), _| *campaign_id != campaign.id || *contact_id == next_contact.id);
-                        m.get(&(campaign.id, next_contact.id)).filter(|(fp,name,_)| *fp == fingerprint && *name == next_contact.contact_name).map(|(_,_,text)| text.clone())
+                        let mut guard = DeviceTurnGuard {
+                            active: active_ref,
+                            device_id,
+                            should_wake: false,
+                        };
+                        guard.should_wake = run_device_turn(db_turn, app_turn, device, dev_campaigns).await;
                     });
-                    // Mensagem: usa a pré-carregada durante a pausa do contato anterior, se houver.
-                    let prefetched = if cached.is_none() { PREFETCHED_MESSAGES.lock().ok().and_then(|mut m| m.remove(&(campaign.id, next_contact.id))) } else { None };
-                    let message_to_send = if let Some(text) = cached { text } else {
-                        let built = match prefetched {
-                            // Só vale se a campanha não mudou desde a pré-carga (texto, spintax, IA). Se a IA
-                            // ainda está enchendo o banco, espera essa pré-carga em vez de refazer do zero.
-                            Some((fingerprint, handle)) if fingerprint == campaign_fingerprint(&campaign) => match handle.await {
-                                Ok(m) => {
-                                    println!("[DISPATCHER] Mensagem de {} já estava pronta (pré-carregada).", next_contact.phone);
-                                    m
-                                }
-                                Err(_) => build_message(db_arc.clone(), campaign.clone(), next_contact.clone(), app_handle.clone()).await,
-                            },
-                            Some((_, handle)) => {
-                                handle.abort();
-                                println!("[DISPATCHER] Campanha editada depois da pré-carga: refazendo a mensagem de {}.", next_contact.phone);
-                                build_message(db_arc.clone(), campaign.clone(), next_contact.clone(), app_handle.clone()).await
-                            }
-                            None => build_message(db_arc.clone(), campaign.clone(), next_contact.clone(), app_handle.clone()).await,
-                        };
-                        // A IA atrasou e a variação ficou pronta depois: troca o original por ela.
-                        let built = upgrade_fallback(&campaign, &next_contact.contact_name, built);
-                        // O original não fica guardado para a nova tentativa: ela espera a IA de novo.
-                        if !built.fallback {
-                            if let Ok(mut m) = RETRY_MESSAGES.lock() {
-                                m.insert((campaign.id, next_contact.id), (fingerprint, next_contact.contact_name.clone(), built.text.clone()));
-                            }
-                        }
-                        built.text
-                    };
+                    running.insert(device_id, task);
+                }
 
-                    // Link para contato novo ou mais partes que o teto: pausa, alguém precisa mudar o texto.
-                    if pause_for_message(&db_arc, &campaign, &app_handle, &message_to_send) {
-                        return;
+                // Campanha running sem nenhum aparelho pronto e sem contato em andamento: manutenção dedicada.
+                maintenance.retain(|_, h| !h.is_finished());
+                for campaign in active_campaigns {
+                    if campaigns_with_ready.contains(&campaign.id) || maintenance.contains_key(&campaign.id) {
+                        continue;
                     }
-
-                    let db2 = db_arc.clone();
-                    let active_devices = match spawn_blocking(move || db2.get_devices(campaign.company_id)).await {
-                        Ok(v) => v,
-                        Err(_) => return,
-                    };
-                    let online_devices = devices_ready_for(&campaign, active_devices);
-
-                    let preparation_ms = preparation_started.elapsed().as_millis();
-                    let send_started = Instant::now();
-                    // Regra da empresa: nenhuma mensagem pode citar valores (nem quando a IA falha e volta o original).
-                    use rand::Rng;
-                    let low = (campaign.delay_min * 1000).max(1000);
-                    let high = (campaign.delay_max * 1000).max(low.saturating_mul(2));
-                    let base_delay_ms = rand::thread_rng().gen_range(low..=high);
-                    let mut ritmo_reduzido = false;
-                    let mut reply_warning = false;
-                    // Aparelho escolhido nesta tentativa (nome cadastrado), para o motivo de uma pausa.
-                    let mut attempt_device: Option<String> = None;
-                    // Aparelho que efetivamente enviou, para o gerenciador de rede fechar o lote dele.
-                    let mut send_device_id: i32 = 0;
-                    let mut send_serial = String::new();
-                    let outcome = if AiEngine::has_money(&message_to_send) {
-                        eprintln!("[DISPATCHER] Envio bloqueado para {}: a mensagem cita valores.", phone);
-                        SendOutcome::SendFailed("Mensagem cita valores (proibido)".to_string())
-                    } else if online_devices.is_empty() {
-                        SendOutcome::NoOnlineDevice
-                    } else {
-                        let (serial, device_id, target_device) = {
-                            let mut idx_map = CAMPAIGN_DEVICE_INDEX.lock().unwrap();
-                            let idx = idx_map.entry(campaign.id).or_insert(0);
-                            let target_dev = &online_devices[*idx % online_devices.len()];
-                            *idx = (*idx + 1) % online_devices.len();
-                            (target_dev.current_adb_address.as_ref()
-                                .filter(|a| !a.trim().is_empty())
-                                .cloned()
-                                .unwrap_or_else(|| target_dev.serial.clone()), target_dev.id, target_dev.clone())
-                        };
-                        send_device_id = device_id;
-                        send_serial = serial.clone();
-                        // Gerenciador central de rede: aparelho com rota pausada (vazamento ou pausa
-                        // manual) sai desta rodada; os demais aparelhos seguem normalmente.
-                        if let Some(reason) = db_arc.network_send_block_reason(device_id) {
-                            mark_device_unavailable(&serial, 30);
-                            emit_network_warning(&campaign, &app_handle, WaitNotice::new(
-                                format!("Rede deste aparelho pausada: {}", reason), "network_paused")
-                                .on_device(&target_device.name));
-                            sleep(Duration::from_secs(2)).await;
-                            return;
-                        }
-                        // Portão pré-lote: antes de começar um lote novo, a rota do aparelho
-                        // isolado é verificada de dentro dele (IP público, integridade e
-                        // disponibilidade). Sem prova, só este aparelho sai da rodada.
-                        {
-                            let db_pre = db_arc.clone();
-                            let serial_pre = serial.clone();
-                            let company_pre = campaign.company_id;
-                            let liberado = spawn_blocking(move || {
-                                let probe = crate::network_manager::AdbRouteProbe;
-                                crate::network_manager::ensure_route_before_batch(&db_pre, device_id, &serial_pre, company_pre, &probe)
-                            }).await.unwrap_or(false);
-                            if !liberado {
-                                let reason = db_arc.network_send_block_reason(device_id)
-                                    .unwrap_or_else(|| "rota de saída não pôde ser verificada".to_string());
-                                mark_device_unavailable(&serial, 60);
-                                emit_network_warning(&campaign, &app_handle, WaitNotice::new(
-                                    format!("Rede deste aparelho pausada: {}", reason), "network_paused")
-                                    .on_device(&target_device.name));
-                                sleep(Duration::from_secs(2)).await;
-                                return;
-                            }
-                        }
-                        attempt_device = Some(target_device.name.clone());
-                        // Atualiza a capacidade de captura antes de avaliar uma amostra antiga.
-                        let db_capture = db_arc.clone();
-                        let serial_capture = serial.clone();
-                        let company_capture = campaign.company_id;
-                        if !spawn_blocking(move || import_opt_out_from_device(&db_capture, &serial_capture, company_capture)).await.unwrap_or(false) {
-                            eprintln!("[DISPATCHER REDE] Falha ao verificar respostas do aparelho.");
-                            sleep(Duration::from_secs(10)).await;
-                            return;
-                        }
-                        let chips = db_arc.get_chips(device_id);
-                        if chips.len() == 1 {
-                            match db_arc.apply_reply_brake(&chips[0], &target_device) {
-                                Ok(status) => {
-                                    ritmo_reduzido = status.state == "reduzido";
-                                    if status.state != "normal" {
-                                        reply_warning = true;
-                                        let limited = NETWORK_LIMITED_CAMPAIGNS.lock().map(|s| s.contains(&campaign.id)).unwrap_or(true);
-                                        if !limited { emit_network_warning(&campaign, &app_handle, WaitNotice::new(status.reason.clone(), reply_notice_kind(&status.state)).on_device(&target_device.name)); }
-                                    }
-                                    if status.state == "pausado" {
-                                        if let Ok(mut unavailable) = DEVICE_UNAVAILABLE_UNTIL.lock() { unavailable.insert(serial.clone(), Instant::now() + std::time::Duration::from_secs(30)); }
-                                        sleep(Duration::from_secs(2)).await;
-                                        return;
-                                    }
-                                }
-                                Err(e) => { eprintln!("[DISPATCHER REDE] {}", e); sleep(Duration::from_secs(10)).await; return; }
-                            }
-                        }
-                        // Chip banido ou restrito no cadastro, ou descansando pelo freio de falhas: só este
-                        // aparelho sai da fila, sem pegar a vez na rede; a campanha segue com os outros.
-                        if bench_before_send(&db_arc, &campaign, &app_handle, &serial, device_id, &target_device.name) {
-                            sleep(Duration::from_secs(1)).await;
-                            return;
-                        }
-
-                        // Portão: dedicado ao aparelho com rota isolada verificada; compartilhado
-                        // e conservador para quem está em modo direto (comportamento antigo).
-                        let device_network_gate = crate::network_manager::gate_for(&db_arc, device_id);
-                        let network_guard = match device_network_gate.try_lock() {
-                            Ok(guard) => guard,
-                            Err(_) => {
-                        let was_limited = NETWORK_LIMITED_CAMPAIGNS.lock().map(|s| s.contains(&campaign.id)).unwrap_or(true);
-                        if !reply_warning && !was_limited {
-                            emit_network_warning(&campaign, &app_handle, WaitNotice::new("Aguardando vez na rede", "network_turn"));
-                        }
-                        device_network_gate.lock().await
-                            }
-                        };
-                        let limit_result = db_arc.network_limit_wait();
-                        let wait = limit_result.as_ref().copied().unwrap_or(30);
-                        if wait > 0 {
-                            if let Ok(mut limited) = NETWORK_LIMITED_CAMPAIGNS.lock() { limited.insert(campaign.id); }
-                            drop(network_guard);
-                            emit_network_warning(&campaign, &app_handle, if limit_result.is_ok() { network_cap_notice(wait) } else { WaitNotice::new("Não foi possível verificar o teto da rede; tentando novamente.", "network_check") });
-                            sleep(Duration::from_secs(wait.min(30))).await;
-                            return;
-                        }
-                        if let Ok(mut limited) = NETWORK_LIMITED_CAMPAIGNS.lock() { limited.remove(&campaign.id); }
-                        if let Some(chip) = db_arc.get_chips(device_id).first() {
-                            let cooldown = db_arc.chip_cooldown_seconds(chip.id);
-                            let resting = *cooldown.as_ref().unwrap_or(&30);
-                            if resting > 0 {
-                                drop(network_guard);
-                                mark_device_unavailable(&serial, resting.min(CHIP_WAIT_RECHECK_SECS));
-                                // Só avisa descanso de verdade; falha ao ler tenta de novo em 30 s, sem aviso.
-                                if cooldown.is_ok() { emit_network_warning(&campaign, &app_handle, chip_rest_notice(&target_device.name, resting)); }
-                                sleep(Duration::from_secs(1)).await;
-                                return;
-                            }
-                            // Limite do chip por hora ou por dia: o aparelho espera, a campanha não pausa.
-                            // Erro ao conferir cai na checagem com o aparelho travado (falha fechada).
-                            if let Ok(wait) = db_arc.chip_limit_wait_seconds(chip) {
-                                if wait > 0 {
-                                    drop(network_guard);
-                                    mark_device_unavailable(&serial, wait.min(CHIP_WAIT_RECHECK_SECS));
-                                    emit_network_warning(&campaign, &app_handle, chip_limit_notice(&target_device.name, wait));
-                                    sleep(Duration::from_secs(1)).await;
-                                    return;
-                                }
-                            }
-                        }
-                        // Aparelho ocupado (ex.: instalando o agente) não segura a rede: o portão já foi
-                        // solto e o contato volta para a fila, para outro aparelho ou para depois.
-                        let Some((network_guard, device_guard)) = lock_device_after_gate(network_guard, device_id) else {
-                            mark_device_unavailable(&serial, DEVICE_BUSY_RETRY_SECS);
-                            sleep(Duration::from_secs(1)).await;
-                            return;
-                        };
-                        let interval = rand::thread_rng().gen_range(30..=90);
-                        let elapsed = network_guard.as_ref().map(|(id,t)| (*id, t.elapsed().as_secs()));
-                        let gap = network_gap(elapsed, device_id, interval);
-                        if gap > 0 { sleep(Duration::from_secs(gap)).await; }
-                        let failed_serial = serial.clone();
-                        let msg = message_to_send.clone();
-                        let phone2 = phone.clone();
-                        let contact_name = next_contact.contact_name.clone();
-                        let db_last = db_arc.clone();
-                        let company_last = campaign.company_id;
-                        let campaign_last = campaign.id;
-                        let contact_id_for_safety = next_contact.id;
-                        let network_guard = NetworkSendGuard(network_guard, device_id);
-                        // O envio leva minutos (digitação): avisa que começou, para a tela não ficar
-                        // mostrando a última espera ("Aguardando aparelho") enquanto a mensagem sai.
-                        if let Some(ref handle) = app_handle {
-                            let _ = handle.emit("campaign-progress", CampaignProgressEvent {
-                                last_contact_phone: phone.clone(),
-                                device_name: Some(target_device.name.clone()),
-                                ..CampaignProgressEvent::of(&campaign, "dispatching", "sending")
-                            });
-                        }
-                        let send_res = spawn_blocking(move || {
-                            // As duas travas vivem até o fim do envio, mesmo se a tarefa de cima for cancelada.
-                            let _network_guard = network_guard;
-                            let _device_guard = device_guard;
-                            AdbManager::ensure_dispatch_target(&serial).map_err(|e| format!("APARELHO: {}", e))?;
-                            // Traz os "SAIR" capturados pelo agente agora, e revalida o descadastro no último instante.
-                            if !import_opt_out_from_device(&db_last, &serial, company_last) {
-                                return Err("TRAVA: Não foi possível ler ou registrar as respostas do aparelho; verifique a conexão e o banco.".into());
-                            }
-                            if db_last.is_opted_out(company_last, &phone2) {
-                                return Err("Contato descadastrado durante o preparo; envio cancelado".to_string());
-                            }
-                            let chips = db_last.get_chips(device_id);
-                            if chips.len() != 1 {
-                                return Err(format!("{} no aparelho para aplicar os limites de envio.", CHIP_CADASTRO));
-                            }
-                            let chip = &chips[0];
-                            // Descanso do chip não é cumprido aqui, com o portão pego: o contato volta depois.
-                            let cooldown = db_last.chip_cooldown_seconds(chip.id).map_err(|e| format!("TRAVA: {}", e))?;
-                            if cooldown > 0 { return Err(ritmo_error(cooldown)); }
-                            // Limite do chip por hora ou por dia: espera do aparelho, nunca pausa da campanha.
-                            let limit_wait = db_last.chip_limit_wait_seconds(chip).map_err(|e| format!("TRAVA: {}", e))?;
-                            if limit_wait > 0 { return Err(chip_limit_error(limit_wait)); }
-                            let parts = AdbManager::split_human_parts(&msg);
-                            let (hourly, daily) = db_last.network_limits().map_err(|e| format!("REDE: falha ao verificar limites: {}", e))?;
-                            if let Some(reason) = parts_over_network_limit(parts.len(), hourly, daily) { return Err(format!("PARTES: {}", reason)); }
-                            let wait = db_last.network_limit_wait_for(parts.len().max(1) as i64).map_err(|e| format!("REDE: falha ao verificar teto: {}", e))?;
-                            if wait > 0 { return Err(format!("REDE: teto da rede atingido para {} partes; aguardando a próxima janela", parts.len())); }
-                            let attempt = db_last.reserve_chip_attempt(chip, company_last, campaign_last, &phone2, false)
-                                .map_err(|e| if e.starts_with("Limite do chip atingido") {
-                                    chip_limit_error(db_last.chip_limit_wait_seconds(chip).unwrap_or(60).max(1))
-                                } else {
-                                    reserve_refusal(e)
-                                })?;
-                            if let Err(e) = db_last.reserve_network_extra(attempt, parts.len()) {
-                                let _ = db_last.finish_chip_attempt(attempt, false);
-                                return Err(format!("REDE: falha ao registrar reserva: {}",e));
-                            }
-                            let name_ref = if contact_name.trim().is_empty() { None } else { Some(contact_name.as_str()) };
-                            println!("[DISPATCHER] Disparando contato '{}' ({}) via navegacao nativa WhatsApp no aparelho {}", contact_name, phone2, serial);
-                            // Garante o contato na agenda; espera só o que falta para o WhatsApp indexar.
-                            prepare_temp_contact_for_send(&serial, &phone2);
-                            let _ = name_ref;
-                            // Antes de cada parte: dentro do horário e ainda não descadastrado. A campanha
-                            // rodando só conta antes da 1ª parte: pausar não corta a mensagem no meio.
-                            let check = check_before_parts(
-                                || db_last
-                                    .get_running_campaigns()
-                                    .map(|l| l.iter().any(|c| c.id == campaign_last))
-                                    .unwrap_or(false),
-                                || import_opt_out_from_device(&db_last, &serial, company_last)
-                                    && within_send_window()
-                                    && !db_last.is_opted_out(company_last, &phone2),
-                            );
-                            AdbManager::ensure_campaign_keyboard(&serial, device_id);
-                            let result = AdbManager::send_whatsapp_parts(&serial, &phone2, &parts, None, &check);
-                            record_send_source(&db_last, attempt, &serial);
-                            if let Err(ref e) = result {
-                                if e.starts_with("CONTA_RESTRITA:") {
-                                    let _ = db_last.set_chip_restriction(chip.id, "banido", "9999-12-31 23:59:59");
-                                }
-                            }
-                            if ritmo_reduzido {
-                                let seconds = (base_delay_ms as u64 * 2 + 999) / 1000;
-                                if let Err(e) = db_last.extend_chip_cooldown(chip.id, seconds) {
-                                    let _ = db_last.update_contact_status(contact_id_for_safety, "partial");
-                                    return Err(format!("{} ritmo reduzido: {}", REGISTRO_FALHOU, e));
-                                }
-                            }
-                            if let Err(e) = db_last.finish_chip_attempt(attempt, result.is_ok()) {
-                                // A mensagem pode ter saído: não deixe este contato elegível para reenvio.
-                                let _ = db_last.update_contact_status(contact_id_for_safety, "partial");
-                                return Err(format!("{} tentativa; contato enviado para revisão: {}", REGISTRO_FALHOU, e));
-                            }
-                            result
-                        }).await;
-
-                        match send_res {
-                            Ok(Ok(_)) => {
-                                println!("[DISPATCHER] Mensagem enviada com sucesso para {} via navegacao nativa!", phone);
-                                SendOutcome::Sent
-                            }
-                            Ok(Err(e)) => {
-                                if e.starts_with("APARELHO:") {
-                                    if let Ok(mut unavailable) = DEVICE_UNAVAILABLE_UNTIL.lock() { unavailable.insert(failed_serial, Instant::now() + std::time::Duration::from_secs(60)); }
-                                } else if e.starts_with("RITMO:") {
-                                    let seconds = ritmo_seconds(&e).unwrap_or(30).max(1);
-                                    mark_device_unavailable(&failed_serial, seconds.min(CHIP_WAIT_RECHECK_SECS));
-                                    emit_network_warning(&campaign, &app_handle, chip_rest_notice(&target_device.name, seconds));
-                                } else if e.starts_with("LIMITE_CHIP:") {
-                                    let seconds = chip_limit_seconds(&e).unwrap_or(60).max(1);
-                                    mark_device_unavailable(&failed_serial, seconds.min(CHIP_WAIT_RECHECK_SECS));
-                                    emit_network_warning(&campaign, &app_handle, chip_limit_notice(&target_device.name, seconds));
-                                }
-                                eprintln!("[DISPATCHER] Erro no envio para {}: {}", phone, e);
-                                SendOutcome::SendFailed(e)
-                            }
-                            Err(e) => {
-                                eprintln!("[DISPATCHER] Falha de execucao no worker para {}: {}", phone, e);
-                                SendOutcome::SendFailed(e.to_string())
-                            }
-                        }
-                    };
-                    if let SendOutcome::SendFailed(ref error) = outcome {
-                        // Chip em descanso ou no limite (aviso já emitido): o contato volta para a fila,
-                        // sem contar falha e sem pausar a campanha.
-                        if error.starts_with("RITMO:") || error.starts_with("LIMITE_CHIP:") {
-                            sleep(Duration::from_secs(1)).await;
-                            return;
-                        }
-                        if error.starts_with("REDE:") {
-                            if let Ok(mut limited) = NETWORK_LIMITED_CAMPAIGNS.lock() { limited.insert(campaign.id); }
-                            let reason = error.trim_start_matches("REDE: ");
-                            let notice = if reason.starts_with("teto da rede atingido") {
-                                let parts = AdbManager::split_human_parts(&message_to_send).len().max(1) as i64;
-                                network_cap_notice(db_arc.network_limit_wait_for(parts).unwrap_or(30))
-                            } else {
-                                WaitNotice::new(reason, "network_check")
-                            };
-                            emit_network_warning(&campaign, &app_handle, notice);
-                            sleep(Duration::from_secs(30)).await;
-                            return;
-                        }
-                        if error.starts_with("APARELHO:") {
-                            if let Some(ref handle) = app_handle {
-                                let _ = handle.emit("campaign-progress", CampaignProgressEvent::of(&campaign,
-                                    format!("Aparelho temporariamente indisponível: {}. Tentando outro aparelho; o contato continua pendente.", error.trim_start_matches("APARELHO: ")),
-                                    "device_unavailable"));
-                            }
-                            return;
-                        }
-                        // Mensagem maior que o teto ou falha ao gravar depois do envio: pausa com o motivo.
-                        // Freio de falhas, chip banido ou restrito e trava do aparelho: só ele sai da fila.
-                        match settle_send_error(&db_arc, &campaign, &app_handle, &send_serial, send_device_id, attempt_device.as_deref(), error) {
-                            Settled::Paused => return,
-                            Settled::Benched => {
-                                sleep(Duration::from_secs(1)).await;
-                                return;
-                            }
-                            Settled::Open => {}
-                        }
+                    let has_claimed = CONTACT_CLAIMS
+                        .lock()
+                        .map(|reg| reg.has_claimed_for_campaign(campaign.id))
+                        .unwrap_or(true);
+                    if has_claimed {
+                        continue;
                     }
-                    // Envio parcial/incerto: grava "partial" AGORA (antes da pausa), para nunca reenviar.
-                    if let SendOutcome::SendFailed(ref e) = outcome {
-                        if e.starts_with("PARCIAL:") || e.starts_with("INCERTO:") {
-                            let db_partial = db_arc.clone();
-                            let contact_id = next_contact.id;
-                            let _ = spawn_blocking(move || db_partial.update_contact_status(contact_id, "partial")).await;
-                        }
-                    }
-                    let send_ms = send_started.elapsed().as_millis();
-                    if lookup_ms > 500 || preparation_ms > 3000 || send_ms > 8000 {
-                        eprintln!(
-                            "[DISPATCHER PERF] campanha={} busca={}ms preparo={}ms envio={}ms",
-                            campaign.id, lookup_ms, preparation_ms, send_ms
-                        );
-                    }
-
-                    let gaussian_delay_ms = if ritmo_reduzido { base_delay_ms.saturating_mul(2) } else { base_delay_ms };
-                    if matches!(outcome, SendOutcome::Sent) {
-                        let db3 = db_arc.clone();
-                        let phone3 = phone.clone();
-                        let cid = campaign.id;
-                        let contact_id = next_contact.id;
-                        let persisted = spawn_blocking(move || db3.complete_send_now(&phone3, cid, contact_id)).await;
-                        if !matches!(persisted, Ok(Ok(()))) {
-                            pause_unrecorded_send(&db_arc, &campaign, &app_handle, contact_id, attempt_device.as_deref());
-                            return;
-                        }
-                        // Texto exato que saiu, para o relatório de enviados (falha aqui não afeta o envio).
-                        if let Err(e) = db_arc.set_sent_message(contact_id, &message_to_send) {
-                            eprintln!("[DISPATCHER] Mensagem enviada a {} não foi registrada no relatório: {}", phone, e);
-                        }
-                        if let Ok(mut m) = RETRY_MESSAGES.lock() { m.remove(&(campaign.id,next_contact.id)); }
-                        if let Ok(mut m) = LAST_NETWORK_WARNING.lock() { m.remove(&campaign.id); }
-                        if let Some(ref handle) = app_handle {
-                            let _ = handle.emit("campaign-progress", CampaignProgressEvent {
-                                sent_count: campaign.sent_count + 1, last_contact_phone: phone.clone(), delay_used_ms: gaussian_delay_ms,
-                                ..CampaignProgressEvent::of(&campaign, "running", "sending")
-                            });
-                        }
-                        // Borda de lote do gerenciador de rede: a cada N confirmações o lote fecha,
-                        // a rota de saída é verificada de dentro do aparelho e, se não conferir,
-                        // só este aparelho pausa. Falha aqui nunca derruba o envio já concluído.
-                        if send_device_id > 0 {
-                            crate::network_manager::on_confirmed_send(db_arc.clone(), send_device_id, send_serial.clone(), campaign.company_id, app_handle.clone()).await;
-                        }
-                    }
-
-                    // A IA do próximo contato trabalha durante a pausa, não depois dela.
-                    prefetch_next_message(db_arc.clone(), campaign.clone(), next_contact.id, app_handle.clone());
-                    sleep(Duration::from_millis(gaussian_delay_ms as u64)).await;
-
-                    match outcome {
-                        SendOutcome::Sent => {}
-                        SendOutcome::SendFailed(ref e) if e.starts_with("PARCIAL:") || e.starts_with("INCERTO:") => {
-                            // Parte já pode ter chegado: NÃO reenviar (duplicaria). Fica para revisão do operador.
-                            let db_partial = db_arc.clone();
-                            let contact_id = next_contact.id;
-                            let _ = spawn_blocking(move || db_partial.update_contact_status(contact_id, "partial")).await;
-                        }
-                        SendOutcome::SendFailed(ref e) if e.starts_with("CANCELADO:") => {
-                            // Descadastro ou campanha parada antes da 1ª parte: nada foi enviado.
-                            if db_arc.is_opted_out(campaign.company_id, &phone) {
-                                let db2 = db_arc.clone();
-                                let contact_id = next_contact.id;
-                                let _ = spawn_blocking(move || db2.update_contact_status(contact_id, "opt_out")).await;
-                            }
-                        }
-                        SendOutcome::SendFailed(ref e) if e.starts_with("SEM_WHATSAPP:") => {
-                            // Sem WhatsApp: vai para a lista "não disparar" já na 1ª vez, sem novas tentativas.
-                            let db_nowa = db_arc.clone();
-                            let company_id = campaign.company_id;
-                            let phone_nowa = phone.clone();
-                            let reason = format!("aviso do WhatsApp na campanha {}", campaign.id);
-                            let _ = spawn_blocking(move || db_nowa.add_no_whatsapp(company_id, &phone_nowa, &reason)).await;
-                        }
-                        SendOutcome::SendFailed(_) => {
-                            let db_failure = db_arc.clone();
-                            let campaign_id = campaign.id;
-                            let contact_id = next_contact.id;
-                            let _ = spawn_blocking(move || db_failure.record_contact_send_failure(campaign_id, contact_id)).await;
-                        }
-                        SendOutcome::SkippedDuplicate | SendOutcome::NoOnlineDevice => {
-                            // não contabiliza como enviado; mantém contato pendente para próxima rodada
-                        }
-                    }
-
-                    if let Some(ref handle) = app_handle {
-                        let sent_count = campaign.sent_count
-                            + if matches!(outcome, SendOutcome::Sent) { 1 } else { 0 };
-                        // Sem aparelho livre: repete o último aviso de espera (descanso, limite do chip,
-                        // teto...), com o tipo e o prazo; sem aviso, nenhum aparelho online.
-                        let state = match &outcome {
-                            SendOutcome::NoOnlineDevice => LAST_NETWORK_WARNING.lock().ok()
-                                .and_then(|m| m.get(&campaign.id).map(|n| n.event(&campaign)))
-                                .unwrap_or_else(|| CampaignProgressEvent::of(&campaign, "waiting_device", "device_offline")),
-                            SendOutcome::SendFailed(_) => CampaignProgressEvent::of(&campaign, "send_error", "send_error"),
-                            _ => CampaignProgressEvent::of(&campaign, "running", "sending"),
-                        };
-                        let progress = CampaignProgressEvent {
-                            sent_count,
-                            last_contact_phone: next_contact.phone.clone(),
-                            delay_used_ms: gaussian_delay_ms,
-                            ..state
-                        };
-                        let _ = handle.emit("campaign-progress", progress);
-                    }
+                    let cid = campaign.id;
+                    let db_maint = db_arc.clone();
+                    let app_maint = app_handle.clone();
+                    let task = tokio::spawn(async move {
+                        maintain_campaign_without_device(db_maint, app_maint, campaign).await;
                     });
-                    running.insert(campaign_id, task);
+                    maintenance.insert(cid, task);
                 }
             }
         });
@@ -2233,24 +2629,33 @@ impl Dispatcher {
             if db.network_limit_wait().unwrap_or(30) > 0 { continue; }
             // Portão da rede → aparelho; aparelho ocupado solta o portão e a confirmação fica para a próxima rodada.
             let Some((network_guard, _guard)) = lock_device_after_gate(network_guard, device.id) else { continue; };
-            use rand::Rng;
-            let interval = rand::thread_rng().gen_range(30..=90);
-            let elapsed = network_guard.as_ref().map(|(id,t)| (*id, t.elapsed().as_secs()));
-            let gap = network_gap(elapsed, device.id, interval);
-            if gap > 0 { sleep(Duration::from_secs(gap)).await; }
+            sleep(crate::network_manager::reserve_send_start()).await;
             let current_chips = db.get_chips(device.id);
             if current_chips.len() != 1 || current_chips[0].id != chips[0].id || current_chips[0].status != "livre" || current_chips[0].restricted_until.is_some() { continue; }
             let chip_id = current_chips[0].id;
             let busy = || db.get_running_campaigns().map(|cs| cs.iter().any(|c| c.company_id == company && c.device_ids.iter().any(|id| id == &device.serial || device.esfera_device_id.as_deref() == Some(id.as_str())))).unwrap_or(true);
             if !confirmation_allowed(within_send_window(), busy()) || db.chip_cooldown_seconds(chip_id).unwrap_or(u64::MAX) > 0 { continue; }
-            if !db.claim_confirmation(company, &key).unwrap_or(false) { continue; }
-            let attempt = match db.reserve_chip_attempt(&current_chips[0],company,0,&phone,true) {
-                Ok(id) => id,
-                Err(e) => { let _ = db.finish_confirmation(company,&key,false,&format!("CANCELADO: {}",e)); continue; }
+            let attempt = {
+                let _cap = crate::network_manager::network_cap_guard();
+                if db.network_limit_wait_for(1).unwrap_or(30) > 0 { continue; }
+                if !db.claim_confirmation(company, &key).unwrap_or(false) { continue; }
+                match db.reserve_chip_attempt(&current_chips[0], company, 0, &phone, true) {
+                    Ok(id) => {
+                        if let Err(e) = db.reserve_network_extra(id, 1) {
+                            let _ = db.finish_chip_attempt(id, false);
+                            let _ = db.finish_confirmation(company, &key, false, &format!("CANCELADO: {}", e));
+                            continue;
+                        }
+                        id
+                    }
+                    Err(e) => {
+                        let _ = db.finish_confirmation(company, &key, false, &format!("CANCELADO: {}", e));
+                        continue;
+                    }
+                }
             };
             let db2 = db.clone();
             let device2 = device.clone();
-            let network_guard = NetworkSendGuard(network_guard, device.id);
             let result = spawn_blocking(move || {
                 let _network_guard = network_guard;
                 prepare_temp_contact_for_send(&serial, &phone);
@@ -2259,15 +2664,15 @@ impl Dispatcher {
                 record_send_source(&db2, attempt, &serial);
                 outcome
             }).await;
-            let (sent, error) = match result { Ok(Ok(())) => (true,String::new()), Ok(Err(e)) => (false,e), Err(e) => (false,e.to_string()) };
-            let _ = db.finish_chip_attempt(attempt,sent);
+            let (sent, error) = match result { Ok(Ok(())) => (true, String::new()), Ok(Err(e)) => (false, e), Err(e) => (false, e.to_string()) };
+            let _ = db.finish_chip_attempt(attempt, sent);
             if error.starts_with("CONTA_RESTRITA:") {
                 let _ = db.set_chip_restriction(chip_id, "banido", "9999-12-31 23:59:59");
             }
-            let _ = db.finish_confirmation(company,&key,sent,&error);
+            let _ = db.finish_confirmation(company, &key, sent, &error);
             drop(_guard);
             // Intervalo humano entre confirmações, sem bloquear outras campanhas.
-            let pause = rand::thread_rng().gen_range(30..=90);
+            let pause = { use rand::Rng; rand::thread_rng().gen_range(30..=90) };
             sleep(Duration::from_secs(pause)).await;
         }
     }
@@ -2423,7 +2828,7 @@ impl Dispatcher {
                     AdbManager::auto_discover_lan_devices(&db_discover);
                 });
 
-                let saved_devices = match spawn_blocking(move || db.get_all_devices()).await {
+                let (saved_devices, running_campaigns) = match spawn_blocking(move || (db.get_all_devices(), db.get_running_campaigns().ok())).await {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
@@ -2431,6 +2836,10 @@ impl Dispatcher {
                 let mut keepalive_candidates = Vec::new();
 
                 for dev in saved_devices {
+                    let busy = device_operation_lock_for_id(dev.id).try_lock().is_err();
+                    if !keepalive_allowed(&dev, running_campaigns.as_deref(), busy) {
+                        continue;
+                    }
                     let key = if !dev.serial.is_empty() { dev.serial.clone() } else if !dev.ip.is_empty() { dev.ip.clone() } else { continue; };
 
                     let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
@@ -2481,7 +2890,7 @@ impl Dispatcher {
 }
 
 /// Envio manual (comando do botão) na mesma fila da rede que as campanhas. Ordem fixa: portão da rede
-/// → aparelho. Respeita o intervalo na troca de aparelho e o teto da rede (cada parte conta) e registra
+/// → aparelho. Respeita o espaçamento de início e o teto da rede (cada parte conta) e registra
 /// a tentativa no chip. Horário e descadastro são conferidos de novo com o aparelho travado e antes de
 /// cada parte; o envio é o mesmo das campanhas (WhatsApp aberto no aparelho, digitado tecla a tecla).
 pub async fn send_manual_message(db: Arc<Database>, device: crate::db::Device, serial: String, phone: String, parts: Vec<String>) -> Result<(), String> {
@@ -2501,16 +2910,20 @@ pub async fn send_manual_message(db: Arc<Database>, device: crate::db::Device, s
     if chips.len() != 1 { return Err("Cadastre exatamente um chip no aparelho para aplicar os limites de envio.".into()); }
     let cooldown = db.chip_cooldown_seconds(chips[0].id)?;
     if cooldown > 0 { return Err(format!("O chip deste aparelho está em descanso por mais {} s. Tente depois.", cooldown)); }
-    let interval = { use rand::Rng; rand::thread_rng().gen_range(30..=90) };
-    let elapsed = network_guard.as_ref().map(|(id, t)| (*id, t.elapsed().as_secs()));
-    let gap = network_gap(elapsed, device.id, interval);
-    if gap > 0 { sleep(Duration::from_secs(gap)).await; }
-    let network_guard = NetworkSendGuard(network_guard, device.id);
-    spawn_blocking(move || {
+    sleep(crate::network_manager::reserve_send_start()).await;
+    let db_after = db.clone();
+    let serial_after = serial.clone();
+    let device_id_after = device.id;
+    let company_id_after = device.company_id;
+    let send_result = spawn_blocking(move || {
         let _network_guard = network_guard;
         let _device_guard = device_guard;
         AdbManager::ensure_dispatch_target(&serial).map_err(|e| format!("Aparelho indisponível: {}", e))?;
         let company = device.company_id;
+        let probe = crate::network_manager::AdbRouteProbe;
+        if !crate::network_manager::ensure_route_before_batch(&db, device.id, &serial, company, &probe) {
+            return Err("Envio bloqueado: rota de rede do aparelho pausada ou não verificada.".into());
+        }
         let check = || within_send_window()
             && import_opt_out_from_device(&db, &serial, company)
             && !db.is_opted_out(company, &phone);
@@ -2518,13 +2931,17 @@ pub async fn send_manual_message(db: Arc<Database>, device: crate::db::Device, s
         let chips = db.get_chips(device.id);
         if chips.len() != 1 { return Err("Cadastre exatamente um chip no aparelho para aplicar os limites de envio.".into()); }
         let chip = &chips[0];
-        let wait = db.network_limit_wait_for(parts.len() as i64)?;
-        if wait > 0 { return Err(format!("Teto da rede atingido. Tente novamente em até {} min.", wait.div_ceil(60))); }
-        let attempt = db.reserve_manual_attempt(chip, company, &phone)?;
-        if let Err(e) = db.reserve_network_extra(attempt, parts.len()) {
-            let _ = db.finish_chip_attempt(attempt, false);
-            return Err(format!("Falha ao registrar a tentativa na rede: {}", e));
-        }
+        let attempt = {
+            let _cap = crate::network_manager::network_cap_guard();
+            let wait = db.network_limit_wait_for(parts.len() as i64)?;
+            if wait > 0 { return Err(format!("Teto da rede atingido. Tente novamente em até {} min.", wait.div_ceil(60))); }
+            let attempt = db.reserve_manual_attempt(chip, company, &phone)?;
+            if let Err(e) = db.reserve_network_extra(attempt, parts.len()) {
+                let _ = db.finish_chip_attempt(attempt, false);
+                return Err(format!("Falha ao registrar a tentativa na rede: {}", e));
+            }
+            attempt
+        };
         prepare_temp_contact_for_send(&serial, &phone);
         let result = AdbManager::send_whatsapp_parts(&serial, &phone, &parts, None, &check);
         record_send_source(&db, attempt, &serial);
@@ -2537,7 +2954,11 @@ pub async fn send_manual_message(db: Arc<Database>, device: crate::db::Device, s
             return Err(format!("A mensagem pode ter saído, mas a tentativa não foi registrada: {}", e));
         }
         result
-    }).await.map_err(|e| format!("Falha no envio manual: {}", e))?
+    }).await.map_err(|e| format!("Falha no envio manual: {}", e))?;
+    if send_result.is_ok() {
+        crate::network_manager::on_confirmed_send(db_after, device_id_after, serial_after, company_id_after, None).await;
+    }
+    send_result
 }
 
 
@@ -3100,21 +3521,6 @@ mod agent_install_lock_tests {
 #[cfg(test)]
 mod rede_tests {
     use super::*;
-    #[tokio::test]
-    async fn trava_de_rede_sobrevive_ao_cancelamento_do_chamador() {
-        let guard = NetworkSendGuard(NETWORK_SEND_GATE.lock().await, 7);
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let task = tokio::spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || { let _guard = guard; started_tx.send(()).unwrap(); release_rx.recv().unwrap(); }).await;
-        });
-        tokio::task::yield_now().await;
-        started_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
-        task.abort();
-        assert!(NETWORK_SEND_GATE.try_lock().is_err());
-        release_tx.send(()).unwrap();
-        let _guard = tokio::time::timeout(Duration::from_secs(2), NETWORK_SEND_GATE.lock()).await.unwrap();
-    }
     #[test]
     fn importa_resposta_local_sem_token_e_sem_duplicar() {
         let path = std::env::temp_dir().join(format!("esfera_resposta_local_{}.db", std::process::id()));
@@ -3216,13 +3622,6 @@ mod rede_tests {
         assert!(import_device_opt_out(&db, "usb-troca", 1, &older, "").is_ok());
         assert_eq!(db.wa_identity(device, "com.whatsapp.w4b", 0), Some(("554799200366".to_string(), "notificacao".to_string())));
         assert_eq!(historico_business(&db, device).len(), 2);
-    }
-    #[test]
-    fn intervalo_se_aplica_na_troca_de_aparelho() {
-        assert_eq!(network_gap(Some((1, 8)), 2, 30), 22);
-        assert_eq!(network_gap(Some((1, 31)), 2, 30), 0);
-        assert_eq!(network_gap(Some((1, 8)), 1, 30), 0);
-        assert_eq!(network_gap(None, 1, 30), 0);
     }
     #[test]
     fn resposta_de_numero_estrangeiro_nao_trava_importacao() {
@@ -3648,5 +4047,242 @@ mod retomada_automatica_tests {
         assert_eq!(n.kind, "device_unavailable");
         assert!(n.status.starts_with("Aparelho temporariamente indisponível: Cadastre exatamente um chip"), "{}", n.status);
         assert!(reserve_refusal("Chip restrito ou indisponível. Verifique o aparelho antes de retomar.".into()).starts_with("TRAVA: "));
+    }
+}
+
+#[cfg(test)]
+mod parallel_dispatch_tests {
+    use super::*;
+    use crate::db::{Campaign, Contact, Device};
+
+    fn fake_campaign(id: i32, company_id: i32, device_ids: &[&str]) -> Campaign {
+        Campaign {
+            id,
+            name: format!("Campanha {}", id),
+            greeting: String::new(),
+            message: "Olá".into(),
+            closing: String::new(),
+            delay_min: 1,
+            delay_max: 2,
+            use_spintax: false,
+            use_ai: false,
+            ai_model: String::new(),
+            ai_provider: String::new(),
+            ai_prompt: String::new(),
+            device_ids: device_ids.iter().map(|s| s.to_string()).collect(),
+            return_number: String::new(),
+            status: "running".into(),
+            contacts_count: 1,
+            sent_count: 0,
+            failed_count: 0,
+            company_id,
+            updated_at: String::new(),
+            pause_reason: None,
+        }
+    }
+
+    fn fake_device(id: i32, company_id: i32, serial: &str, esfera_id: Option<&str>, status: &str) -> Device {
+        Device {
+            id,
+            serial: serial.to_string(),
+            name: format!("Aparelho {}", id),
+            brand: String::new(),
+            model: String::new(),
+            ip: String::new(),
+            port: 5555,
+            status: status.to_string(),
+            battery: 100,
+            company_id,
+            device_number: id,
+            sector: String::new(),
+            esfera_device_id: esfera_id.map(str::to_string),
+            current_adb_address: None,
+            last_seen_utc: None,
+            via_tunnel: false,
+        }
+    }
+
+    fn fake_contact(id: i32, campaign_id: i32, phone: &str) -> Contact {
+        Contact {
+            id,
+            campaign_id,
+            contact_name: format!("Contato {}", id),
+            phone: phone.to_string(),
+            status: "pending".into(),
+            sent_at: None,
+        }
+    }
+
+    #[test]
+    fn rotation_order_cobre_ciclo_ultima_removida_um_elemento_e_vazia() {
+        assert_eq!(rotation_order(&[], None), Vec::<i32>::new());
+        assert_eq!(rotation_order(&[], Some(5)), Vec::<i32>::new());
+        assert_eq!(rotation_order(&[7], None), vec![7]);
+        assert_eq!(rotation_order(&[7], Some(7)), vec![7]);
+        assert_eq!(rotation_order(&[1, 2, 3], None), vec![1, 2, 3]);
+        assert_eq!(rotation_order(&[1, 2, 3], Some(1)), vec![2, 3, 1]);
+        assert_eq!(rotation_order(&[1, 2, 3], Some(2)), vec![3, 1, 2]);
+        assert_eq!(rotation_order(&[1, 2, 3], Some(3)), vec![1, 2, 3]);
+        // Última saiu da lista: começa no primeiro id maior que ela, ou no menor se não houver maior.
+        assert_eq!(rotation_order(&[1, 3, 5], Some(2)), vec![3, 5, 1]);
+        assert_eq!(rotation_order(&[1, 3], Some(5)), vec![1, 3]);
+        assert_eq!(rotation_order(&[10, 20], Some(5)), vec![10, 20]);
+    }
+
+    #[test]
+    fn revezamento_alterna_duas_campanhas_e_continua_quando_uma_sai() {
+        let mut last = None;
+        let mut atendidas = Vec::new();
+        for _ in 0..4 {
+            let next = rotation_order(&[10, 20], last)[0];
+            atendidas.push(next);
+            last = Some(next);
+        }
+        assert_eq!(atendidas, vec![10, 20, 10, 20]);
+        // Campanha 10 pausa ou conclui: campanha 20 segue sozinha sem travar.
+        let mut sozinha = Vec::new();
+        for _ in 0..3 {
+            let next = rotation_order(&[20], last)[0];
+            sozinha.push(next);
+            last = Some(next);
+        }
+        assert_eq!(sozinha, vec![20, 20, 20]);
+    }
+
+    #[test]
+    fn device_work_plan_separa_aparelhos_compartilhados_indisponiveis_e_outra_empresa() {
+        let c1 = fake_campaign(2, 1, &["usb-plan-a", "ESF-PLAN-B", "usb-plan-off", "usb-plan-cool"]);
+        let c2 = fake_campaign(1, 1, &["usb-plan-a", "ESF-PLAN-B"]);
+        let c_outra = fake_campaign(3, 2, &["usb-plan-a", "usb-plan-emp2"]);
+
+        let dev_a = fake_device(10, 1, "usb-plan-a", None, "online");
+        let dev_b = fake_device(20, 1, "usb-plan-b-serial", Some("ESF-PLAN-B"), "online");
+        let dev_off = fake_device(30, 1, "usb-plan-off", None, "offline");
+        let dev_cool = fake_device(40, 1, "usb-plan-cool", None, "online");
+        let dev_emp2 = fake_device(50, 2, "usb-plan-emp2", None, "online");
+
+        mark_device_unavailable("usb-plan-cool", 60);
+
+        let plan = device_work_plan(&[c1, c2, c_outra], &[dev_a, dev_b, dev_off, dev_cool, dev_emp2]);
+        let resumo: Vec<(i32, Vec<i32>)> = plan
+            .into_iter()
+            .map(|(d, cs)| (d.id, cs.into_iter().map(|c| c.id).collect()))
+            .collect();
+        assert_eq!(resumo, vec![(10, vec![1, 2]), (20, vec![1, 2]), (50, vec![3])]);
+    }
+
+    #[test]
+    fn duas_linhas_do_mesmo_celular_nao_digitam_juntas() {
+        let campanha = fake_campaign(7, 1, &["usb-dup-a", "usb-dup-b", "ESF-DUP"]);
+        let linha_a = fake_device(70, 1, "usb-dup-a", Some("ESF-DUP"), "online");
+        let linha_b = fake_device(71, 1, "usb-dup-b", Some("esf-dup"), "online");
+        let plano = device_work_plan(&[campanha], &[linha_a, linha_b]);
+        assert_eq!(plano.iter().map(|(d, _)| d.id).collect::<Vec<_>>(), vec![70]);
+    }
+
+    #[test]
+    fn keepalive_nao_mexe_em_aparelho_enviando_ou_em_campanha() {
+        let campanha = fake_campaign(8, 1, &["usb-ka"]);
+        let online = fake_device(80, 1, "usb-ka", None, "online");
+        let fora = fake_device(81, 1, "usb-ka-fora", None, "online");
+        let offline = fake_device(82, 1, "usb-ka", None, "offline");
+        let lista = [campanha];
+        assert!(!keepalive_allowed(&online, Some(&lista), false), "online em campanha rodando");
+        assert!(!keepalive_allowed(&fora, Some(&lista), true), "aparelho ocupado");
+        assert!(!keepalive_allowed(&fora, None, false), "sem saber das campanhas");
+        assert!(keepalive_allowed(&fora, Some(&lista), false), "online fora da campanha");
+        assert!(keepalive_allowed(&offline, Some(&lista), false), "offline continua sendo recuperado");
+    }
+
+    #[test]
+    fn reivindicacao_evita_duplicidade_por_contato_por_telefone_e_libera_no_drop() {
+        let registry = Arc::new(Mutex::new(ClaimRegistry::default()));
+        let c1 = fake_contact(1, 100, "+55 (75) 98805-2539");
+        let c1_mesmo_tel_outra_campanha = fake_contact(2, 200, "7588052539");
+        let c2_outro_tel = fake_contact(3, 100, "5575911112222");
+
+        // Mesmo contato não sai duas vezes.
+        let (picked, claim1) = ClaimRegistry::claim_first_free(&registry, 1, &[c1.clone()]).expect("1ª reivindicação");
+        assert_eq!(picked.id, 1);
+        assert!(ClaimRegistry::claim_first_free(&registry, 1, &[c1.clone()]).is_none());
+
+        // Mesmo telefone em outra campanha da mesma empresa também bloqueia.
+        assert!(ClaimRegistry::claim_first_free(&registry, 1, &[c1_mesmo_tel_outra_campanha.clone()]).is_none());
+
+        // Em outra empresa o telefone é independente.
+        let (_, claim_outra_emp) = ClaimRegistry::claim_first_free(&registry, 2, &[c1_mesmo_tel_outra_campanha.clone()]).expect("outra empresa livre");
+        drop(claim_outra_emp);
+
+        // Outro telefone da mesma campanha é pego normalmente.
+        let (picked2, claim2) = ClaimRegistry::claim_first_free(&registry, 1, &[c1.clone(), c2_outro_tel.clone()]).expect("2º contato livre");
+        assert_eq!(picked2.id, 3);
+        drop(claim2);
+
+        // Ao soltar no Drop (ou panic), o contato e o telefone voltam a ficar livres.
+        drop(claim1);
+        let (_, claim_reclaimed) = ClaimRegistry::claim_first_free(&registry, 1, &[c1_mesmo_tel_outra_campanha.clone()]).expect("livre após drop");
+        drop(claim_reclaimed);
+
+        let reg_panic = registry.clone();
+        let c_panic = c1.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _claim = ClaimRegistry::claim_first_free(&reg_panic, 1, &[c_panic]).expect("reivindica antes do panic");
+            panic!("falha simulada");
+        }));
+        assert!(res.is_err());
+        assert!(ClaimRegistry::claim_first_free(&registry, 1, &[c1]).is_some(), "panic libera a reivindicação");
+    }
+
+    #[test]
+    fn duas_threads_disputando_um_contato_apenas_uma_vence() {
+        let registry = Arc::new(Mutex::new(ClaimRegistry::default()));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let contact = fake_contact(77, 300, "5511988887777");
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let reg = registry.clone();
+                let bar = barrier.clone();
+                let c = contact.clone();
+                std::thread::spawn(move || {
+                    bar.wait();
+                    let won = ClaimRegistry::claim_first_free(&reg, 1, &[c]);
+                    // Mantém a reivindicação até as duas threads terem tentado.
+                    bar.wait();
+                    won.is_some()
+                })
+            })
+            .collect();
+        let wins: usize = handles.into_iter().map(|h| h.join().unwrap()).filter(|&won| won).count();
+        assert_eq!(wins, 1);
+        assert!(ClaimRegistry::claim_first_free(&registry, 1, &[contact]).is_some(), "livre depois do fim das threads");
+    }
+
+    #[tokio::test]
+    async fn conclusao_espera_contato_reivindicado_e_conclui_uma_unica_vez() {
+        let path = std::env::temp_dir().join(format!("esfera_conclusao_claim_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Arc::new(Database::init(path.to_string_lossy().as_ref()).unwrap());
+        db.pooled_conn().unwrap().execute(
+            "INSERT INTO ESF_Campaign(CampaignId,CampaignName,CompanyId,Status,SelectedDevices) VALUES(9201,'Conclusao',1,'running','[]')",
+            [],
+        ).unwrap();
+        let campaign = db.get_running_campaigns().unwrap().into_iter().find(|c| c.id == 9201).unwrap();
+        let registry = Arc::new(Mutex::new(ClaimRegistry::default()));
+
+        // Sem pendentes no banco, mas com contato ainda reivindicado em memória: NÃO pode concluir.
+        let fake_inflight = fake_contact(1, 9201, "5575988052539");
+        let (_, claim) = ClaimRegistry::claim_first_free(&registry, 1, &[fake_inflight]).unwrap();
+        assert!(!try_complete_campaign_with(&registry, &db, &None, &campaign).await);
+        let status: String = db.pooled_conn().unwrap().query_row("SELECT Status FROM ESF_Campaign WHERE CampaignId=9201", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "running");
+
+        // Solta a reivindicação: agora conclui exatamente uma vez.
+        drop(claim);
+        assert!(try_complete_campaign_with(&registry, &db, &None, &campaign).await);
+        let status: String = db.pooled_conn().unwrap().query_row("SELECT Status FROM ESF_Campaign WHERE CampaignId=9201", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "completed");
+        assert!(!try_complete_campaign_with(&registry, &db, &None, &campaign).await, "não conclui nem emite duas vezes");
+
+        let _ = std::fs::remove_file(&path);
     }
 }

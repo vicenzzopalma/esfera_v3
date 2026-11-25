@@ -19,7 +19,7 @@ import type { Device, DeviceStatus, DeviceWithActiveUser, DevicePermissionReques
 import { api, getDetectedReplies, getWaIdentities, type DetectedReply, type WaIdentityRow } from "../tauri";
 
 // Sub-componentes modularizados
-import { DeviceCard, DeviceRow, type AgentUpdateStatus } from "../components/devices/DeviceCard";
+import { DeviceCard, DeviceRow, type AgentUpdateStatus, type DeviceNetworkSummary } from "../components/devices/DeviceCard";
 import { DeviceToolbar, DeviceHeaderActions, type StatusFilter } from "../components/devices/DeviceToolbar";
 import {
   isOnlineStatus,
@@ -916,9 +916,71 @@ function ManagerDevicesView() {
   const showError = !!loadError && devicesList.length === 0 && !loadingDevices;
   const gridCls = "grid grid-cols-[repeat(auto-fill,minmax(16rem,1fr))] gap-3";
 
+  const [networkByDevice, setNetworkByDevice] = useState<Record<number, DeviceNetworkSummary>>({});
+
+  useEffect(() => {
+    let active = true;
+    const loadNet = async () => {
+      try {
+        const list = await api<DeviceNetworkSummary[]>("get_fleet_network_summary");
+        if (!active) return;
+        const next: Record<number, DeviceNetworkSummary> = {};
+        for (const item of list) next[item.deviceId] = item;
+        setNetworkByDevice(next);
+      } catch {
+        /* silencioso */
+      }
+    };
+    loadNet();
+    const timer = window.setInterval(loadNet, 15000);
+    let unlisten: (() => void) | null = null;
+    listen<{
+      deviceId: number;
+      kind: string;
+      observedIp?: string;
+      batchConfirmed?: number;
+      batchTarget?: number;
+      paused?: boolean;
+      message?: string;
+    }>("network-alert", (ev) => {
+      const p = ev.payload;
+      if (!p || !p.deviceId) return;
+      setNetworkByDevice((prev) => {
+        const cur = prev[p.deviceId] || {
+          deviceId: p.deviceId,
+          mode: "gateway",
+          status: "ativo",
+          pauseReason: "",
+          lastEgressIp: "",
+          lastEgressResult: "",
+          batchConfirmed: 0,
+          batchTarget: 5,
+        };
+        return {
+          ...prev,
+          [p.deviceId]: {
+            ...cur,
+            rotating: p.kind === "rotating",
+            status: p.paused ? "pausado_vazamento" : "ativo",
+            pauseReason: p.paused ? p.message || cur.pauseReason : "",
+            lastEgressIp: p.observedIp !== undefined && p.observedIp !== "" ? p.observedIp : cur.lastEgressIp,
+            batchConfirmed: p.batchConfirmed !== undefined ? p.batchConfirmed : cur.batchConfirmed,
+            batchTarget: p.batchTarget !== undefined ? p.batchTarget : cur.batchTarget,
+          },
+        };
+      });
+    }).then((fn) => { unlisten = fn; }).catch(() => {});
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      if (unlisten) unlisten();
+    };
+  }, []);
+
   const itemProps = (device: Device) => ({
     device,
     agentStatus: agentFor(device),
+    networkSummary: device.id > 0 ? networkByDevice[device.id] : undefined,
     activeUserDisplayName: activeUserMap[device.serial]?.activeUserDisplayName,
     pendingRequest: pendingByDevice.get(`${device.id}|${device.serial}`),
     chips: device.id > 0 ? chipsByDevice[device.id] : undefined,

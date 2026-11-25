@@ -45,6 +45,13 @@ pub struct AppConfig {
     pub retorno_credor_equipe: i32,
     /// Modelo do Groq que escreve o histórico externo (chave: a do Groq em Configurações > IA).
     pub retorno_ia_modelo: String,
+    /// Configuração global da farm para o modo Gateway Transparente (herdada por aparelhos sem override).
+    pub gateway_primary_url: String,
+    pub gateway_primary_token: String,
+    pub gateway_fallback_url: String,
+    pub gateway_fallback_token: String,
+    pub gateway_office_ip: String,
+    pub gateway_global_pool: String,
 }
 
 impl Default for AppConfig {
@@ -76,8 +83,45 @@ impl Default for AppConfig {
             retorno_carteiras_equipe: vec!["MARCELA".to_string(), "REGINA".to_string()],
             retorno_credor_equipe: 598,
             retorno_ia_modelo: "qwen/qwen3.8-27b".to_string(),
+            gateway_primary_url: String::new(),
+            gateway_primary_token: String::new(),
+            gateway_fallback_url: String::new(),
+            gateway_fallback_token: String::new(),
+            gateway_office_ip: String::new(),
+            gateway_global_pool: String::new(),
         }
     }
+}
+
+/// Resolve o perfil efetivo de Gateway herdando URL, token, pool global e IP bloqueado do escritório
+/// quando o aparelho não definiu override próprio.
+pub fn effective_gateway_profile(profile: &crate::db::NetworkProfile, cfg: &AppConfig) -> crate::db::NetworkProfile {
+    let mut out = profile.clone();
+    if !out.uses_gateway() {
+        return out;
+    }
+    if out.gateway_url.trim().is_empty() && !cfg.gateway_primary_url.trim().is_empty() {
+        out.gateway_url = cfg.gateway_primary_url.trim().to_string();
+        if out.gateway_token.trim().is_empty() {
+            out.gateway_token = cfg.gateway_primary_token.trim().to_string();
+        }
+    } else if out.gateway_token.trim().is_empty() && !cfg.gateway_primary_token.trim().is_empty() {
+        out.gateway_token = cfg.gateway_primary_token.trim().to_string();
+    }
+    if out.proxy_pool.trim().is_empty() && out.proxy_url.trim().is_empty() && !cfg.gateway_global_pool.trim().is_empty() {
+        out.proxy_pool = cfg.gateway_global_pool.trim().to_string();
+    }
+    let office = cfg.gateway_office_ip.trim();
+    if !office.is_empty() {
+        let mut items = crate::network_manager::parse_list(&out.forbidden_egress_ips);
+        for o in crate::network_manager::parse_list(office) {
+            if !items.iter().any(|x| x == &o) {
+                items.push(o);
+            }
+        }
+        out.forbidden_egress_ips = items.join(", ");
+    }
+    out
 }
 
 fn config_path() -> PathBuf {

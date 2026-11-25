@@ -33,6 +33,19 @@ pub fn client_vps(timeout: Duration) -> Result<reqwest::Client, String> {
     client_vps_com_pem(CERTIFICADO_VPS.as_bytes(), timeout)
 }
 
+pub fn client_vps_blocking(timeout: Duration) -> Result<reqwest::blocking::Client, String> {
+    let cert = reqwest::Certificate::from_pem(CERTIFICADO_VPS.as_bytes())
+        .map_err(|_| "Certificado da VPS invalido".to_string())?;
+    reqwest::blocking::Client::builder()
+        .use_rustls_tls()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(cert)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .map_err(|_| "Falha ao preparar HTTPS da VPS".to_string())
+}
+
 pub fn usa_certificado_vps(endpoint: &str) -> bool {
     reqwest::Url::parse(endpoint).map(|u| u.scheme() == "https" && u.host_str() == Some("187.77.243.224")).unwrap_or(false)
 }

@@ -1,0 +1,42 @@
+#!/usr/sbin/nft -f
+# Regras TPROXY do Esfera v3 para VPS WireGuard (iifname "wg0" EXCLUSIVAMENTE).
+# Garante:
+# 1. ZERO interferência em eth0, Docker, SSH, esfera-hub-standalone ou Ollama.
+# 2. Bypass total de RFC1918 / LAN (ADB Wi-Fi :5555 e Scrcpy NUNCA passam pelo túnel).
+# 3. Captura de TCP/UDP externo apenas dos IPs presentes no conjunto @esfera_devices vindos de wg0.
+# 4. Kill-switch em forward para impedir vazamento direto pelo IP da VPS.
+
+table inet esfera_gateway
+delete table inet esfera_gateway
+
+table inet esfera_gateway {
+    set esfera_devices {
+        type ipv4_addr
+        flags interval
+    }
+
+    chain prerouting {
+        type filter hook prerouting priority mangle; policy accept;
+
+        # Atuar SOMENTE nos pacotes vindos do túnel dos aparelhos (wg0)
+        iifname != "wg0" return
+
+        # Nunca interceptar tráfego local/LAN (ADB Wi-Fi, Scrcpy, DHCP, mDNS)
+        ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 } return
+
+        # Evitar loop de pacotes já marcados pelo sing-box
+        meta mark 0x1 return
+
+        # Redirecionar tráfego externo dos aparelhos isolados para o sing-box TPROXY (:7895)
+        ip saddr @esfera_devices meta l4proto { tcp, udp } tproxy ip to :7895 meta mark set 0x1 accept
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+
+        # Kill-switch apenas para aparelhos vindos de wg0: nunca vazar pela eth0 da VPS
+        iifname != "wg0" return
+        ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } accept
+        ip saddr @esfera_devices drop
+    }
+}

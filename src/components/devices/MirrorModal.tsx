@@ -232,7 +232,7 @@ export function MirrorModal({
 
   const openWhatsApp = async () => {
     try {
-      await api("send_intent_to_display", { serial, url: "https://wa.me/", displayId: 0 });
+      await api("open_whatsapp_app", { serial });
       setTimeout(fetchScreenFrame, 600);
     } catch (err: any) {
       setErrorMsg(errorText(err, "Não foi possível abrir o WhatsApp no aparelho."));

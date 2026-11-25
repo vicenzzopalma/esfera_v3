@@ -1,0 +1,16 @@
+[Unit]
+Description=Esfera v3 Transparent Gateway (sing-box + API de rotas)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/esfera-gateway.env
+WorkingDirectory=/opt/esfera-gateway
+ExecStart=/usr/bin/python3 /opt/esfera-gateway/esfera_gateway.py
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

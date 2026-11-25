@@ -511,6 +511,9 @@ interface NetProfile {
   batchSize: number; status: string; pauseReason: string;
   vpnPackage: string; vpnTunnel: string; lockdown: boolean;
   lastEgressIp: string; lastEgressAt: string; lastEgressResult: string; consecutiveFailures: number;
+  proxyPool: string; currentProxyIndex: number;
+  gatewayUrl: string; gatewayToken: string; deviceLanIp: string;
+  rotateWebhookUrl: string; rotationPolicy: string; forbiddenEgressIps: string;
 }
 interface NetCheck { checkId: number; checkedAt: string; observedIp: string; mode: string; appliedRoute: string; phase: string; result: string; detail: string }
 interface NetStatus {
@@ -523,7 +526,8 @@ interface NetStatus {
 
 const NETWORK_MODES: { id: string; label: string; desc: string }[] = [
   { id: "direto", label: "Direto (fila compartilhada)", desc: "Sem rota própria: o aparelho divide a fila conservadora com os demais e não recebe portão dedicado." },
-  { id: "wireguard", label: "WireGuard always-on (recomendado)", desc: "VPN sempre ativa com bloqueio de conexões fora dela. É o único arranjo que captura todo o tráfego do Android, WhatsApp incluído, e a verificação confirma a rota de dentro do aparelho." },
+  { id: "gateway", label: "Gateway Transparente (ADB Wi-Fi + Dual App)", desc: "Roteia o tráfego externo fora do celular (LAN ou VPS), mantendo ADB Wi-Fi e USB sempre ativos com troca automática de IP a cada lote (padrão: 5 envios)." },
+  { id: "wireguard", label: "WireGuard always-on (VPN no aparelho)", desc: "VPN sempre ativa no Android com bloqueio fora dela. Atenção: lockdown derruba ADB Wi-Fi." },
   { id: "socks5", label: "Proxy SOCKS5/HTTP (alternativa)", desc: "Grava o proxy no sistema, mas o WhatsApp não honra proxy de sistema: isto NÃO controla o tráfego dele. Serve só onde o app respeita o proxy, e aqui nunca é tratado como prova de rota." },
 ];
 
@@ -531,6 +535,7 @@ const PHASE_LABEL: Record<string, string> = {
   pre_lote: "antes do lote",
   fim_lote: "fim do lote",
   manual: "manual",
+  rotacao: "troca de IP",
 };
 
 export function NetworkIsolationSection({ device }: { device: Device }) {
@@ -543,10 +548,43 @@ export function NetworkIsolationSection({ device }: { device: Device }) {
   const [vpnTunnel, setVpnTunnel] = useState("");
   const [lockdown, setLockdown] = useState(true);
   const [batchSize, setBatchSize] = useState(10);
+  const [proxyPool, setProxyPool] = useState("");
+  const [gatewayUrl, setGatewayUrl] = useState("");
+  const [gatewayToken, setGatewayToken] = useState("");
+  const [deviceLanIp, setDeviceLanIp] = useState("");
+  const [rotateWebhookUrl, setRotateWebhookUrl] = useState("");
+  const [rotationPolicy, setRotationPolicy] = useState("manual");
+  const [forbiddenEgressIps, setForbiddenEgressIps] = useState("");
   const [saving, setSaving] = useState(false);
   const [checking, setChecking] = useState(false);
   const [applying, setApplying] = useState(false);
+  const [rotating, setRotating] = useState(false);
+  const [detectingIp, setDetectingIp] = useState(false);
+  const [testingGw, setTestingGw] = useState(false);
+  const [testingPool, setTestingPool] = useState(false);
+  const [poolResults, setPoolResults] = useState<{ index: number; upstreamLabel: string; ok: boolean; egressIp: string; latencyMs: number; forbidden: boolean; error: string }[] | null>(null);
+  const [provisioningWg, setProvisioningWg] = useState(false);
+  const [wgConfig, setWgConfig] = useState<{ peerIp: string; serverEndpoint: string; clientConfig: string } | null>(null);
+  const [showGlobal, setShowGlobal] = useState(false);
+  const [gPrimaryUrl, setGPrimaryUrl] = useState("");
+  const [gPrimaryToken, setGPrimaryToken] = useState("");
+  const [gFallbackUrl, setGFallbackUrl] = useState("");
+  const [gFallbackToken, setGFallbackToken] = useState("");
+  const [gOfficeIp, setGOfficeIp] = useState("");
+  const [gGlobalPool, setGGlobalPool] = useState("");
+  const [savingGlobal, setSavingGlobal] = useState(false);
+  const [detectingOffice, setDetectingOffice] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
+
+  const loadGlobal = useCallback(async () => {
+    try {
+      const g = await api<{ primaryUrl: string; primaryToken: string; fallbackUrl: string; fallbackToken: string; officeIp: string; globalPool: string }>("get_gateway_global_settings");
+      setGPrimaryUrl(g.primaryUrl || ""); setGPrimaryToken(g.primaryToken || "");
+      setGFallbackUrl(g.fallbackUrl || ""); setGFallbackToken(g.fallbackToken || "");
+      setGOfficeIp(g.officeIp || ""); setGGlobalPool(g.globalPool || "");
+    } catch { /* silencioso */ }
+  }, []);
+  useEffect(() => { loadGlobal(); }, [loadGlobal]);
 
   const reload = useCallback(async () => {
     try {
@@ -556,9 +594,22 @@ export function NetworkIsolationSection({ device }: { device: Device }) {
       setMode(p.mode); setProxyUrl(p.proxyUrl); setAllowed(p.allowedEgressIps);
       setVpnPackage(p.vpnPackage || "com.wireguard.android"); setVpnTunnel(p.vpnTunnel);
       setLockdown(p.lockdown); setBatchSize(p.batchSize);
+      setProxyPool(p.proxyPool || ""); setGatewayUrl(p.gatewayUrl || "");
+      setGatewayToken(p.gatewayToken || ""); setDeviceLanIp(p.deviceLanIp || "");
+      setRotateWebhookUrl(p.rotateWebhookUrl || "");
+      setRotationPolicy(p.rotationPolicy || (p.mode === "gateway" ? "on_batch" : "manual"));
+      setForbiddenEgressIps(p.forbiddenEgressIps || "");
     } catch { /* a tela continua com o último estado conhecido */ }
   }, [device.id]);
   useEffect(() => { reload(); }, [reload]);
+
+  const handleModeChange = (nextMode: string) => {
+    setMode(nextMode);
+    if (nextMode === "gateway" && mode !== "gateway") {
+      setBatchSize(5);
+      setRotationPolicy("on_batch");
+    }
+  };
 
   const save = async () => {
     setSaving(true);
@@ -566,6 +617,8 @@ export function NetworkIsolationSection({ device }: { device: Device }) {
       await api<NetProfile>("set_network_profile", {
         deviceId: device.id, mode, proxyUrl, allowedEgressIps: allowed, batchSize,
         vpnPackage, vpnTunnel, lockdown,
+        gatewayUrl, gatewayToken, deviceLanIp, proxyPool, rotateWebhookUrl,
+        rotationPolicy, forbiddenEgressIps,
       });
       setStatus("Perfil salvo. Use \"Aplicar no aparelho\" para ligar a rota e conferir o IP de saída de dentro dele.");
       await reload();
@@ -594,6 +647,94 @@ export function NetworkIsolationSection({ device }: { device: Device }) {
     } finally { setChecking(false); await reload(); }
   };
 
+  const rotateNow = async () => {
+    setRotating(true);
+    try {
+      const r = await api<NetCheck>("rotate_device_egress_now", { deviceId: device.id });
+      setStatus(`IP rotacionado e conferido: IP ${r.observedIp || "—"} — ${r.result}${r.detail ? ` (${r.detail})` : ""}`);
+    } catch (e: any) {
+      setStatus(`Erro: ${errText(e, "Não foi possível trocar o IP agora.")}`);
+    } finally { setRotating(false); await reload(); }
+  };
+
+  const detectLanIp = async () => {
+    setDetectingIp(true);
+    try {
+      const ip = await api<string>("detect_device_lan_ip", { deviceId: device.id });
+      setDeviceLanIp(ip);
+      setStatus(`IP Wi-Fi detectado: ${ip}`);
+    } catch (e: any) {
+      setStatus(`Erro: ${errText(e, "Não foi possível detectar o IP Wi-Fi do aparelho.")}`);
+    } finally { setDetectingIp(false); }
+  };
+
+  const testGateway = async () => {
+    setTestingGw(true);
+    try {
+      const msg = await api<string>("test_gateway_connection", { gatewayUrl, gatewayToken });
+      setStatus(`Gateway conectado: ${msg}`);
+    } catch (e: any) {
+      setStatus(`Erro: ${errText(e, "Falha ao conectar no servidor Gateway.")}`);
+    } finally { setTestingGw(false); }
+  };
+
+  const testPool = async () => {
+    setTestingPool(true);
+    setPoolResults(null);
+    try {
+      const res = await api<NonNullable<typeof poolResults>>("test_device_proxy_pool", {
+        gatewayUrl, gatewayToken, proxyPool, forbiddenIps: forbiddenEgressIps,
+      });
+      setPoolResults(res);
+      const okCount = res.filter((r) => r.ok).length;
+      setStatus(`Pool testado: ${okCount}/${res.length} proxies saudáveis.`);
+    } catch (e: any) {
+      setStatus(`Erro: ${errText(e, "Não foi possível testar o pool de proxies.")}`);
+    } finally { setTestingPool(false); }
+  };
+
+  const provisionWg = async () => {
+    setProvisioningWg(true);
+    try {
+      const res = await api<{ peerIp: string; serverEndpoint: string; clientConfig: string }>("provision_device_wireguard_peer", {
+        deviceId: device.id, gatewayUrl, gatewayToken,
+      });
+      setWgConfig(res);
+      if (res.peerIp) setDeviceLanIp(res.peerIp);
+      setStatus(`Peer WireGuard provisionado: ${res.peerIp} (${res.serverEndpoint}).`);
+    } catch (e: any) {
+      setStatus(`Erro: ${errText(e, "Não foi possível provisionar peer WireGuard na VPS.")}`);
+    } finally { setProvisioningWg(false); }
+  };
+
+  const detectOfficeIp = async () => {
+    setDetectingOffice(true);
+    try {
+      const ip = await api<string>("detect_office_public_ip");
+      setGOfficeIp(ip);
+      if (!forbiddenEgressIps.includes(ip)) {
+        setForbiddenEgressIps(forbiddenEgressIps.trim() ? `${forbiddenEgressIps.trim()}, ${ip}` : ip);
+      }
+      setStatus(`IP público do escritório detectado e adicionado à blocklist: ${ip}`);
+    } catch (e: any) {
+      setStatus(`Erro: ${errText(e, "Não foi possível detectar o IP público do escritório.")}`);
+    } finally { setDetectingOffice(false); }
+  };
+
+  const saveGlobal = async () => {
+    setSavingGlobal(true);
+    try {
+      await api("save_gateway_global_settings", {
+        primaryUrl: gPrimaryUrl, primaryToken: gPrimaryToken,
+        fallbackUrl: gFallbackUrl, fallbackToken: gFallbackToken,
+        officeIp: gOfficeIp, globalPool: gGlobalPool,
+      });
+      setStatus("Padrão global da farm salvo. Aparelhos em modo Gateway sem override herdam automaticamente.");
+    } catch (e: any) {
+      setStatus(`Erro: ${errText(e, "Falha ao salvar padrão global de Gateway.")}`);
+    } finally { setSavingGlobal(false); }
+  };
+
   const setPaused = async (paused: boolean) => {
     try {
       await api(paused ? "pause_device_network" : "resume_device_network", { deviceId: device.id, reason: undefined });
@@ -608,7 +749,7 @@ export function NetworkIsolationSection({ device }: { device: Device }) {
   return (
     <FormSection
       title="Isolamento de rede por aparelho"
-      description="Este aparelho só divide a fila com os demais se estiver em modo direto. Configurar um proxy NÃO prova que o tráfego do WhatsApp passou por ele: a verdade é o IP público lido de dentro do aparelho a cada lote."
+      description="Este aparelho só divide a fila com os demais se estiver em modo direto. No modo Gateway Transparente, o roteamento ocorre fora do celular sem derrubar ADB Wi-Fi nem vazar no Dual App, com troca automática a cada lote."
     >
       <div className="space-y-3">
         <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-secondary/40 px-3 py-2">
@@ -627,10 +768,15 @@ export function NetworkIsolationSection({ device }: { device: Device }) {
             </p>
             {paused && p?.pauseReason && <p className="mt-1 break-words text-[0.75rem] text-red-500">{p.pauseReason}</p>}
           </div>
-          <div className="flex shrink-0 gap-2">
+          <div className="flex shrink-0 flex-wrap gap-2">
             <Button variant="secondary" size="sm" icon={<Radio size={13} />} onClick={checkNow} loading={checking} disabled={!online}>
               Verificar agora
             </Button>
+            {mode === "gateway" && (
+              <Button variant="secondary" size="sm" icon={<RefreshCw size={13} />} onClick={rotateNow} loading={rotating} disabled={!online}>
+                Trocar IP agora e conferir
+              </Button>
+            )}
             {paused ? (
               <Button variant="secondary" size="sm" icon={<ShieldCheck size={13} />} onClick={() => setPaused(false)} disabled={!online}>
                 Retomar
@@ -644,11 +790,140 @@ export function NetworkIsolationSection({ device }: { device: Device }) {
         </div>
 
         <Field label="Modo de rede" htmlFor="cfg-net-mode">
-          <select id="cfg-net-mode" value={mode} onChange={(e) => setMode(e.target.value)} className={inputCls}>
+          <select id="cfg-net-mode" value={mode} onChange={(e) => handleModeChange(e.target.value)} className={inputCls}>
             {NETWORK_MODES.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
           </select>
           {modeInfo && <p className="mt-1 text-[0.75rem] text-secondary">{modeInfo.desc}</p>}
         </Field>
+
+        {mode === "gateway" && (
+          <>
+            <div className="grid grid-cols-2 gap-3">
+              <Field label="URL do Gateway (LAN ou VPS)" htmlFor="cfg-net-gwurl">
+                <input id="cfg-net-gwurl" type="text" value={gatewayUrl} onChange={(e) => setGatewayUrl(e.target.value)} placeholder="http://192.168.1.181:8787 ou https://187.77.243.224:8787" className={`${inputCls} font-mono`} />
+              </Field>
+              <Field label="Token do Gateway" htmlFor="cfg-net-gwtoken">
+                <input id="cfg-net-gwtoken" type="password" value={gatewayToken} onChange={(e) => setGatewayToken(e.target.value)} placeholder="X-Gateway-Token" className={`${inputCls} font-mono`} />
+              </Field>
+            </div>
+            <div className="flex flex-wrap items-end gap-2">
+              <div className="min-w-[200px] flex-1">
+                <Field label="IP LAN / Peer do aparelho (vazio = detectar automático)" htmlFor="cfg-net-lanip">
+                  <input id="cfg-net-lanip" type="text" value={deviceLanIp} onChange={(e) => setDeviceLanIp(e.target.value)} placeholder="192.168.1.105 ou 10.8.0.2" className={`${inputCls} font-mono`} />
+                </Field>
+              </div>
+              <Button variant="secondary" size="sm" icon={<Search size={13} />} onClick={detectLanIp} loading={detectingIp} disabled={!online}>
+                Detectar IP Wi-Fi
+              </Button>
+              <Button variant="secondary" size="sm" icon={<ShieldCheck size={13} />} onClick={testGateway} loading={testingGw} disabled={!gatewayUrl.trim()}>
+                Testar Gateway
+              </Button>
+            </div>
+            <Field label="Pool de proxies SOCKS5/HTTP (1 por linha)" htmlFor="cfg-net-pool">
+              <textarea id="cfg-net-pool" rows={3} value={proxyPool} onChange={(e) => setProxyPool(e.target.value)} placeholder={"socks5://usuario:senha@host1:1080\nsocks5://usuario:senha@host2:1080"} className={`${inputCls} font-mono`} />
+            </Field>
+            <div className="grid grid-cols-2 gap-3">
+              <Field label="Webhook de rotação 4G (opcional)" htmlFor="cfg-net-webhook">
+                <input id="cfg-net-webhook" type="text" value={rotateWebhookUrl} onChange={(e) => setRotateWebhookUrl(e.target.value)} placeholder="https://proxy-4g.local/rotate/porta1" className={`${inputCls} font-mono`} />
+              </Field>
+              <Field label="Política de troca de IP" htmlFor="cfg-net-rotpolicy">
+                <select id="cfg-net-rotpolicy" value={rotationPolicy} onChange={(e) => setRotationPolicy(e.target.value)} className={inputCls}>
+                  <option value="on_batch">Automática a cada lote (padrão: 5 envios)</option>
+                  <option value="manual">Somente manual (botão Trocar IP)</option>
+                </select>
+              </Field>
+            </div>
+            <Field label="IPs bloqueados / IP do escritório (anti-vazamento)" htmlFor="cfg-net-forbidden">
+              <div className="flex gap-2">
+                <input id="cfg-net-forbidden" type="text" value={forbiddenEgressIps} onChange={(e) => setForbiddenEgressIps(e.target.value)} placeholder="177.10.20.30" className={`${inputCls} flex-1 font-mono`} />
+                <Button variant="secondary" size="sm" onClick={detectOfficeIp} loading={detectingOffice}>
+                  Detectar IP escritório
+                </Button>
+              </div>
+            </Field>
+
+            <div className="flex flex-wrap gap-2">
+              <Button variant="secondary" size="sm" icon={<Radio size={13} />} onClick={testPool} loading={testingPool}>
+                Testar Pool (IP + Latência)
+              </Button>
+              <Button variant="secondary" size="sm" icon={<ShieldCheck size={13} />} onClick={provisionWg} loading={provisioningWg}>
+                Gerar WireGuard (.conf) na VPS
+              </Button>
+              <Button variant="secondary" size="sm" icon={<Sliders size={13} />} onClick={() => setShowGlobal((v) => !v)}>
+                {showGlobal ? "Ocultar padrão global da farm" : "Padrão global da farm (LAN + VPS)"}
+              </Button>
+            </div>
+
+            {poolResults && poolResults.length > 0 && (
+              <div className="max-h-36 overflow-y-auto rounded-lg border border-border">
+                <table className="w-full text-[0.72rem] text-secondary">
+                  <thead className="sticky top-0 bg-secondary/20 text-left">
+                    <tr><th className="px-2 py-1">#</th><th className="px-2 py-1">Proxy</th><th className="px-2 py-1">IP real</th><th className="px-2 py-1">Latência</th><th className="px-2 py-1">Status</th></tr>
+                  </thead>
+                  <tbody>
+                    {poolResults.map((r) => (
+                      <tr key={r.index} className="border-t border-border/50">
+                        <td className="px-2 py-1">{r.index + 1}</td>
+                        <td className="px-2 py-1 font-mono">{r.upstreamLabel}</td>
+                        <td className="px-2 py-1 font-mono">{r.egressIp || "—"}</td>
+                        <td className="px-2 py-1">{r.latencyMs ? `${r.latencyMs}ms` : "—"}</td>
+                        <td className={`px-2 py-1 ${r.ok ? "text-emerald-500" : "text-red-500"}`} title={r.error}>
+                          {r.ok ? "OK" : r.forbidden ? "Bloqueado" : "Falha"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {wgConfig && (
+              <div className="space-y-2 rounded-lg border border-border bg-secondary/30 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[0.75rem] font-medium text-primary">
+                    WireGuard pronto (LAN/ADB Wi-Fi excluídos) · Peer {wgConfig.peerIp}
+                  </span>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<Copy size={12} />}
+                    onClick={() => { navigator.clipboard.writeText(wgConfig.clientConfig).catch(() => {}); setStatus("Configuração WireGuard copiada."); }}
+                  >
+                    Copiar .conf
+                  </Button>
+                </div>
+                <pre className="max-h-36 overflow-auto rounded bg-black/20 p-2 font-mono text-[0.6875rem] text-secondary">{wgConfig.clientConfig}</pre>
+              </div>
+            )}
+
+            {showGlobal && (
+              <div className="space-y-2.5 rounded-lg border border-border bg-secondary/20 p-3">
+                <p className="text-[0.75rem] font-medium text-primary">Padrão global da farm (herdado quando o aparelho não define override)</p>
+                <div className="grid grid-cols-2 gap-2">
+                  <Field label="Gateway Primário" htmlFor="cfg-gw-gprim">
+                    <input id="cfg-gw-gprim" type="text" value={gPrimaryUrl} onChange={(e) => setGPrimaryUrl(e.target.value)} placeholder="https://187.77.243.224:8787" className={`${inputCls} font-mono`} />
+                  </Field>
+                  <Field label="Token Primário" htmlFor="cfg-gw-gprimtok">
+                    <input id="cfg-gw-gprimtok" type="password" value={gPrimaryToken} onChange={(e) => setGPrimaryToken(e.target.value)} className={`${inputCls} font-mono`} />
+                  </Field>
+                  <Field label="Gateway Reserva (failover)" htmlFor="cfg-gw-gfb">
+                    <input id="cfg-gw-gfb" type="text" value={gFallbackUrl} onChange={(e) => setGFallbackUrl(e.target.value)} placeholder="http://192.168.1.181:8787" className={`${inputCls} font-mono`} />
+                  </Field>
+                  <Field label="Token Reserva" htmlFor="cfg-gw-gfbtok">
+                    <input id="cfg-gw-gfbtok" type="password" value={gFallbackToken} onChange={(e) => setGFallbackToken(e.target.value)} className={`${inputCls} font-mono`} />
+                  </Field>
+                </div>
+                <Field label="IP do escritório (bloqueado para toda a farm)" htmlFor="cfg-gw-goffice">
+                  <input id="cfg-gw-goffice" type="text" value={gOfficeIp} onChange={(e) => setGOfficeIp(e.target.value)} placeholder="177.10.20.30" className={`${inputCls} font-mono`} />
+                </Field>
+                <Field label="Pool global de proxies (1 por linha; anti-colisão automático)" htmlFor="cfg-gw-gpool">
+                  <textarea id="cfg-gw-gpool" rows={2} value={gGlobalPool} onChange={(e) => setGGlobalPool(e.target.value)} className={`${inputCls} font-mono`} />
+                </Field>
+                <Button variant="secondary" size="sm" onClick={saveGlobal} loading={savingGlobal}>Salvar padrão global</Button>
+              </div>
+            )}
+          </>
+        )}
 
         {mode === "wireguard" && (
           <>
@@ -745,7 +1020,7 @@ export function NetworkIsolationSection({ device }: { device: Device }) {
             </Button>
           )}
         </div>
-        <StatusNote text={status} busy={saving || checking || applying} />
+        <StatusNote text={status} busy={saving || checking || applying || rotating || detectingIp || testingGw} />
       </div>
     </FormSection>
   );

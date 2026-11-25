@@ -2015,7 +2015,7 @@ export interface PaceEstimate {
   finish: Date | null;
 }
 
-// Ritmo real de UMA campanha: um contato por vez (o motor não envia em paralelo por aparelhos), com a
+// Ritmo real de UMA campanha: os aparelhos selecionados enviam em paralelo, cada um com a
 // pausa sorteada entre o mínimo e max(máximo, 2× mínimo), o teto da rede contado por parte e o limite dos chips.
 export function estimatePace(o: {
   pending: number;
@@ -2030,10 +2030,13 @@ export function estimatePace(o: {
   if (!(o.delayMin > 0) || !(o.delayMax > 0)) return null;
   const low = Math.max(1, o.delayMin);
   const high = Math.max(o.delayMax, low * 2);
-  // + ~20 s por contato para preparar e digitar tecla a tecla (estimativa).
-  const cycle = o.observedCycleSec && o.observedCycleSec > 0 ? o.observedCycleSec : (low + high) / 2 + 20;
+  // + ~20 s por contato para preparar e digitar tecla a tecla (estimativa por aparelho).
+  const deviceCount = Math.max(1, o.devices);
   const parts = Math.max(1, o.parts);
-  const byInterval = 3600 / cycle;
+  const byInterval =
+    o.observedCycleSec && o.observedCycleSec > 0
+      ? 3600 / o.observedCycleSec
+      : (3600 / ((low + high) / 2 + 20)) * deviceCount;
   const byCap = o.limits ? o.limits.hourly / parts : Infinity;
   const byChips = o.devices > 0 ? CHIP_HOURLY * o.devices : Infinity;
   const perHour = Math.max(0.1, Math.min(byInterval, byCap, byChips));
@@ -2165,8 +2168,8 @@ function DelayFields({
           <Clock size={15} className="mt-0.5 shrink-0 text-tertiary" />
           <div className="space-y-1">
             <p>
-              Cada contato sai entre <strong className="text-primary">{min}s</strong> e <strong className="text-primary">{high}s</strong> depois do anterior,
-              em intervalos aleatórios{high !== max ? ` (o motor usa no mínimo o dobro do mínimo como máximo)` : ""}, um contato por vez.
+              Em cada aparelho, cada contato sai entre <strong className="text-primary">{min}s</strong> e <strong className="text-primary">{high}s</strong> depois do anterior,
+              em intervalos aleatórios{high !== max ? ` (o motor usa no mínimo o dobro do mínimo como máximo)` : ""}, com os aparelhos enviando ao mesmo tempo.
             </p>
             {pace && (
               <p>
@@ -2425,6 +2428,8 @@ export interface ProgressPayload {
   last_contact_phone?: string;
   delay_used_ms?: number;
   status: string;
+  kind?: string | null;
+  until?: string | null;
   device_name?: string | null;
 }
 
@@ -2436,10 +2441,12 @@ export type LiveKind =
   | "network_turn"
   | "network_cap"
   | "network_check"
+  | "network_paused"
   | "parts_over"
   | "device_wait"
   | "device_unavailable"
   | "chip_rest"
+  | "chip_limit"
   | "reply_reduced"
   | "reply_paused"
   | "reply_unavailable"
@@ -2456,10 +2463,11 @@ export interface LiveState {
   text: string;
   tone: LiveTone;
   at: number;
+  deviceName?: string;
+  until?: string;
 }
 
-// Estado principal de uma campanha em andamento: vale o último que chegou. O motor avisa a espera só quando
-// ela muda (não repete a cada ciclo) e um envio feito encerra a espera, então o último evento é o atual.
+// Estado principal de uma campanha em andamento (global ou por aparelho).
 const LIVE_MAIN: LiveKind[] = [
   "sending",
   "send_error",
@@ -2467,13 +2475,16 @@ const LIVE_MAIN: LiveKind[] = [
   "network_turn",
   "network_cap",
   "network_check",
+  "network_paused",
   "parts_over",
   "device_wait",
   "device_unavailable",
   "chip_rest",
+  "chip_limit",
 ];
 // Avisos de aparelho/chip que valem junto com o estado principal (a campanha segue pelos outros aparelhos).
 const LIVE_NOTES: LiveKind[] = ["reply_paused", "reply_reduced", "reply_unavailable", "ai_warning"];
+const REPLY_NOTE_KINDS: LiveKind[] = ["reply_paused", "reply_reduced", "reply_unavailable"];
 // Validade de cada estado sem evento novo. As esperas duram até o próximo envio (teto da rede pode levar
 // uma hora); os avisos de chip voltam a cada tentativa.
 const LIVE_TTL: Partial<Record<LiveKind, number>> = {
@@ -2483,10 +2494,12 @@ const LIVE_TTL: Partial<Record<LiveKind, number>> = {
   network_turn: 6 * 3_600_000,
   network_cap: 6 * 3_600_000,
   network_check: 6 * 3_600_000,
+  network_paused: 6 * 3_600_000,
   parts_over: 6 * 3_600_000,
   device_wait: 6 * 3_600_000,
   device_unavailable: 6 * 3_600_000,
   chip_rest: 6 * 3_600_000,
+  chip_limit: 6 * 3_600_000,
   reply_paused: 20 * 60_000,
   reply_reduced: 20 * 60_000,
   reply_unavailable: 60 * 60_000,
@@ -2494,6 +2507,13 @@ const LIVE_TTL: Partial<Record<LiveKind, number>> = {
 };
 
 const stripCode = (s: string) => s.replace(/^(TRAVA|REDE|APARELHO|CONTA_RESTRITA|RITMO|CANCELADO):\s*/i, "").trim();
+
+function formatUntilHint(until?: string | null): string {
+  if (!until) return "";
+  const ms = Date.parse(until);
+  if (Number.isNaN(ms)) return "";
+  return formatWhen(new Date(ms));
+}
 
 // Motivo de pausa automática em linguagem de operador, com o que fazer.
 function pauseReasonText(raw: string) {
@@ -2510,33 +2530,56 @@ function pauseReasonText(raw: string) {
 // Traduz o evento do motor de disparo para uma linha do console e o estado ao vivo da campanha.
 export function describeProgress(p: ProgressPayload): { level: LogLevel; text: string; live?: Omit<LiveState, "at"> } {
   const phone = p.last_contact_phone ? ` ${formatPhoneBr(p.last_contact_phone)}` : "";
+  const device = p.device_name && p.device_name.trim() ? p.device_name : "";
+  const byDevice = device ? ` pelo aparelho ${device}` : "";
+  const withDevice = (msg: string) => (device && !msg.includes(device) ? `${device}: ${msg}` : msg);
+  const until = p.until || undefined;
+  const whenShort = formatUntilHint(until);
   const status = (p.status || "").trim();
+  const kind = (p.kind || "").trim();
   switch (status) {
     case "dispatching":
       return {
         level: "info",
-        text: `Enviando para${phone || " o contato"}`,
+        text: `Enviando para${phone || " o contato"}${byDevice}`,
         live: {
           kind: "sending",
           short: "Enviando",
-          text: `Digitando a mensagem para${phone || " o contato"}${p.device_name ? ` no aparelho ${p.device_name}` : ""}.`,
+          text: `Digitando a mensagem para${phone || " o contato"}${device ? ` no aparelho ${device}` : ""}.`,
           tone: "success",
+          deviceName: device || undefined,
         },
       };
     case "running": {
       const pause = p.delay_used_ms ? ` · intervalo de ~${Math.round(p.delay_used_ms / 1000)}s` : "";
       return {
         level: "success",
-        text: `Mensagem enviada para${phone || " o contato"}${pause}`,
-        live: { kind: "sending", short: "Enviando", text: "As mensagens estão saindo pelos aparelhos selecionados, uma de cada vez.", tone: "success" },
+        text: `Mensagem enviada para${phone || " o contato"}${byDevice}${pause}`,
+        live: {
+          kind: "sending",
+          short: "Enviando",
+          text: "As mensagens estão saindo em paralelo pelos aparelhos selecionados.",
+          tone: "success",
+          deviceName: device || undefined,
+        },
       };
     }
-    case "send_error":
+    case "send_error": {
+      const errText = device
+        ? `${device}: o último envio falhou. O motor segue com os próximos contatos.`
+        : "O último envio falhou. O motor segue com os próximos contatos.";
       return {
         level: "error",
-        text: `Falha ao enviar para${phone || " o contato"}.`,
-        live: { kind: "send_error", short: "Falha no último envio", text: "O último envio falhou. O motor segue com os próximos contatos.", tone: "warning" },
+        text: `Falha ao enviar para${phone || " o contato"}${byDevice}.`,
+        live: {
+          kind: "send_error",
+          short: "Falha no último envio",
+          text: errText,
+          tone: "warning",
+          deviceName: device || undefined,
+        },
       };
+    }
     case "waiting_device":
       return {
         level: "warning",
@@ -2555,7 +2598,7 @@ export function describeProgress(p: ProgressPayload): { level: LogLevel; text: s
         live: { kind: "completed", short: "Concluída", text: "Não há mais contatos pendentes.", tone: "info" },
       };
     case "waiting_window": {
-      const when = formatWhen(nextWindowOpen());
+      const when = whenShort || formatWhen(nextWindowOpen());
       return {
         level: "warning",
         text: `Fora do horário de envio (seg–sex 8h–20h, sáb 8h–14h). Volta sozinho ${when}.`,
@@ -2564,11 +2607,46 @@ export function describeProgress(p: ProgressPayload): { level: LogLevel; text: s
           short: `Fora do horário · volta ${when}`,
           text: `Fora do horário de envio (seg–sex 8h–20h, sáb 8h–14h). O disparo volta sozinho ${when}.`,
           tone: "warning",
+          until,
         },
       };
     }
   }
-  if (/^campanha pausada/i.test(status)) {
+  if (kind === "network_paused") {
+    const base = stripCode(status) || "Rede deste aparelho pausada.";
+    const withUntil = whenShort && !/\d{2}:\d{2}/.test(base) ? `${base.replace(/\.$/, "")}. Libera ${whenShort}.` : base;
+    const text = withDevice(withUntil);
+    return {
+      level: "warning",
+      text,
+      live: {
+        kind: "network_paused",
+        short: whenShort ? `Rede pausada · volta ${whenShort}` : "Rede pausada",
+        text,
+        tone: "warning",
+        deviceName: device || undefined,
+        until,
+      },
+    };
+  }
+  if (kind === "chip_limit") {
+    const base = stripCode(status) || "Limite de envios do chip atingido.";
+    const withUntil = whenShort && !/\d{2}:\d{2}/.test(base) ? `${base.replace(/\.$/, "")}. Libera ${whenShort}.` : base;
+    const text = withDevice(withUntil);
+    return {
+      level: "warning",
+      text,
+      live: {
+        kind: "chip_limit",
+        short: whenShort ? `Limite do chip · volta ${whenShort}` : "Limite do chip",
+        text,
+        tone: "warning",
+        deviceName: device || undefined,
+        until,
+      },
+    };
+  }
+  if (/^campanha pausada/i.test(status) || kind === "auto_paused") {
     const reason = pauseReasonText(status.replace(/^campanha pausada:?\s*/i, ""));
     return { level: "error", text: `Campanha pausada pelo sistema: ${reason}`, live: { kind: "auto_paused", short: "Pausada pelo sistema", text: reason, tone: "danger" } };
   }
@@ -2576,73 +2654,135 @@ export function describeProgress(p: ProgressPayload): { level: LogLevel; text: s
     const text = `${stripCode(status)}.`.replace(/\.\.$/, ".");
     return { level: "error", text, live: { kind: "parts_over", short: "Mensagem maior que o teto da rede", text, tone: "danger" } };
   }
-  if (/aguardando vez na rede/i.test(status))
+  if (/aguardando vez na rede/i.test(status) || kind === "network_turn")
     return {
       level: "info",
-      text: "Aguardando a vez na rede: só um aparelho envia por vez.",
-      live: { kind: "network_turn", short: "Aguardando vez na rede", text: "Aguardando a vez na rede: só um aparelho da rede envia por vez.", tone: "info" },
+      text: withDevice("Aguardando a vez na rede para o próximo envio."),
+      live: {
+        kind: "network_turn",
+        short: "Aguardando vez na rede",
+        text: withDevice("Aguardando a vez na rede para liberar o próximo envio."),
+        tone: "info",
+        deviceName: device || undefined,
+        until,
+      },
     };
-  if (/verificar (o teto|limites)|falha ao (verificar|registrar reserva)/i.test(status))
+  if (/verificar (o teto|limites)|falha ao (verificar|registrar reserva)/i.test(status) || kind === "network_check")
     return {
       level: "warning",
       text: stripCode(status),
-      live: { kind: "network_check", short: "Conferindo o teto da rede", text: `${stripCode(status)} O motor tenta de novo sozinho.`, tone: "warning" },
+      live: { kind: "network_check", short: "Conferindo o teto da rede", text: `${stripCode(status)} O motor tenta de novo sozinho.`, tone: "warning", until },
     };
-  if (/teto da rede/i.test(status))
+  if (/teto da rede/i.test(status) || kind === "network_cap")
     return {
       level: "warning",
       text: stripCode(status),
       live: {
         kind: "network_cap",
-        short: "Teto da rede atingido",
+        short: whenShort ? `Teto da rede · volta ${whenShort}` : "Teto da rede atingido",
         text: "O teto de envios da rede (Configurações → Rede e ritmo) foi atingido. O disparo continua sozinho quando a janela liberar.",
         tone: "warning",
+        until,
       },
     };
-  if (/chip pausado/i.test(status))
+  if (/chip pausado/i.test(status) || kind === "reply_paused") {
+    const text = withDevice(status);
     return {
       level: "warning",
-      text: status,
-      live: { kind: "reply_paused", short: "Chip pausado por poucas respostas", text: `${status}. Os outros aparelhos continuam.`.replace(/\.\./, "."), tone: "warning" },
+      text,
+      live: {
+        kind: "reply_paused",
+        short: "Chip pausado por poucas respostas",
+        text: `${text}. Os outros aparelhos continuam.`.replace(/\.\./, "."),
+        tone: "warning",
+        deviceName: device || undefined,
+        until,
+      },
     };
-  if (/ritmo reduzido|nenhuma resposta captada/i.test(status))
+  }
+  if (/ritmo reduzido|nenhuma resposta captada/i.test(status) || kind === "reply_reduced") {
+    const text = withDevice(status);
     return {
       level: "warning",
-      text: status,
-      live: { kind: "reply_reduced", short: "Ritmo reduzido", text: `${status}: os intervalos desse chip dobram até as respostas voltarem.`, tone: "warning" },
+      text,
+      live: {
+        kind: "reply_reduced",
+        short: "Ritmo reduzido",
+        text: `${text}: os intervalos desse chip dobram até as respostas voltarem.`,
+        tone: "warning",
+        deviceName: device || undefined,
+        until,
+      },
     };
-  if (/taxa de resposta indispon/i.test(status))
+  }
+  if (/taxa de resposta indispon/i.test(status) || kind === "reply_unavailable") {
+    const text = withDevice(status);
     return {
       level: "info",
-      text: status,
-      live: { kind: "reply_unavailable", short: "Taxa de resposta indisponível", text: `${status}: o freio por respostas não atua nele.`, tone: "info" },
+      text,
+      live: {
+        kind: "reply_unavailable",
+        short: "Taxa de resposta indisponível",
+        text: `${text}: o freio por respostas não atua nele.`,
+        tone: "info",
+        deviceName: device || undefined,
+      },
     };
+  }
   // "descansando": freio de falhas (o aparelho descansa 30/60/120 min ou até amanhã e volta sozinho).
-  if (/descanso do chip|chip em descanso|descansando|^ritmo:/i.test(status))
+  if (/descanso do chip|chip em descanso|descansando|^ritmo:/i.test(status) || kind === "chip_rest") {
+    const base = withDevice(stripCode(status));
     return {
       level: "info",
-      text: stripCode(status),
-      live: { kind: "chip_rest", short: "Chip em descanso", text: `${stripCode(status)}. O próximo envio sai quando o descanso terminar.`, tone: "info" },
+      text: base,
+      live: {
+        kind: "chip_rest",
+        short: whenShort ? `Chip em descanso · volta ${whenShort}` : "Chip em descanso",
+        text: `${base}. O próximo envio sai quando o descanso terminar.`.replace(/\.\./, "."),
+        tone: "info",
+        deviceName: device || undefined,
+        until,
+      },
     };
+  }
   // "fora da fila": chip banido ou restrito; só esse aparelho para e a campanha segue com os outros.
-  if (/aparelho temporariamente indispon|aparelho ocupado|fora da fila/i.test(status))
+  if (/aparelho temporariamente indispon|aparelho ocupado|fora da fila/i.test(status) || kind === "device_unavailable") {
+    const text = withDevice(status);
     return {
       level: "warning",
-      text: status,
-      live: { kind: "device_unavailable", short: "Aparelho indisponível", text: status, tone: "warning" },
+      text,
+      live: {
+        kind: "device_unavailable",
+        short: "Aparelho indisponível",
+        text,
+        tone: "warning",
+        deviceName: device || undefined,
+        until,
+      },
     };
-  if (/^ia aviso/i.test(status))
+  }
+  if (/^ia aviso/i.test(status)) {
+    const text = withDevice(`${status}${phone ? ` (${phone.trim()})` : ""}`);
     return {
       level: "warning",
-      text: `${status}${phone ? ` (${phone.trim()})` : ""}`,
-      live: { kind: "ai_warning", short: "Aviso da IA", text: status, tone: "warning" },
+      text,
+      live: {
+        kind: "ai_warning",
+        short: "Aviso da IA",
+        text: withDevice(status),
+        tone: "warning",
+        deviceName: device || undefined,
+      },
     };
-  return { level: "info", text: status };
+  }
+  return { level: "info", text: withDevice(status) };
 }
 
 interface CampaignActivity {
   logs: LogLine[];
   live: Partial<Record<LiveKind, LiveState>>;
+  liveByDevice: Record<string, LiveState>;
+  liveNotes: Record<string, LiveState>;
 }
 
 const activityStore = new Map<number, CampaignActivity>();
@@ -2654,7 +2794,7 @@ let logSeq = 0;
 function activityOf(id: number) {
   let a = activityStore.get(id);
   if (!a) {
-    a = { logs: [], live: {} };
+    a = { logs: [], live: {}, liveByDevice: {}, liveNotes: {} };
     activityStore.set(id, a);
   }
   return a;
@@ -2690,18 +2830,72 @@ export function clearLiveState(campaignId: number) {
   const a = activityStore.get(campaignId);
   if (!a) return;
   a.live = {};
+  a.liveByDevice = {};
+  a.liveNotes = {};
   notifyActivity();
 }
 
 function setLiveState(campaignId: number, state: LiveState) {
   const a = activityOf(campaignId);
+  const deviceName = state.deviceName && state.deviceName.trim() ? state.deviceName : undefined;
+
+  if (LIVE_NOTES.includes(state.kind)) {
+    const key = deviceName ? `${state.kind}::${deviceName}` : state.kind;
+    a.liveNotes = { ...a.liveNotes, [key]: state };
+    notifyActivity();
+    return;
+  }
+
+  // Eventos da campanha inteira (sem aparelho, conclusão ou pausa automática) limpam o estado por aparelho.
+  if (!deviceName || state.kind === "auto_paused" || state.kind === "completed") {
+    const live = { ...a.live };
+    if (LIVE_MAIN.includes(state.kind) || state.kind === "auto_paused" || state.kind === "completed") {
+      for (const k of LIVE_MAIN) delete live[k];
+    }
+    if (state.kind === "sending" || state.kind === "completed") delete live.auto_paused;
+    live[state.kind] = state;
+    a.live = live;
+    a.liveByDevice = {};
+    if (state.kind === "auto_paused" || state.kind === "completed") a.liveNotes = {};
+    notifyActivity();
+    return;
+  }
+
+  // Evento com aparelho: atualiza só a entrada daquele aparelho sem apagar os demais.
   const live = { ...a.live };
-  // O estado principal novo substitui o anterior; pausa automática e conclusão encerram as esperas.
-  if (LIVE_MAIN.includes(state.kind) || state.kind === "auto_paused" || state.kind === "completed") for (const k of LIVE_MAIN) delete live[k];
-  // Um envio feito (ou a conclusão) encerra uma pausa automática antiga.
-  if (state.kind === "sending" || state.kind === "completed") delete live.auto_paused;
-  live[state.kind] = state;
+  if (state.kind === "sending") {
+    for (const k of LIVE_MAIN) delete live[k];
+    delete live.auto_paused;
+  }
   a.live = live;
+  a.liveByDevice = { ...a.liveByDevice, [deviceName]: state };
+  notifyActivity();
+}
+
+function finishDeviceSend(campaignId: number, deviceName: string, repeated: boolean) {
+  const a = activityOf(campaignId);
+  const live = { ...a.live };
+  let changed = false;
+  if (!repeated) {
+    for (const k of LIVE_MAIN) {
+      if (k in live) {
+        delete live[k];
+        changed = true;
+      }
+    }
+    if ("auto_paused" in live) {
+      delete live.auto_paused;
+      changed = true;
+    }
+  }
+  const liveByDevice = { ...a.liveByDevice };
+  if (liveByDevice[deviceName]?.kind === "sending") {
+    delete liveByDevice[deviceName];
+    changed = true;
+  }
+  if (!changed) return;
+  a.live = live;
+  a.liveByDevice = liveByDevice;
   notifyActivity();
 }
 
@@ -2713,7 +2907,12 @@ export function handleProgress(p: ProgressPayload) {
   const repeatedSend = p.status === "running" && (activityStore.get(p.campaign_id)?.logs.slice(-6) ?? []).some((l) => l.level === "success" && l.text === d.text);
   // "Envio começou" só atualiza o estado ao vivo; o console registra quando a mensagem sai.
   if (!repeatedSend && p.status !== "dispatching") appendCampaignLog(p.campaign_id, d.level, d.text, withDelay ? p.delay_used_ms || undefined : undefined);
-  if (d.live) setLiveState(p.campaign_id, { ...d.live, at: Date.now() });
+  const deviceName = p.device_name && p.device_name.trim() ? p.device_name : undefined;
+  if (p.status === "running" && deviceName) {
+    finishDeviceSend(p.campaign_id, deviceName, repeatedSend);
+  } else if (d.live) {
+    setLiveState(p.campaign_id, { ...d.live, deviceName: d.live.deviceName ?? deviceName, at: Date.now() });
+  }
   // Aviso no app inteiro: o operador pode estar em outra tela quando a campanha para.
   const who = p.campaign_name ? `${p.campaign_name}: ` : "";
   if (d.live?.kind === "auto_paused") toast.error("Campanha pausada pelo sistema", { description: `${who}${d.live.text}`, duration: 0 });
@@ -2770,9 +2969,38 @@ export function liveSummary(c: Campaign, a: CampaignActivity | undefined, now: n
   const live = a?.live ?? {};
   const fresh = (s?: LiveState): s is LiveState => Boolean(s) && (LIVE_TTL[s!.kind] === undefined || now - s!.at < (LIVE_TTL[s!.kind] as number));
   if (c.status === "running") {
-    let main = LIVE_MAIN.map((k) => live[k]).find(fresh);
+    const deviceEntries = Object.values(a?.liveByDevice ?? {}).filter(fresh);
+    const sendingDevices = deviceEntries.filter((s) => s.kind === "sending").sort((x, y) => x.at - y.at);
+    const deviceWarnings = deviceEntries.filter((s) => s.kind !== "sending").sort((x, y) => y.at - x.at);
+
+    let campaignMain = LIVE_MAIN.map((k) => live[k]).find(fresh);
     // "Fora do horário" antigo com a janela já aberta: o motor ainda não mandou o próximo evento.
-    if (main?.kind === "window" && withinSendWindow(new Date(now)) && now - main.at > 90_000) main = undefined;
+    if (campaignMain?.kind === "window" && withinSendWindow(new Date(now)) && now - campaignMain.at > 90_000) campaignMain = undefined;
+
+    let main: LiveState | undefined;
+    let extraNotes: LiveState[] = [];
+    if (sendingDevices.length >= 2) {
+      const names = sendingDevices.map((s) => s.deviceName).filter((n): n is string => Boolean(n));
+      const newestAt = Math.max(...sendingDevices.map((s) => s.at));
+      main = {
+        kind: "sending",
+        short: `${sendingDevices.length} aparelhos enviando`,
+        text: names.length ? `Enviando em paralelo nos aparelhos: ${names.join(", ")}.` : `${sendingDevices.length} aparelhos enviando ao mesmo tempo.`,
+        tone: "success",
+        at: newestAt,
+      };
+      extraNotes = deviceWarnings;
+    } else if (sendingDevices.length === 1) {
+      main = sendingDevices[0];
+      extraNotes = deviceWarnings;
+    } else if (campaignMain) {
+      main = campaignMain;
+      extraNotes = deviceWarnings;
+    } else if (deviceWarnings.length > 0) {
+      main = deviceWarnings[0];
+      extraNotes = deviceWarnings.slice(1);
+    }
+
     // Sem evento recente: o relógio local já diz se está fora do horário.
     if ((!main || main.kind === "sending" || main.kind === "send_error") && !withinSendWindow(new Date(now))) {
       const when = formatWhen(nextWindowOpen(new Date(now)), new Date(now));
@@ -2784,7 +3012,16 @@ export function liveSummary(c: Campaign, a: CampaignActivity | undefined, now: n
         at: now,
       };
     }
-    return { main, notes: LIVE_NOTES.map((k) => live[k]).filter(fresh) };
+
+    const storedNotes = Object.values(a?.liveNotes ?? {}).filter(fresh);
+    const legacyNotes = LIVE_NOTES.map((k) => live[k]).filter(fresh);
+    const notes: LiveState[] = [...extraNotes];
+    for (const n of [...storedNotes, ...legacyNotes]) {
+      if (!notes.some((m) => m.kind === n.kind && (m.deviceName ?? "") === (n.deviceName ?? ""))) {
+        notes.push(n);
+      }
+    }
+    return { main, notes };
   }
   if (c.status === "paused" && live.auto_paused) return { main: live.auto_paused, notes: [] };
   return { notes: [] };
@@ -4758,17 +4995,21 @@ interface NetworkStatusInfo {
   chips: NetworkChipInfo[];
 }
 
-// Tempo real entre envios desta sessão (mediana), para a estimativa seguir o ritmo de verdade.
+// Ritmo real agregado desta sessão (tempo total dividido pelos intervalos na janela),
+// evitando distorção quando vários aparelhos terminam quase juntos.
 function observedCycleSeconds(logs: LogLine[]) {
   const sends = logs.filter((l) => l.level === "success" && l.text.startsWith("Mensagem enviada")).slice(-21);
-  const gaps: number[] = [];
+  let totalSec = 0;
+  let intervals = 0;
   for (let i = 1; i < sends.length; i++) {
     const gap = (sends[i].at - sends[i - 1].at) / 1000;
-    if (gap > 0 && gap < 2 * 3600) gaps.push(gap);
+    if (gap >= 0 && gap < 2 * 3600) {
+      totalSec += gap;
+      intervals++;
+    }
   }
-  if (gaps.length < 3) return undefined;
-  gaps.sort((a, b) => a - b);
-  return gaps[Math.floor(gaps.length / 2)];
+  if (intervals < 3 || totalSec <= 0) return undefined;
+  return totalSec / intervals;
 }
 
 const liveToneIcon: Record<LiveTone, ReactNode> = {
@@ -4874,12 +5115,19 @@ function CampaignDetail({
     setTab(initialTab);
   }, [campaign.id, initialTab]);
 
+  const contactsReqRef = useRef(0);
+
   const loadContacts = useCallback(() => {
+    const reqId = ++contactsReqRef.current;
     setContactsLoading(true);
     return api<Contact[]>("get_campaign_contacts", { campaignId: campaign.id })
-      .then((data) => setContacts(data))
+      .then((data) => {
+        if (reqId === contactsReqRef.current) setContacts(data);
+      })
       .catch(() => {})
-      .finally(() => setContactsLoading(false));
+      .finally(() => {
+        if (reqId === contactsReqRef.current) setContactsLoading(false);
+      });
   }, [campaign.id]);
 
   const loadDevices = useCallback(async () => {
@@ -4913,9 +5161,10 @@ function CampaignDetail({
     let trailing: ReturnType<typeof setTimeout> | undefined;
     const reload = () => {
       last = Date.now();
+      const reqId = ++contactsReqRef.current;
       api<Contact[]>("get_campaign_contacts", { campaignId: campaign.id })
         .then((data) => {
-          if (!cancelled) setContacts(data);
+          if (!cancelled && reqId === contactsReqRef.current) setContacts(data);
         })
         .catch(() => {});
     };
@@ -5274,7 +5523,7 @@ function CampaignDetail({
               <Badge variant={status.variant} dot pulse={isRunning && (!live.main || live.main.kind === "sending")}>
                 {status.label}
               </Badge>
-              {isRunning && live.main && live.main.kind !== "sending" && (
+              {isRunning && live.main && (live.main.kind !== "sending" || live.main.short !== "Enviando") && (
                 <span className={`inline-flex items-center gap-1 text-[0.75rem] font-medium ${liveToneStyle[live.main.tone]}`}>{live.main.short}</span>
               )}
             </div>
@@ -5452,7 +5701,7 @@ function CampaignDetail({
                   <div className="min-w-0">
                     <p className={`font-medium ${liveToneStyle[live.main?.tone ?? "success"]}`}>{live.main ? live.main.short : "Em andamento"}</p>
                     <p className="mt-0.5 text-secondary">
-                      {live.main ? live.main.text : "As mensagens saem uma de cada vez, no ritmo configurado. Cada envio e cada espera aparecem na atividade abaixo."}
+                      {live.main ? live.main.text : "Os aparelhos selecionados enviam ao mesmo tempo, no ritmo configurado. Cada envio e cada espera aparecem na atividade abaixo."}
                     </p>
                   </div>
                 </div>
@@ -5467,10 +5716,10 @@ function CampaignDetail({
                     </li>
                   ))}
                   {live.notes
-                    .filter((n) => chipNotes.length === 0 || n.kind === "ai_warning")
+                    .filter((n) => chipNotes.length === 0 || !REPLY_NOTE_KINDS.includes(n.kind))
                     .map((n) => (
-                      <li key={n.kind} className={`flex items-start gap-2 text-[0.75rem] ${liveToneStyle[n.tone]}`}>
-                        <AlertTriangle size={13} className="mt-0.5 shrink-0" /> {n.text}
+                      <li key={`${n.kind}:${n.deviceName ?? ""}`} className={`flex items-start gap-2 text-[0.75rem] ${liveToneStyle[n.tone]}`}>
+                        {n.tone === "info" ? <Info size={13} className="mt-0.5 shrink-0" /> : <AlertTriangle size={13} className="mt-0.5 shrink-0" />} {n.text}
                       </li>
                     ))}
                 </ul>
@@ -5531,7 +5780,7 @@ function CampaignDetail({
           <div>
             <h2 className="text-sm font-semibold text-primary">Aparelhos autorizados</h2>
             <p className="mt-0.5 text-[0.8125rem] text-secondary">
-              O motor reveza os envios entre os aparelhos selecionados que estiverem online, um contato por vez.
+              Cada aparelho selecionado que estiver online envia em paralelo no ritmo configurado. Se duas campanhas usarem o mesmo aparelho, elas revezam entre si.
             </p>
           </div>
           {chipProblems.length > 0 && (
@@ -5751,10 +6000,15 @@ function CampaignStatusCell({ c, now }: { c: Campaign; now: number }) {
   const live = liveSummary(c, campaignActivity(c.id), now);
   const autoPaused = c.status === "paused" && live.main?.kind === "auto_paused";
   const st = autoPaused ? { variant: "danger" as BadgeVariant, label: "Pausada pelo sistema" } : statusInfo(c.status);
-  const sub = live.main && live.main.kind !== "sending" && (c.status === "running" || autoPaused) ? live.main : undefined;
+  const isSending = !live.main || live.main.kind === "sending";
+  const sub =
+    live.main &&
+    ((c.status === "running" && (live.main.kind !== "sending" || live.main.short !== "Enviando")) || autoPaused)
+      ? live.main
+      : undefined;
   return (
     <div className="min-w-0" title={sub?.text}>
-      <Badge variant={st.variant} dot pulse={c.status === "running" && !sub}>
+      <Badge variant={st.variant} dot pulse={c.status === "running" && isSending}>
         {st.label}
       </Badge>
       {sub && !autoPaused && <p className={`mt-1 truncate text-[0.6875rem] font-medium ${liveToneStyle[sub.tone]}`}>{sub.short}</p>}
@@ -5955,8 +6209,11 @@ export default function CampaignsTab() {
   useActivityVersion();
   const now = useNow(campaignsList.some((c) => c.status === "running" || c.status === "paused"));
 
+  const campaignsReqRef = useRef(0);
+
   const loadCampaigns = useCallback(() => {
     let mounted = true;
+    const reqId = ++campaignsReqRef.current;
     if (!selectedCompanyId) {
       setCampaignsList([]);
       setLoading(false);
@@ -5966,16 +6223,16 @@ export default function CampaignsTab() {
     setLoadError("");
     api<Campaign[]>("get_campaigns", { companyId: selectedCompanyId })
       .then((data) => {
-        if (mounted) setCampaignsList(data);
+        if (mounted && reqId === campaignsReqRef.current) setCampaignsList(data);
       })
       .catch((err) => {
         // Sem dados de exemplo: falha aparece como falha, com "Tentar de novo".
-        if (!mounted) return;
+        if (!mounted || reqId !== campaignsReqRef.current) return;
         setCampaignsList([]);
         setLoadError(String(err));
       })
       .finally(() => {
-        if (mounted) setLoading(false);
+        if (mounted && reqId === campaignsReqRef.current) setLoading(false);
       });
     return () => {
       mounted = false;
@@ -5995,10 +6252,13 @@ export default function CampaignsTab() {
   // Atualiza a lista ao vivo conforme o motor de disparos emite progresso (1x a cada 2s no máx)
   const refreshCampaigns = useCallback(() => {
     if (!selectedCompanyId) return;
+    const reqId = ++campaignsReqRef.current;
     api<Campaign[]>("get_campaigns", { companyId: selectedCompanyId })
       .then((data) => {
-        setCampaignsList(data);
-        setLoadError("");
+        if (reqId === campaignsReqRef.current) {
+          setCampaignsList(data);
+          setLoadError("");
+        }
       })
       .catch(() => {
         /* mantém lista atual */

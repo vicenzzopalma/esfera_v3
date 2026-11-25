@@ -2,20 +2,34 @@ package com.esfera.agent.accessibility
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+import com.esfera.agent.typing.IntRect
+import com.esfera.agent.typing.KeyNodeInfo
+import com.esfera.agent.typing.NativeKeyboardTyper
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 
 /**
  * Serviço de Acessibilidade Resiliente do Esfera v3.
@@ -44,6 +58,7 @@ class EsferaAccessibilityService : AccessibilityService() {
     }
 
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = false }
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -87,7 +102,100 @@ class EsferaAccessibilityService : AccessibilityService() {
             override fun onCancelled(gestureDescription: GestureDescription?) {
                 callback?.invoke(false)
             }
-        }, null)
+        }, mainHandler)
+    }
+
+    /**
+     * Executa toque físico bloqueando até o sistema confirmar conclusão ou cancelamento.
+     * Deve ser chamado fora da Main Thread.
+     */
+    fun clickBlocking(x: Float, y: Float, durationMs: Long = 65L, timeoutMs: Long = 2000L): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) return false
+        val latch = CountDownLatch(1)
+        val ok = AtomicBoolean(false)
+        val dispatched = click(x, y, durationMs) { result ->
+            ok.set(result)
+            latch.countDown()
+        }
+        if (!dispatched) return false
+        latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        return ok.get()
+    }
+
+    /**
+     * Executa pressão longa seguida de arrasto contínuo (ex.: popup de acentos no teclado nativo).
+     * Deve ser chamado fora da Main Thread.
+     */
+    fun longPressAndDragBlocking(
+        startX: Float,
+        startY: Float,
+        holdMs: Long,
+        endX: Float,
+        endY: Float,
+        dragMs: Long = 160L,
+        timeoutMs: Long = 3500L
+    ): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) return false
+        val latch = CountDownLatch(1)
+        val ok = AtomicBoolean(false)
+        val sameSpot = abs(startX - endX) < 1f && abs(startY - endY) < 1f
+
+        if (sameSpot) {
+            val path = Path().apply { moveTo(startX, startY) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, holdMs.coerceAtLeast(100L))
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
+                override fun onCompleted(g: GestureDescription?) {
+                    ok.set(true)
+                    latch.countDown()
+                }
+                override fun onCancelled(g: GestureDescription?) {
+                    ok.set(false)
+                    latch.countDown()
+                }
+            }, mainHandler)
+            if (!dispatched) return false
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+            return ok.get()
+        }
+
+        // Gesto ÚNICO: dedo parado na tecla (vaivém de 1 px, abaixo da tolerância de toque do teclado)
+        // durante a pressão curta e depois o arraste até o acento. O tempo de um traço se distribui
+        // pelo comprimento do caminho, então o trecho parado recebe comprimento proporcional à pressão.
+        // Dois gestos encadeados (continueStroke) não seguravam: o Gboard lia como digitação por deslize.
+        run {
+            val hold = holdMs.coerceAtLeast(100L)
+            val drag = dragMs.coerceAtLeast(30L)
+            val dragLen = kotlin.math.hypot(endX - startX, endY - startY).coerceAtLeast(1f)
+            val holdLen = dragLen * hold / drag
+            val path = Path().apply {
+                moveTo(startX, startY)
+                var drawn = 0f
+                var right = true
+                while (drawn < holdLen) {
+                    val step = minOf(1f, holdLen - drawn)
+                    lineTo(if (right) startX + step else startX, startY)
+                    right = !right
+                    drawn += step
+                }
+                lineTo(endX, endY)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, hold + drag)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
+                override fun onCompleted(g: GestureDescription?) {
+                    ok.set(true)
+                    latch.countDown()
+                }
+                override fun onCancelled(g: GestureDescription?) {
+                    ok.set(false)
+                    latch.countDown()
+                }
+            }, mainHandler)
+            if (!dispatched) return false
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+            return ok.get()
+        }
     }
 
     /**
@@ -208,76 +316,141 @@ class EsferaAccessibilityService : AccessibilityService() {
         return 1
     }
 
-    private fun findTypingTarget(): AccessibilityNodeInfo? {
-        val root = rootInActiveWindow ?: return null
-        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        if (focused != null && focused.isEditable) return focused
-        return findFirstEditable(root)
+    /** Mapeia acentos e símbolos do teclado nativo em thread própria (mesma trava da digitação). */
+    fun mapKeyboardAsync(id: String, reset: Boolean = false): Int {
+        synchronized(typingLock) {
+            if (typingActive) return 5
+            if (findTypingTarget() == null) return 3
+            typingActive = true
+        }
+        Thread({
+            try {
+                NativeKeyboardTyper(this).mapKeyboard(id, reset)
+            } catch (e: Throwable) {
+                Log.w(TYPING_TAG, "MAPA $id FAIL ${e.javaClass.simpleName}: ${e.message}")
+            } finally {
+                typingActive = false
+            }
+        }, "esfera-map").start()
+        return 1
     }
 
-    private fun setNodeText(node: AccessibilityNodeInfo, value: CharSequence): Boolean {
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
+    internal fun findTypingTarget(): AccessibilityNodeInfo? {
+        rootInActiveWindow?.let { root ->
+            val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            if (focused != null && focused.isEditable) return focused
+            findFirstEditable(root)?.let { return it }
         }
-        return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        val winList = try { windows } catch (_: Exception) { null } ?: return null
+        for (win in winList) {
+            if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            val root = win.root ?: continue
+            val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            if (focused != null && focused.isEditable) return focused
+            findFirstEditable(root)?.let { return it }
+        }
+        return null
     }
 
-    private fun typeHumanBlocking(id: String, text: String, delays: List<Long>, clear: Boolean) {
-        val first = findTypingTarget()
-        if (first == null) {
-            Log.w(TYPING_TAG, "TYPED $id FAIL via=acessibilidade sem campo editavel na tela")
-            return
-        }
-        var node: AccessibilityNodeInfo = first
-        node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-        val targetId = node.viewIdResourceName
-        // Campo vazio: alguns aparelhos devolvem a dica ("Mensagem") em node.text sem marcar
-        // isShowingHintText; compara com hintText para não digitar em cima da dica.
+    internal fun readNodeTextWithoutHint(node: AccessibilityNodeInfo): String {
         val current = node.text?.toString() ?: ""
         val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) node.hintText?.toString() else null
         val showingHint = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText) ||
             (hint != null && hint.isNotEmpty() && current == hint)
-        val typed = StringBuilder()
-        if (clear) {
-            setNodeText(node, "")
-            Thread.sleep(150)
-        } else if (!showingHint) {
-            typed.append(current)
-        }
+        return if (showingHint) "" else current
+    }
 
-        val cps = text.codePoints().toArray()
-        for ((i, cp) in cps.withIndex()) {
-            val wait = delays.getOrNull(i) ?: 110L
-            if (wait > 0) Thread.sleep(wait)
-            typed.appendCodePoint(cp)
-            // O nó envelhece entre teclas (teclado abrindo, tela redesenhada): reencontra o campo
-            // a cada tecla, confere que é o mesmo e, se o SET_TEXT falhar, tenta de novo com nó
-            // fresco. O texto acumulado é reenviado inteiro, então nada se perde.
-            var committed = false
-            for (attempt in 0 until 5) {
-                val target = findTypingTarget()
-                if (target == null) {
-                    Thread.sleep(120)
-                    continue
-                }
-                val tid = target.viewIdResourceName
-                if (targetId != null && tid != null && tid != targetId) {
-                    Log.w(TYPING_TAG, "TYPED $id FAIL via=acessibilidade campo de texto mudou na tecla ${i + 1}/${cps.size} ($tid)")
-                    return
-                }
-                node = target
-                if (setNodeText(target, typed.toString())) {
-                    committed = true
-                    break
-                }
-                Thread.sleep(120)
-            }
-            if (!committed) {
-                Log.w(TYPING_TAG, "TYPED $id FAIL via=acessibilidade SET_TEXT recusado na tecla ${i + 1}/${cps.size}")
-                return
+    internal fun setNodeTextAndMoveCursorToEnd(node: AccessibilityNodeInfo, value: String): Boolean {
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
+        }
+        // Desde o Android 8 (minSdk do agente) o ACTION_SET_TEXT já põe o cursor no fim.
+        // NÃO chamar ACTION_SET_SELECTION: no campo do WhatsApp ele abre as alças de seleção e
+        // derruba o app (ArrayIndexOutOfBounds em Editor.PositionListener, visto em 19/11).
+        return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+    }
+
+    internal fun pasteGraphemeFallback(node: AccessibilityNodeInfo, grapheme: String): Boolean {
+        val latch = CountDownLatch(1)
+        val ok = AtomicBoolean(false)
+        mainHandler.post {
+            try {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("esfera_emoji", grapheme))
+                ok.set(node.performAction(AccessibilityNodeInfo.ACTION_PASTE))
+            } catch (_: Exception) {
+                ok.set(false)
+            } finally {
+                latch.countDown()
             }
         }
-        Log.i(TYPING_TAG, "TYPED $id OK via=acessibilidade teclas=${cps.size}")
+        latch.await(1500L, TimeUnit.MILLISECONDS)
+        return ok.get()
+    }
+
+    internal fun findKeyboardWindowInfo(): Pair<IntRect, List<KeyNodeInfo>>? {
+        val winList = try { windows } catch (_: Exception) { null } ?: return null
+        for (win in winList) {
+            if (win.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+            val r = Rect()
+            win.getBoundsInScreen(r)
+            val kbRect = IntRect(r.left, r.top, r.right, r.bottom)
+            if (kbRect.width < 200 || kbRect.height < 160) continue
+            val nodes = mutableListOf<KeyNodeInfo>()
+            win.root?.let { rootNode ->
+                collectKeyNodes(rootNode, nodes, 0)
+            }
+            return kbRect to nodes
+        }
+        return null
+    }
+
+    private fun collectKeyNodes(
+        node: AccessibilityNodeInfo,
+        out: MutableList<KeyNodeInfo>,
+        depth: Int
+    ) {
+        if (depth > 12 || out.size >= 200) return
+        if (depth == 0 || node.isVisibleToUser) {
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            val bounds = IntRect(r.left, r.top, r.right, r.bottom)
+            if (bounds.isValid()) {
+                out.add(
+                    KeyNodeInfo(
+                        text = node.text?.toString() ?: "",
+                        contentDesc = node.contentDescription?.toString() ?: "",
+                        viewId = node.viewIdResourceName ?: "",
+                        bounds = bounds
+                    )
+                )
+            }
+        }
+        for (i in 0 until node.childCount) {
+            if (out.size >= 200) break
+            val child = node.getChild(i) ?: continue
+            collectKeyNodes(child, out, depth + 1)
+        }
+    }
+
+    internal fun currentDefaultImePackage(): String? {
+        return try {
+            Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
+                ?.substringBefore('/')
+                ?.takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal fun getNodeBounds(node: AccessibilityNodeInfo): IntRect {
+        val r = Rect()
+        node.getBoundsInScreen(r)
+        return IntRect(r.left, r.top, r.right, r.bottom)
+    }
+
+    private fun typeHumanBlocking(id: String, text: String, delays: List<Long>, clear: Boolean) {
+        NativeKeyboardTyper(this).typeHuman(id, text, delays, clear)
     }
 
     private fun findFirstEditable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {

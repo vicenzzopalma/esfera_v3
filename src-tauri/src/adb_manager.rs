@@ -19,6 +19,11 @@ static UI_DUMP_AGENT_DOWN: std::sync::LazyLock<std::sync::Mutex<HashMap<String, 
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 /// WhatsApp (pacote, usuário Android) escolhido pelo último envio de cada aparelho (`last_send_target`).
+/// WhatsApp pedindo a senha: o aparelho sai da fila até alguém destravar, sem apertar voltar.
+const WHATSAPP_COM_SENHA: &str = "TRAVA: WhatsApp pedindo a senha ou a digital; destrave no aparelho";
+/// Regra do dono (23/11): conversa do WhatsApp nunca abre por link, nem como reserva.
+const WHATSAPP_LINK_BLOQUEADO: &str = "Link do WhatsApp bloqueado: a conversa só abre pela busca dentro do app.";
+
 static LAST_SEND_TARGET: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (&'static str, u32)>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
@@ -27,10 +32,7 @@ static TYPING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 
 const ESFERA_IME: &str = "com.esfera.agent/.EsferaKeyboardService";
 const INPUT_METHOD_SETTING: &str = "settings get secure default_input_method";
-
-// ID do banco: continua o mesmo ao trocar entre USB e Wi-Fi.
-static CAMPAIGN_KEYBOARDS: std::sync::LazyLock<std::sync::Mutex<HashMap<i32, String>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+const ENABLED_INPUT_METHODS_SETTING: &str = "settings get secure enabled_input_methods";
 
 fn parse_input_method_setting(output: &str) -> Option<String> {
     let value = output.trim();
@@ -44,44 +46,88 @@ fn is_esfera_keyboard(component: &str) -> bool {
 }
 
 fn ime_command(action: &str, component: &str) -> Option<String> {
-    if !matches!(action, "enable" | "set") { return None; }
+    if !matches!(action, "set" | "disable") { return None; }
     Some(format!("ime {} {}", action, parse_input_method_setting(component)?))
 }
 
-fn keyboard_to_restore(previous: &str, current: &str) -> Option<String> {
-    let previous = parse_input_method_setting(previous)?;
-    if is_esfera_keyboard(current) && !is_esfera_keyboard(&previous) { Some(previous) } else { None }
+fn parse_enabled_imes(output: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        for part in line.split(':') {
+            let component = part.split(';').next().unwrap_or("").trim();
+            if let Some(valid) = parse_input_method_setting(component) {
+                if !out.contains(&valid) {
+                    out.push(valid);
+                }
+            }
+        }
+    }
+    out
 }
 
-fn ensure_campaign_keyboard_with(
-    previous: &mut Option<String>,
-    shell: &mut dyn FnMut(&str) -> Result<String, String>,
-) -> Result<bool, String> {
-    let current = parse_input_method_setting(&shell(INPUT_METHOD_SETTING)?)
-        .ok_or("Teclado atual desconhecido; usando acessibilidade")?;
-    if is_esfera_keyboard(&current) { return Ok(true); }
-    if previous.is_none() { *previous = Some(current); }
-    shell(&ime_command("enable", ESFERA_IME).unwrap())?;
-    shell(&ime_command("set", ESFERA_IME).unwrap())?;
-    Ok(parse_input_method_setting(&shell(INPUT_METHOD_SETTING)?).as_deref().map(is_esfera_keyboard).unwrap_or(false))
+fn pick_native_ime(candidates: &[String]) -> Option<String> {
+    let valid: Vec<String> = candidates
+        .iter()
+        .filter_map(|c| parse_input_method_setting(c))
+        .filter(|c| !c.starts_with("com.esfera.agent/"))
+        .collect();
+    for prefix in [
+        "com.google.android.inputmethod.latin/",
+        "com.samsung.android.honeyboard/",
+        "com.sec.android.inputmethod/",
+        "com.touchtype.swiftkey/",
+        "com.android.inputmethod.latin/",
+    ] {
+        if let Some(found) = valid.iter().find(|c| c.starts_with(prefix)) {
+            return Some(found.clone());
+        }
+    }
+    valid.into_iter().next()
 }
 
-fn restore_campaign_keyboard_with(
-    previous: &str,
+fn ensure_native_keyboard_restored_with(
     shell: &mut dyn FnMut(&str) -> Result<String, String>,
 ) -> Result<bool, String> {
-    let current = parse_input_method_setting(&shell(INPUT_METHOD_SETTING)?)
-        .ok_or("Não foi possível ler o teclado atual")?;
-    let Some(target) = keyboard_to_restore(previous, &current) else { return Ok(false); };
-    shell(&ime_command("set", &target).unwrap())?;
-    let restored = parse_input_method_setting(&shell(INPUT_METHOD_SETTING)?)
-        .ok_or("Não foi possível confirmar o teclado restaurado")?;
-    // Android pode expandir a classe abreviada na resposta.
-    let expand = |s: &str| {
-        let (package, class) = s.split_once('/').unwrap_or((s, ""));
-        if class.starts_with('.') { format!("{}/{}{}", package, package, class) } else { s.to_string() }
+    let Some(current) = parse_input_method_setting(&shell(INPUT_METHOD_SETTING)?) else {
+        return Ok(false);
     };
-    if expand(&restored) != expand(&target) { return Err("Teclado anterior ainda não foi restaurado".into()); }
+    if !is_esfera_keyboard(&current) {
+        return Ok(false);
+    }
+
+    let mut candidates = shell("ime list -s")
+        .map(|out| parse_enabled_imes(&out))
+        .unwrap_or_default();
+    if pick_native_ime(&candidates).is_none() {
+        if let Ok(enabled_out) = shell(ENABLED_INPUT_METHODS_SETTING) {
+            for item in parse_enabled_imes(&enabled_out) {
+                if !candidates.contains(&item) {
+                    candidates.push(item);
+                }
+            }
+        }
+    }
+
+    if let Some(target) = pick_native_ime(&candidates) {
+        let set_ok = ime_command("set", &target)
+            .map(|cmd| shell(&cmd).is_ok())
+            .unwrap_or(false);
+        if !set_ok {
+            let _ = shell("ime reset");
+        }
+    } else {
+        let _ = shell("ime reset");
+    }
+
+    if let Some(disable_cmd) = ime_command("disable", ESFERA_IME) {
+        let _ = shell(&disable_cmd);
+    }
+
+    let after = parse_input_method_setting(&shell(INPUT_METHOD_SETTING)?)
+        .ok_or_else(|| "Não foi possível confirmar o teclado nativo após restauração".to_string())?;
+    if is_esfera_keyboard(&after) {
+        return Err("Não foi possível sair do teclado antigo do Esfera".into());
+    }
     Ok(true)
 }
 
@@ -1050,6 +1096,20 @@ impl AdbManager {
         }
     }
 
+    /// O alvo responde a um comando agora? Só lê; serve para não reconectar quem está funcionando.
+    pub fn adb_target_responds(target: &str) -> bool {
+        let mut cmd = create_cmd("adb");
+        cmd.args(["-s", target, "shell", "echo", "esfera_ok"]);
+        run_cmd_timeout(cmd, Duration::from_secs(5))
+            .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("esfera_ok"))
+            .unwrap_or(false)
+    }
+
+    /// O vigia só reinicia o servidor ADB com 2 falhas seguidas e nenhum aparelho em operação.
+    fn should_restart_adb_server(consecutive_failures: u32, any_device_busy: bool) -> bool {
+        consecutive_failures >= 2 && !any_device_busy
+    }
+
     /// Reinicia o servidor ADB (kill-server & start-server)
     pub fn restart_server() -> Result<String, String> {
         let _ = create_cmd("adb").arg("kill-server").output_timeout(Duration::from_secs(8));
@@ -1232,6 +1292,11 @@ impl AdbManager {
     /// Evita o "already connected" contra dispositivos que morreram na rede.
     pub fn connect_device_flushed(ip: &str, port: i32) -> Result<String, String> {
         let target = format!("{}:{}", ip, port);
+
+        // Aparelho que responde não tem socket morto: desconectar só derrubaria o envio em andamento.
+        if Self::adb_target_responds(&target) {
+            return Ok(format!("already connected to {}", target));
+        }
 
         // 1. Disconnect preventivo — limpa socket morto do ADB server
         let mut dis = create_cmd("adb");
@@ -1491,35 +1556,13 @@ impl AdbManager {
     const AGENT_ACCESSIBILITY_COMPONENT: &'static str =
         "com.esfera.agent/com.esfera.agent.accessibility.EsferaAccessibilityService";
 
-    /// Chamado com a trava do aparelho. Falhar aqui mantém a acessibilidade disponível.
-    pub fn ensure_campaign_keyboard(serial: &str, device_id: i32) -> bool {
-        let mut previous = CAMPAIGN_KEYBOARDS.lock().unwrap_or_else(|e| e.into_inner()).get(&device_id).cloned();
-        let result = ensure_campaign_keyboard_with(&mut previous, &mut |cmd| Self::execute_shell(serial, cmd, 3));
-        if let Some(previous) = previous {
-            CAMPAIGN_KEYBOARDS.lock().unwrap_or_else(|e| e.into_inner()).entry(device_id).or_insert(previous);
+    /// Garante que aparelhos atualizados de versões antigas não permaneçam presos no IME legado.
+    pub fn ensure_native_keyboard_restored(serial: &str) -> Result<bool, String> {
+        let restored = ensure_native_keyboard_restored_with(&mut |cmd| Self::execute_shell(serial, cmd, 3))?;
+        if restored {
+            println!("[TECLADO] Teclado nativo restaurado em {}", serial);
         }
-        match result {
-            Ok(true) => true,
-            other => {
-                eprintln!("[TECLADO] IME indisponível em {} ({:?}); seguindo com acessibilidade", serial, other);
-                false
-            }
-        }
-    }
-
-    pub fn campaign_keyboard_device_ids() -> Vec<i32> {
-        CAMPAIGN_KEYBOARDS.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect()
-    }
-
-    /// Não sobrescreve uma troca manual do operador. Falhas ficam para a próxima limpeza.
-    pub fn restore_campaign_keyboard(serial: &str, device_id: i32) -> Result<(), String> {
-        let previous = CAMPAIGN_KEYBOARDS.lock().unwrap_or_else(|e| e.into_inner()).get(&device_id).cloned();
-        let Some(previous) = previous else { return Ok(()); };
-        if restore_campaign_keyboard_with(&previous, &mut |cmd| Self::execute_shell(serial, cmd, 3))? {
-            println!("[TECLADO] Teclado anterior restaurado em {}", serial);
-        }
-        CAMPAIGN_KEYBOARDS.lock().unwrap_or_else(|e| e.into_inner()).remove(&device_id);
-        Ok(())
+        Ok(restored)
     }
 
     /// Pede ao agente (serviço de acessibilidade do Esfera Agent) que digite `text` no campo
@@ -1695,10 +1738,15 @@ impl AdbManager {
 
     /// Espera o agente terminar a digitação `id` (ele registra `TYPED <id> OK|FAIL ...` no logcat).
     fn wait_agent_typing(serial: &str, id: &str, total_ms: u64) -> Result<(), String> {
-        std::thread::sleep(Duration::from_millis(total_ms + 400));
+        let initial_wait = (total_ms / 2).min(3000);
+        if initial_wait > 0 {
+            std::thread::sleep(Duration::from_millis(initial_wait));
+        }
         let ok_marker = format!("TYPED {} OK", id);
         let fail_marker = format!("TYPED {} FAIL", id);
-        let deadline = Instant::now() + Duration::from_secs(25);
+        let started = Instant::now();
+        let budget_ms = (total_ms.saturating_mul(2).saturating_add(25_000)).max(35_000);
+        let deadline = started + Duration::from_millis(budget_ms);
         loop {
             let out = Self::execute_shell(serial, "logcat -d -b main -v raw -s EsferaTyping:I", 8).unwrap_or_default();
             for line in out.lines() {
@@ -1781,7 +1829,7 @@ impl AdbManager {
         }
         if accepted {
             println!(
-                "[DIGITACAO] {} teclas em ~{:.1} s via agente (IME ou acessibilidade) ({})",
+                "[DIGITACAO] {} teclas em ~{:.1} s via agente (teclado nativo) ({})",
                 delays.len(),
                 total_ms as f64 / 1000.0,
                 serial
@@ -1984,22 +2032,36 @@ impl AdbManager {
         Err("Display virtual indisponível: o Scrcpy 2.4 empacotado não oferece esse recurso. É necessário atualizar e validar o Scrcpy e seu servidor antes de habilitá-lo.".to_string())
     }
 
-    /// Executa um Intent do WhatsApp apontando para um Display específico (ex: Display ID 1)
+    /// O endereço leva ao WhatsApp (link curto, link da API, esquema próprio ou intent com o pacote).
+    fn is_whatsapp_link(url: &str) -> bool {
+        let url = url.to_lowercase();
+        url.contains("whatsapp") || url.contains("wa.me")
+    }
+
+    /// Abre o WhatsApp pelo inicializador, na tela em que ele estiver, sem link e sem número.
+    pub fn open_whatsapp_app(serial: &str) -> Result<String, String> {
+        let target_serial = Self::resolve_target_serial(serial).unwrap_or_else(|_| serial.to_string());
+        let (pkg, user_id) = Self::active_whatsapp_target(&target_serial);
+        Self::execute_shell(&target_serial, &Self::wa_bring_fg_command(pkg, user_id), 6)?;
+        Ok(format!("WhatsApp aberto no aparelho {}", target_serial))
+    }
+
+    /// Abre um endereço em um Display específico. Link do WhatsApp é recusado antes de tocar no aparelho.
     pub fn launch_intent_on_display(
         serial: &str,
         url: &str,
         display_id: u32,
     ) -> Result<String, String> {
+        if Self::is_whatsapp_link(url) {
+            return Err(WHATSAPP_LINK_BLOQUEADO.to_string());
+        }
         let target_serial = Self::resolve_target_serial(serial).unwrap_or_else(|_| serial.to_string());
-        let is_whatsapp = url.contains("whatsapp") || url.contains("wa.me");
-        let pkg_flag = if is_whatsapp { "-p com.whatsapp " } else { "" };
 
         // Wi-Fi: protocolo ADB nativo em vez de adb.exe
         if Self::use_native_adb(&target_serial) {
             let intent_cmd = format!(
-                "am start --display {} -a android.intent.action.VIEW {}-d '{}'",
+                "am start --display {} -a android.intent.action.VIEW -d '{}'",
                 display_id,
-                pkg_flag,
                 Self::shell_quote(url)
             );
             match crate::adb_tcp::exec_shell_bytes(&target_serial, &intent_cmd) {
@@ -2036,9 +2098,6 @@ impl AdbManager {
             "-a",
             "android.intent.action.VIEW",
         ]);
-        if is_whatsapp {
-            cmd.args(["-p", "com.whatsapp"]);
-        }
         cmd.args(["-d", url]);
 
         let output = cmd
@@ -3966,7 +4025,7 @@ impl AdbManager {
         let combined = attempts.join(" ");
 
         if installed {
-            let _ = Self::execute_shell(serial, &ime_command("enable", ESFERA_IME).unwrap(), 3);
+            let _ = Self::ensure_native_keyboard_restored(serial);
             let _ = Self::start_agent_service(serial);
             let _ = Self::deploy_keepalive(serial);
             let _ = Self::set_device_owner(serial);
@@ -4051,6 +4110,140 @@ impl AdbManager {
         parse_installed_agent_version(&out)
     }
 
+    /// Dispara o ajuste do teclado em segundo plano para um aparelho online, no máximo uma vez por
+    /// sessão (nova tentativa 10 min após falha). Só roda com a trava do aparelho livre, então
+    /// nunca concorre com disparo, confirmação ou instalação do agente.
+    pub fn schedule_keyboard_map(device_id: i32, serial: String) {
+        use std::sync::LazyLock;
+        static ESTADO: LazyLock<std::sync::Mutex<HashMap<i32, (Instant, bool, bool)>>> =
+            LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+        {
+            let mut m = ESTADO.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((quando, feito, rodando)) = m.get(&device_id) {
+                if *feito || *rodando || quando.elapsed() < Duration::from_secs(600) {
+                    return;
+                }
+            }
+            m.insert(device_id, (Instant::now(), false, true));
+        }
+        std::thread::spawn(move || {
+            let lock = crate::dispatcher::device_operation_lock_for_id(device_id);
+            let resultado = match lock.try_lock_owned() {
+                Ok(_guard) => {
+                    // O ajuste abre o Gboard e a tela do agente: com o WhatsApp na frente, sairia dele e
+                    // voltar pediria a senha (dono, 23/11). Só o corretor do Android desliga sem abrir tela.
+                    let foco = Self::wa_focus(&serial);
+                    if foco.is_empty() || foco.contains("com.whatsapp") {
+                        let _ = Self::execute_shell(&serial, "settings put secure spell_checker_enabled 0", 5);
+                        None
+                    } else {
+                        // Regra do dono (19/11): correção ortográfica desligada em todos os aparelhos.
+                        match Self::disable_spell_correction(&serial) {
+                            Ok(info) => println!("[TECLADO] Correção ortográfica em {}: {}", serial, info),
+                            Err(e) => eprintln!("[TECLADO] Correção ortográfica pendente em {}: {}", serial, e),
+                        }
+                        Some(Self::map_native_keyboard(&serial))
+                    }
+                }
+                Err(_) => None, // aparelho ocupado: tenta no próximo ciclo
+            };
+            let feito = matches!(resultado, Some(Ok(_)));
+            match &resultado {
+                Some(Ok(info)) => println!("[TECLADO] Ajuste concluído em {}: {}", serial, info),
+                Some(Err(e)) => eprintln!("[TECLADO] Ajuste pendente em {}: {}", serial, e),
+                None => {}
+            }
+            let mut m = ESTADO.lock().unwrap_or_else(|e| e.into_inner());
+            // Ocupado não conta como tentativa: libera para o próximo ciclo de 30 s.
+            let quando = if resultado.is_none() { Instant::now().checked_sub(Duration::from_secs(600)).unwrap_or_else(Instant::now) } else { Instant::now() };
+            m.insert(device_id, (quando, feito, false));
+        });
+    }
+
+    /// Regra do dono (19/11/2026): correção ortográfica desligada em todos os aparelhos.
+    /// Desliga o corretor do Android e, no Gboard, "Correção automática" e "Verificação
+    /// ortográfica" pela tela de configurações do próprio teclado. A chamada segura a trava do aparelho.
+    pub fn disable_spell_correction(serial: &str) -> Result<String, String> {
+        let _ = Self::execute_shell(serial, "settings put secure spell_checker_enabled 0", 5);
+        let ime = Self::execute_shell(serial, INPUT_METHOD_SETTING, 5).unwrap_or_default();
+        if !ime.contains("com.google.android.inputmethod.latin") {
+            return Ok(format!("corretor do Android desligado; teclado '{}' sem ajuste automático", ime.trim()));
+        }
+        Self::execute_shell(serial, "am start -n com.google.android.inputmethod.latin/com.google.android.apps.inputmethod.latin.preference.SettingsActivity", 8)?;
+        std::thread::sleep(Duration::from_millis(1500));
+        let menu = Self::ui_dump_uiautomator(serial);
+        let entrada = ["Correções e sugestões", "Correção de texto", "Corrections & suggestions", "Text correction"]
+            .iter().find_map(|t| settings_row(&menu, t));
+        let Some((x, y)) = entrada else {
+            let _ = Self::send_keyevent(serial, 4);
+            return Err("menu de correções do Gboard não encontrado".into());
+        };
+        Self::soft_tap(serial, x, y)?;
+        std::thread::sleep(Duration::from_millis(1500));
+        const ALVOS: [&str; 4] = ["Correção automática", "Verificação ortográfica", "Auto-correction", "Spell check"];
+        let mut desligados = Vec::new();
+        // Uma chave por vez, relendo a tela: desligar uma pode mexer na posição das outras.
+        for _ in 0..4 {
+            let tela = Self::ui_dump_uiautomator(serial);
+            let ligada = ALVOS.iter().find_map(|t| settings_switch(&tela, t).filter(|(_, _, on)| *on).map(|(x, y, _)| (*t, x, y)));
+            let Some((nome, x, y)) = ligada else { break };
+            Self::soft_tap(serial, x, y)?;
+            desligados.push(nome);
+            std::thread::sleep(Duration::from_millis(900));
+        }
+        let fim = Self::ui_dump_uiautomator(serial);
+        let ainda: Vec<&str> = ALVOS.iter().copied().filter(|t| settings_switch(&fim, t).map_or(false, |(_, _, on)| on)).collect();
+        let _ = Self::send_keyevent(serial, 4);
+        std::thread::sleep(Duration::from_millis(400));
+        let _ = Self::send_keyevent(serial, 4);
+        if !ainda.is_empty() {
+            return Err(format!("ainda ligado no Gboard: {}", ainda.join(", ")));
+        }
+        Ok(if desligados.is_empty() { "já estava desligada".into() } else { format!("desligado: {}", desligados.join(", ")) })
+    }
+
+    /// Primeira versão do agente com a tela de ajuste do teclado (MainActivity --ez map_keyboard).
+    const KEYBOARD_MAP_MIN_AGENT: u32 = 5;
+
+    /// Ajuste automático do teclado nativo: abre a tela de ajuste do agente (campo próprio, nada é
+    /// enviado), mapeia acentos e símbolos por pressão curta e fecha sozinha. O mapa fica salvo no
+    /// aparelho; numa segunda vez só confere o que falta. A chamada deve segurar o bloqueio do aparelho.
+    pub fn map_native_keyboard(serial: &str) -> Result<String, String> {
+        let (code, _) = Self::installed_agent_version(serial)?.ok_or("Agente não instalado")?;
+        if code < Self::KEYBOARD_MAP_MIN_AGENT {
+            return Err(format!("Agente {} ainda sem ajuste de teclado", code));
+        }
+        let power = Self::execute_shell(serial, "dumpsys power | grep -m1 mWakefulness=", 5).unwrap_or_default();
+        if !power.contains("Awake") {
+            return Err("Tela apagada; ajuste do teclado fica para depois".into());
+        }
+        let id = format!("map{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
+        Self::execute_shell(
+            serial,
+            &format!("logcat -c; am start -n com.esfera.agent/.MainActivity --ez map_keyboard true --es id {}", id),
+            8,
+        )?;
+        let ok_marker = format!("MAPA {} OK", id);
+        let fail_marker = format!("MAPA {} FAIL", id);
+        let deadline = Instant::now() + Duration::from_secs(240);
+        loop {
+            std::thread::sleep(Duration::from_millis(1500));
+            let out = Self::execute_shell(serial, "logcat -d -b main -v raw -s EsferaTyping:I EsferaTyping:W", 8).unwrap_or_default();
+            for line in out.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix(&ok_marker) {
+                    return Ok(rest.trim().to_string());
+                }
+                if let Some(rest) = line.strip_prefix(&fail_marker) {
+                    return Err(format!("Ajuste do teclado falhou: {}", rest.trim()));
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err("Ajuste do teclado não terminou a tempo".into());
+            }
+        }
+    }
+
     /// A chamada deve segurar o bloqueio do aparelho antes de instalar.
     pub fn auto_update_agent_unlocked(serial: &str, expected: u32) -> Result<(u32,String), String> {
         if crate::adb_tcp::is_tunnel_serial(serial) { return Err("Atualização automática por túnel reverso não está disponível; use USB ou Wi-Fi ADB.".into()); }
@@ -4064,12 +4257,13 @@ impl AdbManager {
         if !result.status.success() || !text.to_lowercase().contains("success") { return Err(format!("Falha ao instalar o agente: {}",text.trim())); }
         let installed = Self::installed_agent_version(serial)?.ok_or("Agente não encontrado após a instalação")?;
         if installed.0 < expected { return Err("A versão instalada não corresponde ao APK esperado.".into()); }
-        let _ = Self::execute_shell(serial, &ime_command("enable", ESFERA_IME).unwrap(), 3);
+        let _ = Self::ensure_native_keyboard_restored(serial);
         Self::restore_agent_services_after_update(serial)?;
         Ok(installed)
     }
 
     pub fn ensure_agent_services(serial: &str) -> Result<(), String> {
+        let _ = Self::ensure_native_keyboard_restored(serial);
         let listeners=Self::execute_shell(serial, "settings get secure enabled_notification_listeners", 6)?;
         // O estado vem do `dumpsys`, não da lista de configuração: ela continua
         // correta num aparelho cujo serviço o sistema derrubou.
@@ -4151,9 +4345,22 @@ impl AdbManager {
             // os IPs conhecidos do banco. Evita que um `adb kill-server`/travamento
             // deixe a frota inteira offline sem recovery (Gemini: "USB reset / aparelho
             // desapareceu" -> restart de transporte).
+            static FALHAS_LISTA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let active_list = match Self::list_devices() {
-                Ok(list) => list,
+                Ok(list) => {
+                    FALHAS_LISTA.store(0, std::sync::atomic::Ordering::Relaxed);
+                    list
+                }
                 Err(_) => {
+                    // Reiniciar o servidor derruba todos os aparelhos: uma lista atrasada ou um envio em
+                    // andamento em qualquer aparelho não justificam.
+                    let falhas = FALHAS_LISTA.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    let ocupado = db_conn.get_devices(0).iter()
+                        .any(|d| crate::dispatcher::device_operation_lock_for_id(d.id).try_lock().is_err());
+                    if !Self::should_restart_adb_server(falhas, ocupado) {
+                        continue;
+                    }
+                    FALHAS_LISTA.store(0, std::sync::atomic::Ordering::Relaxed);
                     // ADB server indisponível: reinicia e tenta recuperar.
                     let _ = Self::restart_server();
                     std::thread::sleep(std::time::Duration::from_secs(2));
@@ -4177,6 +4384,17 @@ impl AdbManager {
 
                 // Se o dispositivo já está online, NUNCA disparar reconnect/disconnect preventivo!
                 if is_online {
+                    // Basta estar conectado: ajusta o teclado nativo (acentos/símbolos) uma vez por sessão.
+                    // Dono (23/11): o ajuste abre o Gboard e a tela do agente por cima do WhatsApp. Com campanha
+                    // rodando no aparelho, nem nos intervalos entre envios; sem saber, também não.
+                    // Campanha pausada conta: a pausa acaba e o WhatsApp precisa continuar aberto, sem pedir senha.
+                    let em_campanha = db_conn
+                        .device_has_open_campaign(dev.company_id, &dev.serial, dev.esfera_device_id.as_deref())
+                        .unwrap_or(true);
+                    if !em_campanha {
+                        let alvo = dev.current_adb_address.clone().filter(|a| !a.is_empty()).unwrap_or_else(|| dev.serial.clone());
+                        Self::schedule_keyboard_map(dev.id, alvo);
+                    }
                     continue;
                 }
 
@@ -4479,8 +4697,11 @@ impl AdbManager {
     /// se a conta `esfera_temp` já tem esse número, devolve o contato que existe.
     #[allow(dead_code)]
     pub fn insert_temporary_contact(serial: &str, _contact_name: &str, phone: &str) -> Result<Option<i64>, String> {
-        static CONTACT_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = CONTACT_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        // Uma escrita por aparelho: a agenda de um celular não espera a do outro.
+        static CONTACT_WRITES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>> =
+            std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+        let trava = CONTACT_WRITES.lock().unwrap_or_else(|e| e.into_inner()).entry(serial.to_string()).or_default().clone();
+        let _guard = trava.lock().unwrap_or_else(|e| e.into_inner());
         let (_, user_id) = Self::active_whatsapp_target(serial);
         let marker = Self::temp_contact_marker(&Self::normalize_target_phone(phone));
         let result = Self::insert_temporary_contact_with(phone, &marker, &mut |cmd| Self::execute_shell(serial, cmd, 6));
@@ -4696,15 +4917,18 @@ impl AdbManager {
     /// digita e clica em enviar via toque Bézier.
     /// Toque curto e firme (sem arrasto), com leve variação de posição e de tempo de pressão.
     /// O toque "em curva" é lido como rolagem em listas (a conversa não abria pela busca).
+    /// Toque com pressão curta num comando só. Apertar e soltar em dois `input` virava toque longo no
+    /// aparelho lento (Multilaser F Pro 2: cada `input` leva ~1,2 s e o toque longo começa em 400 ms).
+    fn soft_tap_command(x: i32, y: i32, dwell_ms: i32) -> String {
+        format!("input swipe {} {} {} {} {}", x, y, x, y, dwell_ms)
+    }
+
     fn soft_tap(serial: &str, x: i32, y: i32) -> Result<(), String> {
         let jx = Self::calculate_gaussian_delay(0, 4) - 2;
         let jy = Self::calculate_gaussian_delay(0, 4) - 2;
-        let dwell = Self::calculate_gaussian_delay(60, 110) as f64 / 1000.0;
+        let dwell = Self::calculate_gaussian_delay(60, 110) as i32;
         let (tx, ty) = (x + jx, y + jy);
-        let seq = format!(
-            "input motionevent DOWN {} {} && sleep {:.3} && input motionevent UP {} {}",
-            tx, ty, dwell, tx, ty
-        );
+        let seq = Self::soft_tap_command(tx, ty, dwell);
         if Self::execute_shell(serial, &seq, 6).is_ok() {
             return Ok(());
         }
@@ -4851,6 +5075,10 @@ impl AdbManager {
         for _ in 0..4 {
             let focus_raw = Self::wa_focus(serial);
             let in_app = Self::focus_in_user(&focus_raw, pkg, user_id);
+            if focus_raw.contains("AppAuthentication") {
+                // Voltar aqui sairia do WhatsApp. Só quem tem a senha destrava: o aparelho sai da fila.
+                return Err(WHATSAPP_COM_SENHA.to_string());
+            }
             if in_app && Self::shows_restricted_account(&Self::ui_dump(serial)) {
                 return Err("CONTA_RESTRITA: WhatsApp indica conta restrita ou banida".to_string());
             }
@@ -4863,7 +5091,7 @@ impl AdbManager {
                 let d = Self::calculate_gaussian_delay(500, 800);
                 std::thread::sleep(Duration::from_millis(d as u64));
             } else {
-                let _ = Self::send_keyevent(serial, 4);
+                Self::wa_key_without_leaving(serial, pkg, 4, false);
                 let d = Self::calculate_gaussian_delay(350, 500);
                 std::thread::sleep(Duration::from_millis(d as u64));
             }
@@ -4905,7 +5133,7 @@ impl AdbManager {
                 });
             }
             if let Err(e) = Self::wa_fill_and_send(serial, pkg, &digits, phone, part, screen_w, screen_h, should_continue) {
-                let _ = Self::send_keyevent(serial, 111);
+                Self::wa_key_without_leaving(serial, pkg, 111, false);
                 return Err(if i > 0 && !e.starts_with("INCERTO:") {
                     format!("PARCIAL: {}/{} partes enviadas; parte {} falhou: {}", i, parts.len(), i + 1, e)
                 } else if i > 0 {
@@ -4916,8 +5144,55 @@ impl AdbManager {
             }
         }
         // Fecha o teclado como uma pessoa faria (ESC esconde o teclado sem sair da conversa).
-        let _ = Self::send_keyevent(serial, 111);
+        Self::wa_key_without_leaving(serial, pkg, 111, false);
         Ok(())
+    }
+
+    /// Voltar/ESC mantém o WhatsApp aberto? Na lista de conversas sem nada por cima, na tela de senha ou
+    /// na abertura do app, voltar SAI do WhatsApp, e entrar de novo pede a senha (dono, 23/11).
+    fn back_keeps_whatsapp(focus: &str, pkg: &str, overlay_on_home: bool) -> bool {
+        if !focus.contains(&format!("{}/", pkg)) || focus.contains("AppAuthentication")
+            || focus.contains("/.Main ") || focus.contains("/com.whatsapp.Main ") {
+            return false;
+        }
+        overlay_on_home || !focus.contains("HomeActivity")
+    }
+
+    /// Voltar/ESC só quando a tela de agora garante que continua no WhatsApp.
+    fn wa_key_without_leaving(serial: &str, pkg: &str, keycode: u32, overlay_on_home: bool) {
+        if Self::back_keeps_whatsapp(&Self::wa_focus(serial), pkg, overlay_on_home) {
+            let _ = Self::send_keyevent(serial, keycode);
+        }
+    }
+
+    /// Precisa trazer o WhatsApp de volta? Só com uma tela conhecida fora dele; tela de senha fica como está.
+    fn guard_should_return(focus: &str, pkg: &str, user_id: u32) -> bool {
+        focus.contains("ActivityRecord{") && !focus.contains("AppAuthentication") && !Self::focus_in_user(focus, pkg, user_id)
+    }
+
+    /// Dono (23/11): aparelho em campanha rodando não fica fora do WhatsApp, porque voltar depois pede a
+    /// senha. A cada 5 s, com o aparelho livre, traz de volta o WhatsApp pelo qual ele estava disparando.
+    pub fn start_whatsapp_guard(db: std::sync::Arc<crate::db::Database>) {
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(5));
+            let Ok(campanhas) = db.get_running_campaigns() else { continue };
+            if campanhas.is_empty() { continue; }
+            for dev in db.get_devices(0).into_iter().filter(|d| d.status == "online") {
+                if !campanhas.iter().any(|c| Self::device_in_running_campaign(&c.device_ids, dev.esfera_device_id.as_deref(), &dev.serial)) {
+                    continue;
+                }
+                let serial = dev.current_adb_address.clone().filter(|a| !a.trim().is_empty()).unwrap_or_else(|| dev.serial.clone());
+                let Some((pkg, user_id)) = Self::last_send_target(&serial) else { continue };
+                let trava = crate::dispatcher::device_operation_lock_for_id(dev.id);
+                let Ok(_guard) = trava.try_lock() else { continue };
+                if !Self::guard_should_return(&Self::wa_focus(&serial), pkg, user_id) { continue; }
+                let tela = Self::execute_shell(&serial, "dumpsys power | grep -m1 mWakefulness=", 5).unwrap_or_default();
+                if tela.contains("Awake") {
+                    println!("[WHATSAPP] {} saiu do WhatsApp em campanha: voltando.", serial);
+                    let _ = Self::execute_shell(&serial, &Self::wa_bring_fg_command(pkg, user_id), 6);
+                }
+            }
+        });
     }
 
     fn wa_bring_fg_command(pkg: &str, user_id: u32) -> String {
@@ -5079,13 +5354,13 @@ impl AdbManager {
                     return Err("CONTA_RESTRITA: WhatsApp indica conta restrita ou banida".to_string());
                 }
                 if Self::shows_no_whatsapp(&dump) {
-                    let _ = Self::send_keyevent(serial, 4); // fecha o aviso sem sair do WhatsApp
+                    Self::wa_key_without_leaving(serial, pkg, 4, true); // fecha o aviso sem sair do WhatsApp
                     return Err(format!("SEM_WHATSAPP: o número {} não está no WhatsApp", phone));
                 }
                 // Se o WhatsApp mostrou alerta de rede lenta ao abrir a conversa ("Não foi possível conectar"),
                 // fecha o alerta e abre a conversa via contato local na agenda (que não exige validação online).
                 if Self::shows_network_error(&dump) && digits.len() >= 8 {
-                    let _ = Self::send_keyevent(serial, 4);
+                    Self::wa_key_without_leaving(serial, pkg, 4, true);
                     std::thread::sleep(Duration::from_millis(400));
                     let tail = &digits[digits.len() - 8..];
                     // Sem o contato a busca ainda pode achar o da preparação; a falha não é fatal.
@@ -5104,10 +5379,10 @@ impl AdbManager {
                     }
                 } else {
                     let focus = Self::wa_focus(serial);
-                    let _ = Self::send_keyevent(serial, 4); // fecha diálogo/aviso sem sair do WhatsApp
                     if focus.contains("AppAuthentication") {
-                        return Err("WhatsApp bloqueado por senha/biometria: a conversa não abriu".to_string());
+                        return Err(WHATSAPP_COM_SENHA.to_string());
                     }
+                    Self::wa_key_without_leaving(serial, pkg, 4, false); // fecha diálogo/aviso sem sair do WhatsApp
                     return Err(format!("A conversa com {} não abriu (o número pode não ter WhatsApp)", phone));
                 }
             }
@@ -5262,13 +5537,47 @@ impl AdbManager {
     /// Fecha teclado e busca, voltando à lista de conversas.
     fn wa_close_search(serial: &str, pkg: &str) {
         let search_id = format!("{}:id/search_input", pkg);
-        for _ in 0..2 {
-            if !Self::ui_dump(serial).contains(&search_id) {
-                break;
-            }
-            let _ = Self::send_keyevent(serial, 4);
-            std::thread::sleep(Duration::from_millis(350));
+        Self::close_search_steps(
+            &search_id,
+            || Self::ui_dump(serial),
+            || Self::wa_key_without_leaving(serial, pkg, 4, true), // a busca está aberta sobre a lista
+            |ms| std::thread::sleep(Duration::from_millis(ms)),
+        );
+    }
+
+    /// O 1º Voltar pode só fechar o teclado. O 2º só sai com a busca confirmada em duas leituras:
+    /// se ela já fechou, esse Voltar cairia na lista e tiraria o aparelho do WhatsApp. Busca que
+    /// sobrar aberta não atrapalha, porque a próxima abertura reaproveita o campo.
+    fn close_search_steps(
+        search_id: &str,
+        mut ler: impl FnMut() -> String,
+        mut voltar: impl FnMut(),
+        mut esperar: impl FnMut(u64),
+    ) {
+        if !ler().contains(search_id) {
+            return;
         }
+        voltar();
+        esperar(350);
+        let antes = ler();
+        if !antes.contains(search_id) {
+            return;
+        }
+        esperar(300);
+        if Self::search_still_open(&antes, &ler(), search_id) {
+            voltar();
+            esperar(350);
+        }
+    }
+
+    /// Campo de busca visível e parado no mesmo lugar nas duas leituras (em animação de fechar, não).
+    fn search_still_open(antes: &str, depois: &str, search_id: &str) -> bool {
+        let campo = |xml: &str| {
+            Self::ui_nodes(xml).into_iter()
+                .find(|n| n.rid == search_id && n.visible && n.cx > 0 && n.cy > 0)
+                .map(|n| (n.cx, n.cy))
+        };
+        matches!((campo(antes), campo(depois)), (Some(a), Some(b)) if a == b)
     }
 
     /// Abre a conversa pela busca interna do WhatsApp. Só toca num resultado cuja linha
@@ -5309,7 +5618,7 @@ impl AdbManager {
                 std::thread::sleep(Duration::from_millis(d as u64));
                 // Só digita se o campo de busca abriu de fato.
                 if !Self::ui_dump(serial).contains(&search_id) && !Self::ui_dump_uiautomator(serial).contains(&search_id) {
-                    let _ = Self::send_keyevent(serial, 4);
+                    Self::wa_key_without_leaving(serial, pkg, 4, false);
                     return Ok(false);
                 }
                 true
@@ -5321,10 +5630,11 @@ impl AdbManager {
             Self::wa_close_search(serial, pkg);
             return Ok(false);
         }
-        // Espera os resultados: o WhatsApp pode levar alguns segundos para listar o contato.
+        // Espera os resultados: o WhatsApp pode levar alguns segundos para listar o contato. No aparelho
+        // lento (Multilaser F Pro 2, 23/11) passa de 12 s; 8 s criavam contato e refaziam a busca à toa.
         let d = Self::calculate_gaussian_delay(900, 1200);
         std::thread::sleep(Duration::from_millis(d as u64));
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(20);
         let cap = deadline + Duration::from_secs(10);
         let mut reads = 0;
         let hit = loop {
@@ -5347,15 +5657,41 @@ impl AdbManager {
                 Ok(true)
             }
             None => {
-                println!("[BUSCA] {} não apareceu na busca do WhatsApp em 8 s.", digits);
+                println!("[BUSCA] {} não apareceu na busca do WhatsApp em 20 s.", digits);
                 Self::wa_close_search(serial, pkg);
                 Ok(false)
             }
         }
     }
 
+    /// Tela realmente em primeiro plano. O `dumpsys window` do Multilaser F Pro 2 repete uma janela
+    /// velha de foco (dizia "HomeActivity" com a conversa aberta, 23/11); a atividade retomada não mente.
+    fn resumed_activity_line(dump: &str) -> Option<String> {
+        let achar = |prefixo: &str| {
+            dump.lines()
+                .map(str::trim)
+                .find(|l| l.starts_with(prefixo) && l.contains("ActivityRecord{"))
+                .map(str::to_string)
+        };
+        achar("topResumedActivity").or_else(|| achar("mResumedActivity"))
+    }
+
     fn wa_focus(serial: &str) -> String {
-        Self::execute_shell(serial, "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'", 3).unwrap_or_default()
+        let atividades = Self::execute_shell(
+            serial,
+            "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity'",
+            6,
+        )
+        .unwrap_or_default();
+        if let Some(linha) = Self::resumed_activity_line(&atividades) {
+            return linha;
+        }
+        Self::execute_shell(serial, "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'", 6).unwrap_or_default()
+    }
+
+    /// O aparelho está numa campanha rodando (pelo id do Esfera ou pelo serial).
+    fn device_in_running_campaign(campaign_devices: &[String], esfera_id: Option<&str>, serial: &str) -> bool {
+        campaign_devices.iter().any(|id| esfera_id == Some(id.as_str()) || id == serial)
     }
 
     /// O app está em primeiro plano. Compara "pacote/" porque "com.whatsapp" é prefixo de
@@ -6004,18 +6340,21 @@ impl AdbManager {
             "https://api.ipify.org".to_string(),
             "https://ifconfig.me/ip".to_string(),
             "https://icanhazip.com".to_string(),
+            // Fallbacks HTTP puros para Android 6-10 (ex.: J2/J3/Positivo) onde toybox wget não tem TLS.
+            "http://api.ipify.org".to_string(),
+            "http://ipv4.icanhazip.com".to_string(),
+            "http://checkip.amazonaws.com".to_string(),
         ]
     }
 
     /// Lê o IP público de DENTRO do aparelho — a única prova da rota real.
-    /// toybox wget cobre os Android recentes; curl é o fallback. Um alvo por vez:
-    /// o primeiro que responder um IP vale.
+    /// Suporta curl, toybox wget e wget padrão, com fallback HTTP para aparelhos antigos.
     pub fn probe_device_egress_ip(serial: &str) -> Result<String, String> {
         let serial = Self::resolve_target_serial(serial).unwrap_or_else(|_| serial.to_string());
         let mut last_err = String::from("nenhum endpoint de egresso respondeu");
         for url in Self::egress_target_urls() {
             let cmd = format!(
-                "toybox wget -T 8 -q -O - {q} 2>/dev/null || curl -s -m 8 {q}",
+                "curl -4 -s -m 6 {q} 2>/dev/null || toybox wget -T 6 -q -O - {q} 2>/dev/null || wget -T 6 -q -O - {q} 2>/dev/null",
                 q = Self::shell_quote(&url)
             );
             match Self::run_device_shell(&serial, &cmd) {
@@ -6039,6 +6378,59 @@ impl AdbManager {
         if raw == "null" { String::new() } else { raw }
     }
 
+    pub(crate) fn parse_android_lan_ip(output: &str) -> Option<String> {
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.split("inet ").nth(1) {
+                let candidate = rest.split('/').next().unwrap_or("").split_whitespace().next().unwrap_or("");
+                if let Ok(ip) = candidate.parse::<std::net::Ipv4Addr>() {
+                    if !ip.is_loopback() && !ip.is_unspecified() {
+                        return Some(ip.to_string());
+                    }
+                }
+            }
+            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+            for pair in tokens.windows(2) {
+                if pair[0] == "src" {
+                    if let Ok(ip) = pair[1].parse::<std::net::Ipv4Addr>() {
+                        if !ip.is_loopback() && !ip.is_unspecified() {
+                            return Some(ip.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Detecta o IP LAN (Wi-Fi) atual do aparelho sem alterar nenhuma interface de rede.
+    pub fn get_device_lan_ip(serial: &str) -> Result<String, String> {
+        let serial = Self::resolve_target_serial(serial).unwrap_or_else(|_| serial.to_string());
+        let out = Self::run_device_shell(
+            &serial,
+            "ip -4 addr show wlan0 2>/dev/null || true; ip route get 1.1.1.1 2>/dev/null || true",
+        )?;
+        Self::parse_android_lan_ip(&out)
+            .ok_or_else(|| "Não foi possível detectar o IP Wi-Fi (wlan0) do aparelho.".to_string())
+    }
+
+    /// Resolve o IP usado como chave de rota no Gateway (perfil explícito, serial TCP ou wlan0).
+    pub fn resolve_gateway_device_ip(serial: &str, profile: &crate::db::NetworkProfile) -> Result<String, String> {
+        let configured = profile.device_lan_ip.trim();
+        if !configured.is_empty() {
+            if !crate::network_manager::looks_like_ip(configured) {
+                return Err(format!("IP LAN/Peer inválido no perfil: {}", configured));
+            }
+            return Ok(configured.to_string());
+        }
+        if !serial.starts_with("tun:") {
+            if let Ok(addr) = serial.trim().parse::<std::net::SocketAddrV4>() {
+                return Ok(addr.ip().to_string());
+            }
+        }
+        Self::get_device_lan_ip(serial)
+    }
+
     /// Estado real da rota no aparelho: qual app de VPN está como always-on, se o
     /// bloqueio fora da VPN (lockdown) está ligado e qual proxy HTTP está gravado.
     /// É o que permite afirmar que a rota exigida está de fato aplicada.
@@ -6050,23 +6442,76 @@ impl AdbManager {
             let p = Self::read_global_setting(&serial, "http_proxy");
             if p == ":0" { String::new() } else { p }
         };
-        crate::network_manager::RouteState { vpn_app, lockdown, http_proxy }
+        crate::network_manager::RouteState {
+            vpn_app,
+            lockdown,
+            http_proxy,
+            ..Default::default()
+        }
     }
 
-    /// Aplica no aparelho a rota que o perfil pede.
-    ///
-    /// - `wireguard`: liga a VPN always-on do app WireGuard (open source) com lockdown,
-    ///   que é o único arranjo que captura TODO o tráfego do Android, WhatsApp incluído,
-    ///   e tenta subir o túnel pelo intent de controle remoto do app. Confere a gravação
-    ///   lendo de volta: se o Android não aceitou o ajuste, devolve erro em vez de fingir.
-    /// - `socks5`: grava o proxy global e nada mais. O WhatsApp não honra proxy de
-    ///   sistema, então isso NUNCA é tratado como controle do tráfego.
-    /// - `direto`: limpa a VPN always-on e o proxy, devolvendo o aparelho ao portão
-    ///   compartilhado.
+    /// Lê o estado da rota considerando o modo do perfil (consulta o Gateway quando `mode == "gateway"`).
+    pub fn read_device_route_state_for(serial: &str, profile: &crate::db::NetworkProfile) -> crate::network_manager::RouteState {
+        if profile.uses_gateway() {
+            let cfg = crate::config::load_config();
+            let eff = crate::config::effective_gateway_profile(profile, &cfg);
+            let resolved_serial = Self::resolve_target_serial(serial).unwrap_or_else(|_| serial.to_string());
+            let mut st = crate::network_manager::RouteState::default();
+            if let Ok(ip) = Self::resolve_gateway_device_ip(&resolved_serial, &eff) {
+                if let Ok(gw) = crate::gateway_client::with_gateway_failover(
+                    &eff.gateway_url,
+                    &eff.gateway_token,
+                    &cfg.gateway_fallback_url,
+                    &cfg.gateway_fallback_token,
+                    |u, t| crate::gateway_client::get_route(u, t, &ip),
+                ) {
+                    st.gateway_route_active = gw.active;
+                    st.gateway_upstream_label = gw.upstream_label;
+                }
+            }
+            return st;
+        }
+        Self::read_device_route_state(serial)
+    }
+
+    /// Aplica no aparelho ou no Gateway a rota que o perfil pede.
     pub fn apply_device_route(serial: &str, profile: &crate::db::NetworkProfile) -> Result<(), String> {
         let serial = Self::resolve_target_serial(serial).unwrap_or_else(|_| serial.to_string());
         match profile.mode.as_str() {
+            "gateway" => {
+                let cfg = crate::config::load_config();
+                let eff = crate::config::effective_gateway_profile(profile, &cfg);
+                crate::gateway_client::validate_gateway_url(&eff.gateway_url)?;
+                let ip = Self::resolve_gateway_device_ip(&serial, &eff)?;
+                let upstreams = crate::gateway_client::resolve_upstreams(&eff);
+                if upstreams.is_empty() && eff.rotate_webhook_url.trim().is_empty() {
+                    return Err("Configure ao menos um proxy no pool/URL ou um webhook de rotação 4G para o modo Gateway.".into());
+                }
+                let active_idx = if upstreams.is_empty() {
+                    0
+                } else {
+                    (eff.current_proxy_index.max(0) as usize) % upstreams.len()
+                };
+                let state = crate::gateway_client::with_gateway_failover(
+                    &eff.gateway_url,
+                    &eff.gateway_token,
+                    &cfg.gateway_fallback_url,
+                    &cfg.gateway_fallback_token,
+                    |u, t| crate::gateway_client::set_route_pool(u, t, &ip, &upstreams, active_idx, true),
+                )?;
+                if !state.active {
+                    return Err("O servidor Gateway não confirmou a rota ativa para o aparelho.".into());
+                }
+                Ok(())
+            }
             "wireguard" => {
+                if profile.lockdown {
+                    if let Ok(addr) = serial.parse::<std::net::SocketAddrV4>() {
+                        if addr.ip().is_private() {
+                            return Err("Bloquear conexões fora da VPN (lockdown) derruba o ADB Wi-Fi neste aparelho. Use o modo Gateway Transparente ou desmarque o lockdown.".into());
+                        }
+                    }
+                }
                 let pkg = profile.vpn_package.trim();
                 if pkg.is_empty() { return Err("perfil sem pacote de VPN definido".into()); }
                 let installed = Self::run_device_shell(&serial, &format!("pm path {}", pkg))
@@ -6109,6 +6554,52 @@ impl AdbManager {
                 Self::configure_device_socks_proxy_and_revoke_bssid(&serial, Some(""))
             }
         }
+    }
+
+    /// Rotaciona o upstream (hot-swap zero-downtime via pool + clash_api) ou aciona webhook 4G mantendo ADB Wi-Fi intacto.
+    pub fn rotate_device_gateway_route(
+        serial: &str,
+        profile: &crate::db::NetworkProfile,
+        next_upstream: Option<&str>,
+    ) -> Result<(), String> {
+        let cfg = crate::config::load_config();
+        let eff = crate::config::effective_gateway_profile(profile, &cfg);
+        let serial = Self::resolve_target_serial(serial).unwrap_or_else(|_| serial.to_string());
+        crate::gateway_client::validate_gateway_url(&eff.gateway_url)?;
+        let ip = Self::resolve_gateway_device_ip(&serial, &eff)?;
+        if let Some(up) = next_upstream {
+            let up_trim = up.trim();
+            if !up_trim.is_empty() {
+                let mut upstreams = crate::gateway_client::resolve_upstreams(&eff);
+                let target_idx = match upstreams.iter().position(|x| x == up_trim) {
+                    Some(i) => i,
+                    None => {
+                        upstreams.push(up_trim.to_string());
+                        upstreams.len() - 1
+                    }
+                };
+                let st = crate::gateway_client::with_gateway_failover(
+                    &eff.gateway_url,
+                    &eff.gateway_token,
+                    &cfg.gateway_fallback_url,
+                    &cfg.gateway_fallback_token,
+                    |u, t| crate::gateway_client::set_route_pool(u, t, &ip, &upstreams, target_idx, true),
+                )?;
+                if !st.active {
+                    return Err("O Gateway não ativou a nova rota durante a rotação.".into());
+                }
+            }
+        }
+        if !eff.rotate_webhook_url.trim().is_empty() {
+            crate::gateway_client::with_gateway_failover(
+                &eff.gateway_url,
+                &eff.gateway_token,
+                &cfg.gateway_fallback_url,
+                &cfg.gateway_fallback_token,
+                |u, t| crate::gateway_client::trigger_rotate_webhook(u, t, &ip, &eff.rotate_webhook_url),
+            )?;
+        }
+        Ok(())
     }
 
     /// Configura Proxy SOCKS5/HTTP por aparelho via ADB e revoga permissões BSSID Wi-Fi (Anti-Ban)
@@ -7526,6 +8017,149 @@ enum SendCheck { Confirmed, Pending, Failed, Emptied, StillInField, OtherText, W
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BubbleStatus { Confirmed, Pending, Failed, Unknown }
 
+/// Atributo `name="..."` de um nó do dump do uiautomator.
+fn ui_attr<'a>(node: &'a str, name: &str) -> Option<&'a str> {
+    let key = format!(" {}=\"", name);
+    let start = node.find(&key)? + key.len();
+    let end = node[start..].find('"')? + start;
+    Some(&node[start..end])
+}
+
+/// `[l,t][r,b]` em (l, t, r, b).
+fn ui_bounds(node: &str) -> Option<(i32, i32, i32, i32)> {
+    let b = ui_attr(node, "bounds")?;
+    let n: Vec<i32> = b.split(|c: char| !c.is_ascii_digit() && c != '-').filter(|x| !x.is_empty()).filter_map(|x| x.parse().ok()).collect();
+    (n.len() == 4 && n[2] > n[0] && n[3] > n[1]).then(|| (n[0], n[1], n[2], n[3]))
+}
+
+/// Centro da linha de configuração cujo título é exatamente `title`.
+fn settings_row(xml: &str, title: &str) -> Option<(i32, i32)> {
+    xml.split("<node ").skip(1).find_map(|n| {
+        (ui_attr(n, "text") == Some(title)).then(|| ui_bounds(n)).flatten().map(|(l, t, r, b)| ((l + r) / 2, (t + b) / 2))
+    })
+}
+
+/// Chave (switch) da linha de título `title`: centro e se está ligada. A chave é o nó marcável
+/// cuja faixa vertical cruza a do título.
+fn settings_switch(xml: &str, title: &str) -> Option<(i32, i32, bool)> {
+    let nodes: Vec<&str> = xml.split("<node ").skip(1).collect();
+    let (_, tt, _, tb) = nodes.iter().find(|n| ui_attr(n, "text") == Some(title)).and_then(|n| ui_bounds(n))?;
+    nodes.iter().filter(|n| ui_attr(n, "checkable") == Some("true")).find_map(|n| {
+        let (l, t, r, b) = ui_bounds(n)?;
+        (t < tb + 30 && b > tt - 30).then(|| ((l + r) / 2, (t + b) / 2, ui_attr(n, "checked") == Some("true")))
+    })
+}
+
+#[cfg(test)]
+mod foco_e_campanha_tests {
+    use super::AdbManager;
+
+    #[test]
+    fn tela_retomada_vale_mais_que_a_janela_velha() {
+        let android11 = "    mResumedActivity: ActivityRecord{7d5691a u0 com.whatsapp/.Conversation t6889}\n";
+        let linha = AdbManager::resumed_activity_line(android11).unwrap();
+        assert!(linha.contains("Conversation") && !linha.contains("HomeActivity"));
+        assert_eq!(AdbManager::whatsapp_target_in_focus(&linha), Some(("com.whatsapp", 0)));
+    }
+
+    #[test]
+    fn prefere_a_tela_do_topo_e_sem_atividade_devolve_nada() {
+        let android12 = "  mResumedActivity: ActivityRecord{1 u0 com.android.launcher3/.Launcher t1}\n  topResumedActivity=ActivityRecord{2 u10 com.whatsapp.w4b/.Conversation t2}\n";
+        assert!(AdbManager::resumed_activity_line(android12).unwrap().contains("w4b"));
+        assert_eq!(AdbManager::resumed_activity_line("  mResumedActivity: null\n"), None);
+    }
+
+    const LISTA: &str = "mResumedActivity: ActivityRecord{1 u0 com.whatsapp/.home.ui.HomeActivity t1}";
+    const CONVERSA: &str = "mResumedActivity: ActivityRecord{1 u0 com.whatsapp/.Conversation t1}";
+    const SENHA: &str = "mResumedActivity: ActivityRecord{1 u0 com.whatsapp/.authentication.AppAuthenticationActivity t1}";
+    const INICIO: &str = "mResumedActivity: ActivityRecord{1 u0 com.android.launcher3/.uioverrides.QuickstepLauncher t2}";
+
+    #[test]
+    fn voltar_nunca_sai_do_whatsapp() {
+        let wa = "com.whatsapp";
+        assert!(AdbManager::back_keeps_whatsapp(CONVERSA, wa, false));
+        assert!(!AdbManager::back_keeps_whatsapp(LISTA, wa, false), "na lista, voltar fecha o app");
+        assert!(AdbManager::back_keeps_whatsapp(LISTA, wa, true), "busca ou aviso aberto sobre a lista");
+        assert!(!AdbManager::back_keeps_whatsapp(SENHA, wa, true), "na senha, voltar fecha o app");
+        assert!(!AdbManager::back_keeps_whatsapp(INICIO, wa, true));
+        assert!(!AdbManager::back_keeps_whatsapp(CONVERSA, "com.whatsapp.w4b", false), "outro WhatsApp na frente");
+    }
+
+    /// Quantos Voltar o fechamento da busca dá, seguindo a sequência de telas lidas.
+    fn voltares_ao_fechar_busca(telas: &[&str]) -> usize {
+        let mut leituras = telas.iter();
+        let mut voltares = 0;
+        AdbManager::close_search_steps(
+            "com.whatsapp:id/search_input",
+            || leituras.next().map(|t| t.to_string()).unwrap_or_default(),
+            || voltares += 1,
+            |_| {},
+        );
+        voltares
+    }
+
+    #[test]
+    fn segundo_voltar_so_com_a_busca_ainda_aberta() {
+        const BUSCA: &str = r#"<node resource-id="com.whatsapp:id/search_input" bounds="[105,90][468,146]"></node>"#;
+        const BUSCA_MOVENDO: &str = r#"<node resource-id="com.whatsapp:id/search_input" bounds="[105,40][468,96]"></node>"#;
+        const BUSCA_OCULTA: &str = r#"<node resource-id="com.whatsapp:id/search_input" visible-to-user="false" bounds="[105,90][468,146]"></node>"#;
+        const LISTA_XML: &str = r#"<node resource-id="com.whatsapp:id/my_search_bar" bounds="[20,90][700,146]"></node>"#;
+
+        assert_eq!(voltares_ao_fechar_busca(&[LISTA_XML]), 0, "sem busca aberta, nenhum Voltar");
+        assert_eq!(voltares_ao_fechar_busca(&[BUSCA, LISTA_XML]), 1, "a busca já fechou no 1º Voltar");
+        assert_eq!(voltares_ao_fechar_busca(&[BUSCA, BUSCA, LISTA_XML]), 1, "fechou entre as duas leituras");
+        assert_eq!(voltares_ao_fechar_busca(&[BUSCA, BUSCA, BUSCA_MOVENDO]), 1, "campo em animação de fechar");
+        assert_eq!(voltares_ao_fechar_busca(&[BUSCA, BUSCA, BUSCA_OCULTA]), 1, "campo já invisível");
+        assert_eq!(voltares_ao_fechar_busca(&[BUSCA, BUSCA, BUSCA]), 2, "1º fechou o teclado, a busca segue aberta");
+    }
+
+    #[test]
+    fn vigia_traz_de_volta_so_quando_saiu() {
+        let wa = "com.whatsapp";
+        assert!(AdbManager::guard_should_return(INICIO, wa, 0));
+        assert!(!AdbManager::guard_should_return(CONVERSA, wa, 0));
+        assert!(!AdbManager::guard_should_return(SENHA, wa, 0), "tela de senha não é mexida");
+        assert!(!AdbManager::guard_should_return("", wa, 0), "sem leitura não age");
+        assert!(AdbManager::guard_should_return(CONVERSA, "com.whatsapp.w4b", 0), "voltou ao WhatsApp errado");
+    }
+
+    #[test]
+    fn servidor_adb_so_reinicia_com_falha_repetida_e_ninguem_enviando() {
+        assert!(!AdbManager::should_restart_adb_server(1, false), "uma lista atrasada não derruba a frota");
+        assert!(!AdbManager::should_restart_adb_server(5, true), "com aparelho em envio, não reinicia");
+        assert!(AdbManager::should_restart_adb_server(2, false));
+    }
+
+    #[test]
+    fn toque_sai_num_comando_so_para_nao_virar_toque_longo() {
+        let c = AdbManager::soft_tap_command(120, 340, 85);
+        assert_eq!(c, "input swipe 120 340 120 340 85");
+        assert!(!c.contains("motionevent") && !c.contains("&&"));
+    }
+
+    #[test]
+    fn aparelho_em_campanha_por_id_ou_serial() {
+        let ids = vec!["ESF-1".to_string(), "serial-2".to_string()];
+        assert!(AdbManager::device_in_running_campaign(&ids, Some("ESF-1"), "x"));
+        assert!(AdbManager::device_in_running_campaign(&ids, None, "serial-2"));
+        assert!(!AdbManager::device_in_running_campaign(&ids, Some("ESF-3"), "serial-3"));
+    }
+}
+
+#[cfg(test)]
+mod correcao_gboard_tests {
+    const TELA: &str = r#"<hierarchy><node index="0" text="Correção automática" resource-id="android:id/title" checkable="false" checked="false" bounds="[20,308][251,344]" /><node index="1" text="" resource-id="x" checkable="true" checked="true" bounds="[395,311][460,371]" /><node index="2" text="Capitalização automática" resource-id="android:id/title" checkable="false" checked="false" bounds="[20,415][297,451]" /><node index="3" text="" checkable="true" checked="true" bounds="[395,431][460,491]" /><node index="4" text="Verificação ortográfica" checkable="false" checked="false" bounds="[20,747][271,783]" /><node index="5" text="" checkable="true" checked="false" bounds="[395,763][460,823]" /></hierarchy>"#;
+
+    #[test]
+    fn acha_a_chave_de_cada_linha_pelo_titulo() {
+        assert_eq!(super::settings_switch(TELA, "Correção automática"), Some((427, 341, true)));
+        assert_eq!(super::settings_switch(TELA, "Verificação ortográfica"), Some((427, 793, false)));
+        assert_eq!(super::settings_switch(TELA, "Capitalização automática"), Some((427, 461, true)));
+        assert_eq!(super::settings_switch(TELA, "Spell check"), None);
+        assert_eq!(super::settings_row(TELA, "Correção automática"), Some((135, 326)));
+    }
+}
+
 /// Nó da árvore de UI (uiautomator) usado para conferir telas do WhatsApp.
 struct UiNode {
     rid: String,
@@ -7538,6 +8172,93 @@ struct UiNode {
     visible: bool,
     cx: i32,
     cy: i32,
+}
+
+#[cfg(test)]
+mod whatsapp_link_guard_tests {
+    use super::{AdbManager, WHATSAPP_LINK_BLOQUEADO};
+
+    // Montados em partes para o próprio teste não casar com a varredura do código.
+    const API: &str = concat!("api.", "whatsapp.com");
+    const ESQUEMA: &str = concat!("whatsapp", "://");
+    const CURTO: &str = concat!("wa", ".me/");
+    const VIEW: &str = concat!("android.intent.action.", "VIEW");
+    const VIEW_KOTLIN: &str = concat!("ACTION_", "VIEW");
+
+    const ADB: &str = include_str!("adb_manager.rs");
+    const DISPATCHER: &str = include_str!("dispatcher.rs");
+    const COMMANDS: &str = include_str!("commands.rs");
+    const MIRROR: &str = include_str!("../../src/components/devices/MirrorModal.tsx");
+
+    fn trecho<'a>(fonte: &'a str, inicio: &str, fim: &str) -> &'a str {
+        let a = fonte.find(inicio).unwrap_or_else(|| panic!("não achou {}", inicio));
+        let b = fonte[a..].find(fim).unwrap_or_else(|| panic!("não achou {}", fim));
+        &fonte[a..a + b]
+    }
+
+    #[test]
+    fn link_do_whatsapp_e_recusado_antes_de_tocar_no_aparelho() {
+        let links = [
+            format!("https://{}/send?phone=5575988052539", API),
+            format!("{}send?phone=5575988052539", ESQUEMA),
+            format!("https://{}5575988052539", CURTO),
+            format!("https://{}", CURTO),
+            format!("HTTPS://{}5575988052539", CURTO.to_uppercase()),
+            "intent://send/5575988052539#Intent;package=com.whatsapp;end".to_string(),
+        ];
+        for link in &links {
+            assert!(AdbManager::is_whatsapp_link(link), "{}", link);
+            assert_eq!(
+                AdbManager::launch_intent_on_display("nao_acessar", link, 0),
+                Err(WHATSAPP_LINK_BLOQUEADO.to_string()),
+                "{}", link
+            );
+        }
+        assert!(!AdbManager::is_whatsapp_link("https://realess.com.br/"));
+    }
+
+    #[test]
+    fn codigo_nao_tem_caminho_de_conversa_por_link() {
+        for (nome, fonte) in [("adb", ADB), ("dispatcher", DISPATCHER), ("commands", COMMANDS), ("mirror", MIRROR)] {
+            assert!(!fonte.contains(API), "{} tem o link da API", nome);
+            assert!(!fonte.contains(ESQUEMA), "{} tem o esquema do WhatsApp", nome);
+            assert!(!fonte.contains(VIEW_KOTLIN), "{} abre intent de link no Kotlin", nome);
+        }
+        assert!(!MIRROR.contains(CURTO), "o Controle remoto voltou a usar link");
+        assert!(!DISPATCHER.contains(VIEW) && !COMMANDS.contains(VIEW) && !MIRROR.contains(VIEW));
+
+        // O único VIEW do motor fica na função que recusa link do WhatsApp logo na entrada.
+        let abrir = trecho(ADB, "pub fn launch_intent_on_display(", "pub fn launch_scrcpy_camera(");
+        let guarda = abrir.find("Self::is_whatsapp_link(url)").expect("guarda removida");
+        assert!(guarda < abrir.find(VIEW).expect("função mudou"), "a guarda precisa vir antes do VIEW");
+        assert_eq!(ADB.matches(VIEW).count(), abrir.matches(VIEW).count(), "VIEW fora da função protegida");
+    }
+
+    #[test]
+    fn disparo_abre_a_conversa_so_pela_busca() {
+        let envio = trecho(ADB, "pub fn send_whatsapp_parts(", "fn back_keeps_whatsapp(");
+        let busca = trecho(ADB, "fn wa_open_chat_via_search(", "fn resumed_activity_line(");
+        assert!(envio.contains("Self::wa_open_chat_via_search("));
+        assert!(envio.contains("Self::insert_temporary_contact("), "busca falhou: salva o contato e busca de novo");
+        assert!(envio.contains("não apareceu na busca"), "sem resultado o envio falha, sem caminho alternativo");
+        for corpo in [envio, busca] {
+            for proibido in [API, ESQUEMA, CURTO, VIEW, VIEW_KOTLIN, "am start"] {
+                assert!(!corpo.contains(proibido), "caminho do disparo contém {}", proibido);
+            }
+        }
+    }
+
+    #[test]
+    fn abrir_o_whatsapp_usa_o_inicializador_sem_numero() {
+        for (pkg, user) in [("com.whatsapp", 0), ("com.whatsapp.w4b", 0), ("com.whatsapp", 10)] {
+            let cmd = AdbManager::wa_bring_fg_command(pkg, user);
+            assert!(cmd.contains("android.intent.category.LAUNCHER"), "{}", cmd);
+            assert!(!cmd.contains(VIEW) && !cmd.contains(" -d ") && !cmd.contains("phone="), "{}", cmd);
+        }
+        let botao = trecho(ADB, "pub fn open_whatsapp_app(", "pub fn launch_intent_on_display(");
+        assert!(botao.contains("Self::wa_bring_fg_command("));
+        assert!(MIRROR.contains("\"open_whatsapp_app\""));
+    }
 }
 
 #[cfg(test)]
@@ -7812,7 +8533,7 @@ mod agent_apk_version_tests {
     use super::*;
     #[test]
     fn versao_esperada_vem_do_gradle_e_apk_tem_manifesto_valido() {
-        assert_eq!(expected_agent_version().unwrap(), 4); // 1.0.3 (19/11): ouvinte lê WhatsApp e Business
+        assert_eq!(expected_agent_version().unwrap(), 5); // 1.0.4 (19/11): toque tecla a tecla no teclado nativo
         let file=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries/Esfera_Agent_ADB.apk");
         assert_eq!(apk_agent_version(&file).unwrap(), expected_agent_version().unwrap());
     }
@@ -7821,97 +8542,113 @@ mod agent_apk_version_tests {
 }
 
 #[cfg(test)]
-mod campaign_keyboard_tests {
+mod native_keyboard_restore_tests {
     use super::*;
 
     #[test]
-    fn settings_aceita_so_um_componente_valido() {
-        assert_eq!(parse_input_method_setting(" com.android.inputmethod.latin/.LatinIME\r\n"), Some("com.android.inputmethod.latin/.LatinIME".into()));
-        for invalid in ["", "null", "undefined", "Error: denied", "foo/bar\nfoo/baz", "foo/bar;reboot", "foo/.Keyboard$evil", "foo/", "/bar"] {
-            assert_eq!(parse_input_method_setting(invalid), None, "{}", invalid);
-        }
-    }
-
-    #[test]
-    fn comandos_ime_nao_aceitam_injecao() {
-        assert_eq!(ime_command("enable", ESFERA_IME), Some("ime enable com.esfera.agent/.EsferaKeyboardService".into()));
-        assert_eq!(ime_command("set", ESFERA_IME), Some("ime set com.esfera.agent/.EsferaKeyboardService".into()));
+    fn comandos_ime_rejeitam_injecao_e_enable() {
+        assert_eq!(
+            ime_command("set", "com.google.android.inputmethod.latin/com.google.android.inputmethod.latin.LatinIME"),
+            Some("ime set com.google.android.inputmethod.latin/com.google.android.inputmethod.latin.LatinIME".into())
+        );
+        assert_eq!(
+            ime_command("disable", ESFERA_IME),
+            Some("ime disable com.esfera.agent/.EsferaKeyboardService".into())
+        );
+        assert_eq!(ime_command("enable", ESFERA_IME), None);
         assert_eq!(ime_command("reset", ESFERA_IME), None);
         assert_eq!(ime_command("set", "foo/bar; reboot"), None);
     }
 
     #[test]
-    fn restaura_so_o_anterior_e_respeita_troca_manual() {
-        let previous = "com.android.inputmethod.latin/.LatinIME";
-        assert_eq!(keyboard_to_restore(previous, ESFERA_IME), Some(previous.into()));
-        assert_eq!(keyboard_to_restore(previous, "com.esfera.agent/com.esfera.agent.EsferaKeyboardService"), Some(previous.into()));
-        assert_eq!(keyboard_to_restore(previous, "com.other/.Keyboard"), None);
-        assert_eq!(keyboard_to_restore(ESFERA_IME, ESFERA_IME), None);
-        assert_eq!(keyboard_to_restore("null", ESFERA_IME), None);
-    }
-
-    #[test]
-    fn ativacao_guarda_anterior_uma_vez_e_confere_settings() {
-        let mut previous = None;
+    fn teclado_nativo_nao_e_alterado() {
         let mut commands = Vec::new();
-        let mut settings_reads = 0;
-        assert!(ensure_campaign_keyboard_with(&mut previous, &mut |cmd| {
+        let res = ensure_native_keyboard_restored_with(&mut |cmd| {
             commands.push(cmd.to_string());
-            if cmd == INPUT_METHOD_SETTING {
-                settings_reads += 1;
-                Ok(if settings_reads == 1 { "com.old/.Keyboard" } else { ESFERA_IME }.into())
-            } else { Ok(String::new()) }
-        }).unwrap());
-        assert_eq!(previous.as_deref(), Some("com.old/.Keyboard"));
-        assert_eq!(commands, vec![INPUT_METHOD_SETTING.to_string(), ime_command("enable", ESFERA_IME).unwrap(), ime_command("set", ESFERA_IME).unwrap(), INPUT_METHOD_SETTING.to_string()]);
-        assert!(ensure_campaign_keyboard_with(&mut previous, &mut |_| Ok(ESFERA_IME.into())).unwrap());
-        assert_eq!(previous.as_deref(), Some("com.old/.Keyboard"));
-        let mut reads = 0;
-        assert!(ensure_campaign_keyboard_with(&mut previous, &mut |cmd| {
-            if cmd == INPUT_METHOD_SETTING {
-                reads += 1;
-                Ok(if reads == 1 { "com.manual/.Keyboard" } else { ESFERA_IME }.into())
-            } else { Ok(String::new()) }
-        }).unwrap());
-        assert_eq!(previous.as_deref(), Some("com.old/.Keyboard"));
+            Ok("com.google.android.inputmethod.latin/com.google.android.inputmethod.latin.LatinIME\n".into())
+        });
+        assert_eq!(res.unwrap(), false);
+        assert_eq!(commands, vec![INPUT_METHOD_SETTING.to_string()]);
     }
 
     #[test]
-    fn falha_do_ime_preserva_anterior_e_permite_fallback() {
-        let mut previous = None;
-        assert!(!ensure_campaign_keyboard_with(&mut previous, &mut |_| Ok("com.old/.Keyboard".into())).unwrap());
-        assert_eq!(previous.as_deref(), Some("com.old/.Keyboard"));
-        assert!(ensure_campaign_keyboard_with(&mut previous, &mut |_| Err("offline".into())).is_err());
-        assert_eq!(previous.as_deref(), Some("com.old/.Keyboard"));
-        let mut unknown = None;
-        assert!(ensure_campaign_keyboard_with(&mut unknown, &mut |_| Ok("null".into())).is_err());
-        assert_eq!(unknown, None);
-    }
-
-    #[test]
-    fn restauracao_confirma_classe_expandida_sem_mudar_teclado_manual() {
-        let previous = "com.old/.Keyboard";
+    fn reverte_teclado_esfera_para_gboard_ou_samsung() {
+        let gboard = "com.google.android.inputmethod.latin/com.google.android.inputmethod.latin.LatinIME";
+        let samsung = "com.samsung.android.honeyboard/.service.HoneyBoardService";
         let mut commands = Vec::new();
-        let mut replies = vec![ESFERA_IME, "", "com.old/com.old.Keyboard"].into_iter();
-        assert!(restore_campaign_keyboard_with(previous, &mut |cmd| {
-            commands.push(cmd.to_string());
-            Ok(replies.next().unwrap().into())
-        }).unwrap());
-        assert_eq!(commands, vec![INPUT_METHOD_SETTING.to_string(), "ime set com.old/.Keyboard".into(), INPUT_METHOD_SETTING.to_string()]);
         let mut reads = 0;
-        assert!(!restore_campaign_keyboard_with(previous, &mut |cmd| {
-            assert_eq!(cmd, INPUT_METHOD_SETTING);
-            reads += 1;
-            Ok("com.manual/.Keyboard".into())
-        }).unwrap());
-        assert_eq!(reads, 1);
+        let res = ensure_native_keyboard_restored_with(&mut |cmd| {
+            commands.push(cmd.to_string());
+            match cmd {
+                c if c == INPUT_METHOD_SETTING => {
+                    reads += 1;
+                    Ok(if reads == 1 { ESFERA_IME } else { gboard }.into())
+                }
+                "ime list -s" => Ok(format!("{}\n{}\n{}\n", samsung, gboard, ESFERA_IME)),
+                _ => Ok(String::new()),
+            }
+        });
+        assert_eq!(res.unwrap(), true);
+        assert!(commands.contains(&format!("ime set {}", gboard)));
+        assert!(commands.contains(&format!("ime disable {}", ESFERA_IME)));
+
+        let mut reads_sam = 0;
+        let mut cmds_sam = Vec::new();
+        let res_sam = ensure_native_keyboard_restored_with(&mut |cmd| {
+            cmds_sam.push(cmd.to_string());
+            match cmd {
+                c if c == INPUT_METHOD_SETTING => {
+                    reads_sam += 1;
+                    Ok(if reads_sam == 1 { "com.esfera.agent/com.esfera.agent.EsferaKeyboardService" } else { samsung }.into())
+                }
+                "ime list -s" => Ok(format!("{}\n{}", ESFERA_IME, samsung)),
+                _ => Ok(String::new()),
+            }
+        });
+        assert_eq!(res_sam.unwrap(), true);
+        assert!(cmds_sam.contains(&format!("ime set {}", samsung)));
     }
 
     #[test]
-    fn restauracao_recusada_ou_desconhecida_fica_pendente() {
-        assert!(restore_campaign_keyboard_with("com.old/.Keyboard", &mut |_| Ok(ESFERA_IME.into())).is_err());
-        assert!(restore_campaign_keyboard_with("com.old/.Keyboard", &mut |_| Ok("null".into())).is_err());
-        assert!(restore_campaign_keyboard_with("com.old/.Keyboard", &mut |_| Err("offline".into())).is_err());
+    fn usa_enabled_input_methods_quando_ime_list_falha_no_miui() {
+        let gboard = "com.google.android.inputmethod.latin/com.google.android.inputmethod.latin.LatinIME";
+        let mut reads = 0;
+        let mut commands = Vec::new();
+        let res = ensure_native_keyboard_restored_with(&mut |cmd| {
+            commands.push(cmd.to_string());
+            match cmd {
+                c if c == INPUT_METHOD_SETTING => {
+                    reads += 1;
+                    Ok(if reads == 1 { ESFERA_IME } else { gboard }.into())
+                }
+                "ime list -s" => Err("SecurityException: WRITE_SECURE_SETTINGS".into()),
+                c if c == ENABLED_INPUT_METHODS_SETTING => Ok(format!("{};-921088104;1234:{};0", gboard, ESFERA_IME)),
+                _ => Ok(String::new()),
+            }
+        });
+        assert_eq!(res.unwrap(), true);
+        assert!(commands.contains(&format!("ime set {}", gboard)));
+    }
+
+    #[test]
+    fn usa_ime_reset_quando_nenhum_outro_ime_aparece() {
+        let fallback = "com.android.inputmethod.latin/.LatinIME";
+        let mut reads = 0;
+        let mut commands = Vec::new();
+        let res = ensure_native_keyboard_restored_with(&mut |cmd| {
+            commands.push(cmd.to_string());
+            match cmd {
+                c if c == INPUT_METHOD_SETTING => {
+                    reads += 1;
+                    Ok(if reads == 1 { ESFERA_IME } else { fallback }.into())
+                }
+                "ime list -s" => Ok(format!("{}\n", ESFERA_IME)),
+                c if c == ENABLED_INPUT_METHODS_SETTING => Ok(ESFERA_IME.into()),
+                _ => Ok(String::new()),
+            }
+        });
+        assert_eq!(res.unwrap(), true);
+        assert!(commands.contains(&"ime reset".to_string()));
     }
 }
 
@@ -7955,5 +8692,38 @@ mod identity_read_tests {
         }
         assert_eq!(AdbManager::parse_identity_read("ESFERA_ID_PRESENT:ESF-identidade-antiga\n").unwrap(), Some("ESF-identidade-antiga".into()));
         assert_eq!(AdbManager::parse_identity_read("ESFERA_ID_ABSENT\n").unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod gateway_lan_ip_tests {
+    use super::AdbManager;
+    use crate::db::NetworkProfile;
+
+    #[test]
+    fn extrai_ip_lan_de_wlan0_e_ip_route() {
+        let wlan_out = "22: wlan0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n    inet 192.168.1.105/24 brd 192.168.1.255 scope global dynamic wlan0\n";
+        assert_eq!(AdbManager::parse_android_lan_ip(wlan_out).as_deref(), Some("192.168.1.105"));
+
+        let route_out = "1.1.1.1 via 192.168.1.1 dev wlan0 src 192.168.1.142 uid 0\n    cache\n";
+        assert_eq!(AdbManager::parse_android_lan_ip(route_out).as_deref(), Some("192.168.1.142"));
+
+        let loopback_only = "1: lo: <LOOPBACK,UP>\n    inet 127.0.0.1/8 scope host lo\n";
+        assert_eq!(AdbManager::parse_android_lan_ip(loopback_only), None);
+    }
+
+    #[test]
+    fn resolve_ip_do_aparelho_prioriza_perfil_e_serial_tcp() {
+        let mut p = NetworkProfile::default_for(1);
+        p.device_lan_ip = "192.168.1.210".into();
+        assert_eq!(
+            AdbManager::resolve_gateway_device_ip("192.168.1.105:5555", &p).unwrap(),
+            "192.168.1.210"
+        );
+        p.device_lan_ip.clear();
+        assert_eq!(
+            AdbManager::resolve_gateway_device_ip("192.168.1.105:5555", &p).unwrap(),
+            "192.168.1.105"
+        );
     }
 }

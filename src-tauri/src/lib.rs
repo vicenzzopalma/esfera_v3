@@ -14,6 +14,7 @@ pub mod config;
 pub mod db;
 mod dispatcher;
 pub mod empresa_server;
+pub mod gateway_client;
 pub mod network_manager;
 pub mod optout_api;
 pub mod hub;
@@ -159,6 +160,7 @@ pub fn run() {
             retorno_negociador::start(db_arc_clone.clone());
             // Cópia de segurança dos contatos: ao aparecer online e a cada 6 horas, um aparelho por vez.
             contact_backup::start(db_arc_clone.clone());
+            adb_manager::AdbManager::start_whatsapp_guard(db_arc_clone.clone());
             adb_manager::AdbManager::start_status_monitor(db_arc_clone);
             diag("ETAPA [5] backend/servers iniciados no setup; setup retorna Ok");
             Ok(())
@@ -280,6 +282,7 @@ pub fn run() {
             scan_orphan_processes,
             launch_virtual_display_stream,
             send_intent_to_display,
+            open_whatsapp_app,
             launch_camera_stream,
             inject_virtual_camera,
             inject_virtual_camera_region,
@@ -359,6 +362,15 @@ pub fn run() {
             pause_device_network,
             resume_device_network,
             check_device_egress_now,
+            rotate_device_egress_now,
+            detect_device_lan_ip,
+            test_gateway_connection,
+            get_gateway_global_settings,
+            save_gateway_global_settings,
+            detect_office_public_ip,
+            test_device_proxy_pool,
+            provision_device_wireguard_peer,
+            get_fleet_network_summary,
             get_device_network_status,
             trigger_manual_intent_bezier_dispatch,
             clear_device_temporary_contacts,

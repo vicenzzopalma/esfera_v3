@@ -25,6 +25,7 @@ class TypeTextReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION = "com.esfera.agent.TYPE_TEXT"
         const val ACTION_DUMP_UI = "com.esfera.agent.DUMP_UI"
+        const val ACTION_MAP_KEYBOARD = "com.esfera.agent.MAP_KEYBOARD"
         private const val TAG = "EsferaTyping"
     }
 
@@ -44,6 +45,18 @@ class TypeTextReceiver : BroadcastReceiver() {
             }
             resultData = Base64.encodeToString(xml.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
             resultCode = 1
+            return
+        }
+        if (intent?.action == ACTION_MAP_KEYBOARD) {
+            // Mapeia acentos e símbolos do teclado nativo no campo focado. 1 aceito, 2 sem acessibilidade,
+            // 3 sem campo, 5 ocupado. Fim no logcat: "MAPA <id> OK|FAIL".
+            val service = EsferaAccessibilityService.instance
+            if (service == null) {
+                resultCode = 2
+                return
+            }
+            val id = intent.getStringExtra("id")?.takeIf { it.isNotBlank() } ?: "sem-id"
+            resultCode = service.mapKeyboardAsync(id)
             return
         }
         if (intent?.action != ACTION) return
@@ -67,19 +80,13 @@ class TypeTextReceiver : BroadcastReceiver() {
             .mapNotNull { it.trim().toLongOrNull() }
 
         val service = EsferaAccessibilityService.instance
-        if (service?.isTyping() == true) {
-            resultCode = 5
-            return
-        }
-        val imeResult = EsferaKeyboardService.instance?.typeHumanAsync(id, text, delays, clear)
-        if (imeResult != null) {
-            resultCode = imeResult
-            return
-        }
-
         if (service == null) {
             resultCode = 2
-            Log.w(TAG, "TYPED $id FAIL via=acessibilidade servico de acessibilidade inativo")
+            Log.w(TAG, "TYPED $id FAIL via=teclado_nativo servico de acessibilidade inativo")
+            return
+        }
+        if (service.isTyping()) {
+            resultCode = 5
             return
         }
         resultCode = service.typeHumanAsync(id, text, delays, clear)

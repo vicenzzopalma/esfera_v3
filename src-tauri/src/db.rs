@@ -76,10 +76,39 @@ pub struct NetworkProfile {
     pub last_egress_at: String,
     pub last_egress_result: String,
     pub consecutive_failures: i64,
+    pub proxy_pool: String,
+    pub current_proxy_index: i32,
+    pub gateway_url: String,
+    pub gateway_token: String,
+    pub device_lan_ip: String,
+    pub rotate_webhook_url: String,
+    pub rotation_policy: String,
+    pub forbidden_egress_ips: String,
 }
 
-/// Lote de auditoria: a verificação de rota acontece a cada 10 envios CONFIRMADOS.
+/// Parâmetros editáveis do perfil de rede do aparelho.
+#[derive(Debug, Clone)]
+pub struct NetworkProfileInput<'a> {
+    pub mode: &'a str,
+    pub proxy_url: &'a str,
+    pub allowed_egress_ips: &'a str,
+    pub batch_size: i32,
+    pub vpn_package: &'a str,
+    pub vpn_tunnel: &'a str,
+    pub lockdown: bool,
+    pub proxy_pool: &'a str,
+    pub gateway_url: &'a str,
+    pub gateway_token: &'a str,
+    pub device_lan_ip: &'a str,
+    pub rotate_webhook_url: &'a str,
+    pub rotation_policy: &'a str,
+    pub forbidden_egress_ips: &'a str,
+}
+
+/// Lote de auditoria: a verificação de rota acontece a cada 10 envios CONFIRMADOS nos modos legados.
 pub const DEFAULT_BATCH_SIZE: i32 = 10;
+/// Lote padrão do modo gateway: troca automática de IP a cada 5 envios confirmados.
+pub const DEFAULT_GATEWAY_BATCH_SIZE: i32 = 5;
 /// Pacote padrão do app WireGuard (open source) usado no modo always-on.
 pub const DEFAULT_VPN_PACKAGE: &str = "com.wireguard.android";
 
@@ -90,11 +119,19 @@ impl NetworkProfile {
             status: "ativo".into(), pause_reason: String::new(),
             vpn_package: DEFAULT_VPN_PACKAGE.into(), vpn_tunnel: String::new(), lockdown: true,
             last_egress_ip: String::new(), last_egress_at: String::new(), last_egress_result: String::new(),
-            consecutive_failures: 0 }
+            consecutive_failures: 0,
+            proxy_pool: String::new(), current_proxy_index: 0,
+            gateway_url: String::new(), gateway_token: String::new(),
+            device_lan_ip: String::new(), rotate_webhook_url: String::new(),
+            rotation_policy: "manual".into(), forbidden_egress_ips: String::new() }
     }
     /// O isolamento exige uma rota própria configurada; 'direto' (ou vazio) usa o portão compartilhado.
     pub fn is_isolated(&self) -> bool {
-        matches!(self.mode.as_str(), "wireguard" | "socks5")
+        matches!(self.mode.as_str(), "wireguard" | "gateway" | "socks5")
+    }
+    /// Roteamento transparente fora do Android (gateway LAN ou VPS WireGuard).
+    pub fn uses_gateway(&self) -> bool {
+        self.mode == "gateway"
     }
     /// Só o modo VPN captura todo o tráfego do Android. O SOCKS5 depende de o app honrar
     /// o proxy do sistema — o WhatsApp não honra —, então ele nunca é tratado como prova de rota.
@@ -112,10 +149,23 @@ pub struct EgressCheckRow {
     pub expected_ips: String,
     pub mode: String,
     pub applied_route: String,
-    /// Em que momento a verificação rodou: 'pre_lote', 'fim_lote' ou 'manual'.
+    /// Em que momento a verificação rodou: 'pre_lote', 'fim_lote', 'manual' ou 'rotacao'.
     pub phase: String,
     pub result: String,
     pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetDeviceNetworkSummary {
+    pub device_id: i32,
+    pub mode: String,
+    pub status: String,
+    pub pause_reason: String,
+    pub last_egress_ip: String,
+    pub last_egress_result: String,
+    pub batch_confirmed: i64,
+    pub batch_target: i32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -218,13 +268,16 @@ fn chip_config(chip_id: i32, suffix: &str, default: i64) -> i64 {
 /// tentativa; 0 = livre). A hora libera quando a tentativa mais antiga da última hora sai da
 /// janela; o dia, na meia-noite local, pelo mesmo critério do teto da rede.
 fn chip_limit_at(conn: &Connection, chip: &Chip, now: chrono::DateTime<chrono::Utc>) -> std::result::Result<(i64, i64, u64), String> {
-    let hour_limit = chip_config(chip.id, "HOURLY_LIMIT", 10);
-    let day_limit = chip_config(chip.id, "DAILY_LIMIT", 60);
+    // 19/11/2026: triplicado (era 10/h e 60/dia) depois da digitação tecla a tecla mais rápida.
+    let hour_limit = chip_config(chip.id, "HOURLY_LIMIT", 30);
+    let day_limit = chip_config(chip.id, "DAILY_LIMIT", 180);
     let (day_start, next_day) = local_day_bounds(now);
     let (hour, day, hour_wait): (i64, i64, i64) = conn.query_row(
-        "SELECT (SELECT count(*) FROM ESF_ChipAttempt WHERE ChipId=?1 AND CreatedAt >= ?2),
-                (SELECT count(*) FROM ESF_ChipAttempt WHERE ChipId=?1 AND CreatedAt >= ?3),
-                coalesce((SELECT max(1, CAST(strftime('%s',min(CreatedAt)) AS INTEGER)+3601-CAST(strftime('%s',?4) AS INTEGER)) FROM ESF_ChipAttempt WHERE ChipId=?1 AND CreatedAt >= ?2),3600)",
+        // Só envios (e o que está em andamento) ocupam o limite: número que falhou não conta,
+        // mesmo critério do teto da rede.
+        "SELECT (SELECT count(*) FROM ESF_ChipAttempt WHERE ChipId=?1 AND Outcome IN ('enviado','iniciado') AND CreatedAt >= ?2),
+                (SELECT count(*) FROM ESF_ChipAttempt WHERE ChipId=?1 AND Outcome IN ('enviado','iniciado') AND CreatedAt >= ?3),
+                coalesce((SELECT max(1, CAST(strftime('%s',min(CreatedAt)) AS INTEGER)+3601-CAST(strftime('%s',?4) AS INTEGER)) FROM ESF_ChipAttempt WHERE ChipId=?1 AND Outcome IN ('enviado','iniciado') AND CreatedAt >= ?2),3600)",
         params![chip.id, sql_utc(now - chrono::TimeDelta::hours(1)), sql_utc(day_start), sql_utc(now)],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(|e| e.to_string())?;
     // Sem rampa de aquecimento: os números vêm do CRM do VERITAS e já estão aquecidos.
@@ -1139,6 +1192,12 @@ impl Database {
             LastEgressAt TEXT NOT NULL DEFAULT '',
             LastEgressResult TEXT NOT NULL DEFAULT '',
             ConsecutiveFailures INTEGER NOT NULL DEFAULT 0,
+            GatewayUrl TEXT NOT NULL DEFAULT '',
+            GatewayToken TEXT NOT NULL DEFAULT '',
+            DeviceLanIp TEXT NOT NULL DEFAULT '',
+            RotateWebhookUrl TEXT NOT NULL DEFAULT '',
+            RotationPolicy TEXT NOT NULL DEFAULT 'manual',
+            ForbiddenEgressIps TEXT NOT NULL DEFAULT '',
             UpdatedAt TEXT NOT NULL DEFAULT (datetime('now'))
         );
         CREATE TABLE IF NOT EXISTS ESF_SendBatch (
@@ -1172,9 +1231,18 @@ impl Database {
 
         // Colunas acrescentadas depois da primeira versão da tabela (bancos já existentes).
         for alter in [
+            "ALTER TABLE ESF_NetworkProfile ADD COLUMN ProxyPool TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE ESF_NetworkProfile ADD COLUMN RotateOnBatch INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE ESF_NetworkProfile ADD COLUMN CurrentProxyIndex INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE ESF_NetworkProfile ADD COLUMN VpnPackage TEXT NOT NULL DEFAULT 'com.wireguard.android'",
             "ALTER TABLE ESF_NetworkProfile ADD COLUMN VpnTunnel TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE ESF_NetworkProfile ADD COLUMN Lockdown INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE ESF_NetworkProfile ADD COLUMN GatewayUrl TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE ESF_NetworkProfile ADD COLUMN GatewayToken TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE ESF_NetworkProfile ADD COLUMN DeviceLanIp TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE ESF_NetworkProfile ADD COLUMN RotateWebhookUrl TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE ESF_NetworkProfile ADD COLUMN RotationPolicy TEXT NOT NULL DEFAULT 'manual'",
+            "ALTER TABLE ESF_NetworkProfile ADD COLUMN ForbiddenEgressIps TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE ESF_EgressCheck ADD COLUMN Phase TEXT NOT NULL DEFAULT 'manual'",
             "ALTER TABLE ESF_EgressCheck ADD COLUMN Reported INTEGER NOT NULL DEFAULT 0",
         ] {
@@ -2697,7 +2765,8 @@ impl Database {
     }
 
     pub fn create_automation(&self, a: &AutomationRule) -> Result<i32, String> {
-        self.conn().execute(
+        let conn = self.conn();
+        conn.execute(
             "INSERT INTO ESF_AutomationRule (RuleName, Keyword, ResponseText, IsActive, TriggeredCount, CompanyId,
              TriggerType, ActionType, TriggerConfig, ActionConfig, Sector)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);",
@@ -2715,7 +2784,7 @@ impl Database {
                 a.sector,
             ]
         ).map_err(|e| e.to_string())?;
-        Ok(self.conn().last_insert_rowid() as i32)
+        Ok(conn.last_insert_rowid() as i32)
     }
 
     pub fn update_automation(&self, a: &AutomationRule) -> Result<(), String> {
@@ -3081,31 +3150,43 @@ impl Database {
         // Descanso do freio já vencido: encerra e zera o freio aqui também (envio manual, campanha concluída).
         let _ = self.chip_brake_rest_at(chip.id, now);
         let conn = self.conn();
-        let (hour_limit, warm_limit, limit_wait) = chip_limit_at(&conn, chip, now)?;
-        if limit_wait > 0 {
-            return Err(format!("Limite do chip atingido: {} por hora e {} por dia.", hour_limit, warm_limit));
+        // Conferir os limites e gravar a tentativa numa transação só: com aparelhos em paralelo, nada
+        // entra no meio, e uma falha no descanso não deixa tentativa "iniciado" contando no teto.
+        Self::with_busy_retry(|| conn.execute_batch("BEGIN IMMEDIATE")).map_err(|e| e.to_string())?;
+        let result = (|| -> Result<i64, String> {
+            let (hour_limit, warm_limit, limit_wait) = chip_limit_at(&conn, chip, now)?;
+            if limit_wait > 0 {
+                return Err(format!("Limite do chip atingido: {} por hora e {} por dia.", hour_limit, warm_limit));
+            }
+            let (count, failed, optouts): (i64, i64, i64) = conn.query_row(
+                "SELECT count(*), coalesce(sum(CASE WHEN a.Outcome != 'enviado' THEN 1 ELSE 0 END),0),
+                        coalesce(sum(CASE WHEN EXISTS(SELECT 1 FROM ESF_OptOut o WHERE o.CompanyId=a.CompanyId AND o.PhoneDigits=a.PhoneDigits) THEN 1 ELSE 0 END),0)
+                 FROM (SELECT CompanyId,PhoneDigits,Outcome FROM ESF_ChipAttempt WHERE ChipId=?1 AND Purpose='campaign'
+                         AND AttemptId > coalesce((SELECT AfterAttemptId FROM ESF_ChipBrakeReset WHERE ChipId=?1),0)
+                       ORDER BY AttemptId DESC LIMIT 20) a",
+                params![chip.id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e| e.to_string())?;
+            if !confirmation && count >= 20 && (failed * 100 > count * 15 || optouts * 100 > count * 10) {
+                return Err(format!("Freio automático: nas últimas {} tentativas, {} falhas e {} pedidos de SAIR.", count, failed, optouts));
+            }
+            conn.execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Purpose,SourceNumber,SourceDeviceId,TargetNumber) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![chip.id,company_id,campaign_id,Self::opt_out_key(phone),purpose,normalize_brazil_phone(&chip.phone_number).unwrap_or_default(),chip.device_id,normalize_brazil_phone(phone).unwrap_or_default()]).map_err(|e| e.to_string())?;
+            let id = conn.last_insert_rowid();
+            let n = chip_config(chip.id, "BREAK_EVERY", 10);
+            let total: i64 = conn.query_row("SELECT count(*) FROM ESF_ChipAttempt WHERE ChipId=?1", params![chip.id], |r| r.get(0)).map_err(|e| e.to_string())?;
+            if total % n == 0 {
+                use rand::Rng;
+                let seconds = rand::thread_rng().gen_range(180..=480);
+                conn.execute("INSERT INTO ESF_ChipCooldown(ChipId,NextAt) VALUES (?1,datetime('now',?2)) ON CONFLICT(ChipId) DO UPDATE SET NextAt=excluded.NextAt",
+                    params![chip.id, format!("+{} seconds", seconds)]).map_err(|e| e.to_string())?;
+            }
+            Ok(id)
+        })();
+        match result {
+            Ok(id) => match conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(id),
+                Err(e) => { let _ = conn.execute_batch("ROLLBACK"); Err(e.to_string()) }
+            },
+            Err(e) => { let _ = conn.execute_batch("ROLLBACK"); Err(e) }
         }
-        let (count, failed, optouts): (i64, i64, i64) = conn.query_row(
-            "SELECT count(*), coalesce(sum(CASE WHEN a.Outcome != 'enviado' THEN 1 ELSE 0 END),0),
-                    coalesce(sum(CASE WHEN EXISTS(SELECT 1 FROM ESF_OptOut o WHERE o.CompanyId=a.CompanyId AND o.PhoneDigits=a.PhoneDigits) THEN 1 ELSE 0 END),0)
-             FROM (SELECT CompanyId,PhoneDigits,Outcome FROM ESF_ChipAttempt WHERE ChipId=?1 AND Purpose='campaign'
-                     AND AttemptId > coalesce((SELECT AfterAttemptId FROM ESF_ChipBrakeReset WHERE ChipId=?1),0)
-                   ORDER BY AttemptId DESC LIMIT 20) a",
-            params![chip.id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e| e.to_string())?;
-        if !confirmation && count >= 20 && (failed * 100 > count * 15 || optouts * 100 > count * 10) {
-            return Err(format!("Freio automático: nas últimas {} tentativas, {} falhas e {} pedidos de SAIR.", count, failed, optouts));
-        }
-        conn.execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Purpose,SourceNumber,SourceDeviceId,TargetNumber) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![chip.id,company_id,campaign_id,Self::opt_out_key(phone),purpose,normalize_brazil_phone(&chip.phone_number).unwrap_or_default(),chip.device_id,normalize_brazil_phone(phone).unwrap_or_default()]).map_err(|e| e.to_string())?;
-        let id = conn.last_insert_rowid();
-        let n = chip_config(chip.id, "BREAK_EVERY", 10);
-        let total: i64 = conn.query_row("SELECT count(*) FROM ESF_ChipAttempt WHERE ChipId=?1", params![chip.id], |r| r.get(0)).map_err(|e| e.to_string())?;
-        if total % n == 0 {
-            use rand::Rng;
-            let seconds = rand::thread_rng().gen_range(180..=480);
-            conn.execute("INSERT INTO ESF_ChipCooldown(ChipId,NextAt) VALUES (?1,datetime('now',?2)) ON CONFLICT(ChipId) DO UPDATE SET NextAt=excluded.NextAt",
-                params![chip.id, format!("+{} seconds", seconds)]).map_err(|e| e.to_string())?;
-        }
-        Ok(id)
     }
 
     /// O operador revisou e retomou: o freio de falhas e SAIR passa a contar só as tentativas
@@ -3208,7 +3289,9 @@ impl Database {
         self.conn().query_row(
             "SELECT Mode, ProxyUrl, AllowedEgressIps, BatchSize, Status, PauseReason,
                     VpnPackage, VpnTunnel, Lockdown,
-                    LastEgressIp, LastEgressAt, LastEgressResult, ConsecutiveFailures
+                    LastEgressIp, LastEgressAt, LastEgressResult, ConsecutiveFailures,
+                    ProxyPool, CurrentProxyIndex, GatewayUrl, GatewayToken,
+                    DeviceLanIp, RotateWebhookUrl, RotationPolicy, ForbiddenEgressIps
              FROM ESF_NetworkProfile WHERE DeviceId=?1",
             params![device_id],
             |r| Ok(NetworkProfile {
@@ -3219,24 +3302,149 @@ impl Database {
                 vpn_package: r.get(6)?, vpn_tunnel: r.get(7)?, lockdown: r.get::<_, i64>(8)? != 0,
                 last_egress_ip: r.get(9)?, last_egress_at: r.get(10)?, last_egress_result: r.get(11)?,
                 consecutive_failures: r.get(12)?,
+                proxy_pool: r.get(13)?, current_proxy_index: r.get::<_, i64>(14)?.max(0) as i32,
+                gateway_url: r.get(15)?, gateway_token: r.get(16)?,
+                device_lan_ip: r.get(17)?, rotate_webhook_url: r.get(18)?,
+                rotation_policy: r.get(19)?, forbidden_egress_ips: r.get(20)?,
             }),
         ).unwrap_or_else(|_| NetworkProfile::default_for(device_id))
     }
 
-    /// Grava o perfil e mantém o estado de pausa/última verificação (não é resetado ao editar).
-    pub fn upsert_network_profile(&self, device_id: i32, mode: &str, proxy_url: &str, allowed_egress_ips: &str, batch_size: i32, vpn_package: &str, vpn_tunnel: &str, lockdown: bool) -> Result<(), String> {
-        let batch_size = batch_size.clamp(1, 1000);
-        let vpn_package = if vpn_package.trim().is_empty() { DEFAULT_VPN_PACKAGE } else { vpn_package.trim() };
+    /// Grava o perfil completo e mantém o estado de pausa/última verificação.
+    pub fn upsert_network_profile_full(&self, device_id: i32, input: &NetworkProfileInput<'_>) -> Result<(), String> {
+        let batch_size = input.batch_size.clamp(1, 1000);
+        let vpn_package = if input.vpn_package.trim().is_empty() { DEFAULT_VPN_PACKAGE } else { input.vpn_package.trim() };
+        let rotation_policy = if input.rotation_policy.trim().is_empty() { "manual" } else { input.rotation_policy.trim() };
+        let rotate_on_batch = if rotation_policy == "on_batch" { 1i64 } else { 0i64 };
         self.conn().execute(
-            "INSERT INTO ESF_NetworkProfile (DeviceId, Mode, ProxyUrl, AllowedEgressIps, BatchSize, VpnPackage, VpnTunnel, Lockdown, UpdatedAt)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,datetime('now'))
+            "INSERT INTO ESF_NetworkProfile (
+                DeviceId, Mode, ProxyUrl, AllowedEgressIps, BatchSize, VpnPackage, VpnTunnel, Lockdown,
+                ProxyPool, RotateOnBatch, GatewayUrl, GatewayToken, DeviceLanIp, RotateWebhookUrl, RotationPolicy, ForbiddenEgressIps, UpdatedAt
+             )
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,datetime('now'))
              ON CONFLICT(DeviceId) DO UPDATE SET
                 Mode=excluded.Mode, ProxyUrl=excluded.ProxyUrl,
                 AllowedEgressIps=excluded.AllowedEgressIps, BatchSize=excluded.BatchSize,
                 VpnPackage=excluded.VpnPackage, VpnTunnel=excluded.VpnTunnel, Lockdown=excluded.Lockdown,
+                ProxyPool=excluded.ProxyPool, RotateOnBatch=excluded.RotateOnBatch,
+                GatewayUrl=excluded.GatewayUrl, GatewayToken=excluded.GatewayToken,
+                DeviceLanIp=excluded.DeviceLanIp, RotateWebhookUrl=excluded.RotateWebhookUrl,
+                RotationPolicy=excluded.RotationPolicy, ForbiddenEgressIps=excluded.ForbiddenEgressIps,
                 UpdatedAt=datetime('now')",
-            params![device_id, mode, proxy_url.trim(), allowed_egress_ips.trim(), batch_size, vpn_package, vpn_tunnel.trim(), lockdown as i64],
+            params![
+                device_id, input.mode, input.proxy_url.trim(), input.allowed_egress_ips.trim(), batch_size,
+                vpn_package, input.vpn_tunnel.trim(), input.lockdown as i64,
+                input.proxy_pool.trim(), rotate_on_batch, input.gateway_url.trim(), input.gateway_token.trim(),
+                input.device_lan_ip.trim(), input.rotate_webhook_url.trim(), rotation_policy, input.forbidden_egress_ips.trim()
+            ],
         ).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// Grava o perfil e mantém o estado de pausa/última verificação (compatibilidade com chamadas legadas).
+    pub fn upsert_network_profile(&self, device_id: i32, mode: &str, proxy_url: &str, allowed_egress_ips: &str, batch_size: i32, vpn_package: &str, vpn_tunnel: &str, lockdown: bool) -> Result<(), String> {
+        self.upsert_network_profile_full(device_id, &NetworkProfileInput {
+            mode, proxy_url, allowed_egress_ips, batch_size, vpn_package, vpn_tunnel, lockdown,
+            proxy_pool: "", gateway_url: "", gateway_token: "", device_lan_ip: "",
+            rotate_webhook_url: "", rotation_policy: "manual", forbidden_egress_ips: "",
+        })
+    }
+
+    /// Atualiza o índice ativo no pool de proxies após uma rotação confirmada.
+    pub fn advance_proxy_index(&self, device_id: i32, next_index: i32) -> Result<(), String> {
+        let idx = next_index.max(0);
+        self.conn().execute(
+            "INSERT INTO ESF_NetworkProfile (DeviceId, CurrentProxyIndex, UpdatedAt) VALUES (?1,?2,datetime('now'))
+             ON CONFLICT(DeviceId) DO UPDATE SET CurrentProxyIndex=?2, UpdatedAt=datetime('now')",
+            params![device_id, idx],
+        ).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// Retorna upstreams e IPs de egresso atualmente em uso pelos demais aparelhos ativos em modo gateway
+    /// (anti-colisão global da frota).
+    pub fn active_gateway_in_use(
+        &self,
+        exclude_device_id: i32,
+    ) -> (std::collections::HashSet<String>, std::collections::HashSet<String>) {
+        let mut upstreams = std::collections::HashSet::new();
+        let mut ips = std::collections::HashSet::new();
+        let rows: Vec<(String, String, i32, String)> = {
+            let conn = self.conn();
+            let mut stmt = match conn.prepare(
+                "SELECT ProxyPool, ProxyUrl, CurrentProxyIndex, LastEgressIp
+                 FROM ESF_NetworkProfile
+                 WHERE DeviceId != ?1 AND Mode = 'gateway' AND Status = 'ativo'",
+            ) {
+                Ok(s) => s,
+                Err(_) => return (upstreams, ips),
+            };
+            stmt.query_map(params![exclude_device_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?.max(0) as i32,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map(|it| it.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+        };
+        for (pool_raw, proxy_url, idx, last_ip) in rows {
+            let pool = crate::gateway_client::parse_proxy_pool(&pool_raw);
+            if !pool.is_empty() {
+                upstreams.insert(pool[(idx as usize) % pool.len()].clone());
+            } else if !proxy_url.trim().is_empty() {
+                upstreams.insert(proxy_url.trim().to_string());
+            }
+            if !last_ip.trim().is_empty() {
+                ips.insert(last_ip.trim().to_string());
+            }
+        }
+        (upstreams, ips)
+    }
+
+    /// Resumo leve de rede + progresso do lote aberto para todos os aparelhos isolados (cards ao vivo).
+    pub fn fleet_network_summaries(&self) -> Vec<FleetDeviceNetworkSummary> {
+        let profiles: Vec<(i32, String, String, String, String, String, i32)> = {
+            let conn = self.conn();
+            let mut stmt = match conn.prepare(
+                "SELECT DeviceId, Mode, Status, PauseReason, LastEgressIp, LastEgressResult, BatchSize
+                 FROM ESF_NetworkProfile WHERE Mode != 'direto'",
+            ) {
+                Ok(s) => s,
+                Err(_) => return Vec::new(),
+            };
+            stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i32>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, i64>(6)?.max(1) as i32,
+                ))
+            })
+            .map(|it| it.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+        };
+        let mut out = Vec::with_capacity(profiles.len());
+        for (device_id, mode, status, pause_reason, last_egress_ip, last_egress_result, batch_target) in profiles {
+            let batch_confirmed = self
+                .peek_open_send_batch(device_id)
+                .map(|(_, start)| self.batch_progress(device_id, start).0)
+                .unwrap_or(0);
+            out.push(FleetDeviceNetworkSummary {
+                device_id,
+                mode,
+                status,
+                pause_reason,
+                last_egress_ip,
+                last_egress_result,
+                batch_confirmed,
+                batch_target,
+            });
+        }
+        out
     }
 
     pub fn set_network_profile_status(&self, device_id: i32, status: &str, reason: &str) -> Result<(), String> {
@@ -3289,20 +3497,26 @@ impl Database {
         // de um Mutex não reentrante, e um guard vivo no corpo de um `if let` travaria o banco
         // inteiro ao chamar outro método que também abre conexão.
         let batch_size = self.get_network_profile(device_id).batch_size as i64;
-        let open = self.conn().query_row(
+        let start = self.device_max_attempt_id(device_id);
+        // Leitura, gravação e id na mesma conexão: com aparelhos em paralelo, outra gravação no meio
+        // trocaria o last_insert_rowid. O NOT EXISTS impede dois lotes abertos no mesmo aparelho.
+        let conn = self.conn();
+        let open = || conn.query_row(
             "SELECT BatchId, StartAttemptId FROM ESF_SendBatch WHERE DeviceId=?1 AND ClosedAt IS NULL ORDER BY BatchId DESC LIMIT 1",
             params![device_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         ).optional().ok().flatten();
-        if let Some((batch_id, start_attempt)) = open {
+        if let Some((batch_id, start_attempt)) = open() {
             return (batch_id, start_attempt, batch_size);
         }
-        let start = self.device_max_attempt_id(device_id);
-        let inserted = self.conn().execute(
-            "INSERT INTO ESF_SendBatch (DeviceId, CompanyId, StartAttemptId) VALUES (?1,?2,?3)",
+        match conn.execute(
+            "INSERT INTO ESF_SendBatch (DeviceId, CompanyId, StartAttemptId)
+             SELECT ?1,?2,?3 WHERE NOT EXISTS (SELECT 1 FROM ESF_SendBatch WHERE DeviceId=?1 AND ClosedAt IS NULL)",
             params![device_id, company_id, start],
-        ).is_ok();
-        if !inserted { return (0, 0, batch_size); }
-        (self.conn().last_insert_rowid(), start, batch_size)
+        ) {
+            Ok(1) => (conn.last_insert_rowid(), start, batch_size),
+            Ok(_) => open().map_or((0, 0, batch_size), |(batch_id, start_attempt)| (batch_id, start_attempt, batch_size)),
+            Err(_) => (0, 0, batch_size),
+        }
     }
 
     /// Lote aberto do aparelho, sem criar linha (para telas de status).
@@ -3339,11 +3553,12 @@ impl Database {
     /// Grava a verificação de rota. `phase` diz quando ela rodou: 'pre_lote' (antes de liberar
     /// o lote seguinte), 'fim_lote' (no fechamento) ou 'manual' (botão da tela).
     pub fn record_egress_check(&self, device_id: i32, observed_ip: &str, expected_ips: &str, mode: &str, applied_route: &str, phase: &str, result: &str, detail: &str) -> i64 {
-        let ok = self.conn().execute(
+        let conn = self.conn();
+        let ok = conn.execute(
             "INSERT INTO ESF_EgressCheck (DeviceId, ObservedIp, ExpectedIps, Mode, AppliedRoute, Phase, Result, Detail) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
             params![device_id, observed_ip, expected_ips, mode, applied_route, phase, result, detail],
         ).is_ok();
-        if ok { self.conn().last_insert_rowid() } else { 0 }
+        if ok { conn.last_insert_rowid() } else { 0 }
     }
 
     pub fn last_egress_check(&self, device_id: i32) -> Option<EgressCheckRow> {
@@ -3739,6 +3954,33 @@ impl Database {
                 })
             },
         ).optional()
+    }
+
+    /// Até `limit` contatos pendentes, do mais antigo ao mais novo. Com aparelhos em paralelo, cada um
+    /// pega o primeiro que nenhum outro esteja enviando.
+    pub fn try_get_pending_contacts(&self, campaign_id: i32, limit: i64) -> Result<Vec<Contact>> {
+        let conn = self.pooled_conn()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT ContactId, CampaignId, ContactName, Phone, Status, SentAt
+             FROM ESF_Contact WHERE CampaignId = ?1 AND Status = 'pending' AND ExcluidoEm IS NULL
+             ORDER BY ContactId ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![campaign_id, limit], |row| {
+            Ok(Contact {
+                id: row.get(0)?,
+                campaign_id: row.get(1)?,
+                contact_name: row.get(2)?,
+                phone: row.get(3)?,
+                status: row.get(4)?,
+                sent_at: row.get(5)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Enviados da campanha agora: com aparelhos em paralelo, a foto carregada no início do ciclo envelhece.
+    pub fn campaign_sent_count(&self, campaign_id: i32) -> Result<i32> {
+        self.pooled_conn()?.query_row("SELECT SentContacts FROM ESF_Campaign WHERE CampaignId = ?1", params![campaign_id], |row| row.get(0))
     }
 
     pub fn has_pending_contact(&self, campaign_id: i32) -> bool {
@@ -5054,13 +5296,14 @@ impl Database {
             params![user_id, device_serial],
         );
 
-        self.conn().execute(
+        let conn = self.conn();
+        conn.execute(
             "INSERT INTO ESF_DevicePermissionRequest (AdbDeviceId, UserId, Status, RequestedReason, RequestedAt)
              VALUES (?1, ?2, 'pending', ?3, datetime('now'));",
             params![device_serial, user_id, reason],
         ).map_err(|e| format!("Erro ao registrar pedido de permissão: {}", e))?;
 
-        Ok(self.conn().last_insert_rowid() as i32)
+        Ok(conn.last_insert_rowid() as i32)
     }
 
     pub fn get_permission_requests(&self, company_id: i32) -> Vec<DevicePermissionRequest> {
@@ -5704,10 +5947,10 @@ mod antiban_tests {
         let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
         let chip = Chip { id: 7, device_id: 1, phone_number: "".into(), chip_name: "".into(), status: "livre".into(), restricted_until: None, created_at: "2020-01-01 00:00:00".into() };
         let noon = super::sql_utc(local_utc("2026-06-15 12:00:00"));
-        for i in 0..60 {
+        for i in 0..180 {
             db.conn().execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Outcome,CreatedAt) VALUES(7,1,1,?1,'enviado',?2)", params![format!("1199{:06}", i), noon]).unwrap();
         }
-        // Mesmo critério do teto da rede: 60 tentativas no dia local esgotam o chip até a meia-noite.
+        // Mesmo critério do teto da rede: 180 envios no dia local esgotam o chip até a meia-noite.
         let error = db.reserve_attempt(&chip, 1, 1, "11999990000", "campaign", local_utc("2026-06-15 23:59:30")).unwrap_err();
         assert!(error.contains("Limite do chip"));
         assert!(db.reserve_attempt(&chip, 1, 1, "11999990000", "campaign", local_utc("2026-06-16 00:00:30")).is_ok());
@@ -5719,20 +5962,41 @@ mod antiban_tests {
         let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
         let chip = Chip { id: 8, device_id: 1, phone_number: "".into(), chip_name: "".into(), status: "livre".into(), restricted_until: None, created_at: "2020-01-01 00:00:00".into() };
         let now = local_utc("2026-06-15 12:00:00");
-        assert_eq!(super::chip_limit_at(&db.conn(), &chip, now).unwrap(), (10, 60, 0));
-        // 10 tentativas na última hora, a mais antiga às 11:20: libera às 12:20 (+1 s de folga).
-        for minute in 20..30 {
+        assert_eq!(super::chip_limit_at(&db.conn(), &chip, now).unwrap(), (30, 180, 0));
+        // 30 envios na última hora, o mais antigo às 11:20: libera às 12:20 (+1 s de folga).
+        for minute in 20..50 {
             let at = super::sql_utc(local_utc(&format!("2026-06-15 11:{}:00", minute)));
             db.conn().execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Outcome,CreatedAt) VALUES(8,1,1,'1199999999','enviado',?1)", params![at]).unwrap();
         }
         assert_eq!(super::chip_limit_at(&db.conn(), &chip, now).unwrap().2, 1201);
         // Com o dia também esgotado, vale a espera maior: a meia-noite local.
         let early = super::sql_utc(local_utc("2026-06-15 02:00:00"));
-        for _ in 0..50 {
+        for _ in 0..150 {
             db.conn().execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Outcome,CreatedAt) VALUES(8,1,1,'1199999999','enviado',?1)", params![early]).unwrap();
+        }
+        // Falhas não ocupam o limite do chip: mesmo muitas, a espera continua a da meia-noite.
+        for _ in 0..40 {
+            db.conn().execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Outcome,CreatedAt) VALUES(8,1,1,'1199999999','falhou',?1)", params![super::sql_utc(local_utc("2026-06-15 11:55:00"))]).unwrap();
         }
         let midnight = (local_utc("2026-06-16 00:00:00") - now).num_seconds() as u64;
         assert_eq!(super::chip_limit_at(&db.conn(), &chip, now).unwrap().2, midnight);
+    }
+    #[test]
+    fn falha_nao_ocupa_o_limite_do_chip() {
+        let path = std::env::temp_dir().join(format!("esfera_chip_falha_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
+        let chip = Chip { id: 9, device_id: 1, phone_number: "".into(), chip_name: "".into(), status: "livre".into(), restricted_until: None, created_at: "2020-01-01 00:00:00".into() };
+        let now = local_utc("2026-06-15 12:00:00");
+        let at = super::sql_utc(local_utc("2026-06-15 11:40:00"));
+        for _ in 0..100 {
+            db.conn().execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Outcome,CreatedAt) VALUES(9,1,1,'1199999999','falhou',?1)", params![at]).unwrap();
+        }
+        assert_eq!(super::chip_limit_at(&db.conn(), &chip, now).unwrap().2, 0, "100 falhas na hora não travam o chip");
+        for _ in 0..30 {
+            db.conn().execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Outcome,CreatedAt) VALUES(9,1,1,'1199999999','enviado',?1)", params![at]).unwrap();
+        }
+        assert!(super::chip_limit_at(&db.conn(), &chip, now).unwrap().2 > 0, "30 envios na hora travam");
     }
     #[test]
     fn chip_que_nunca_descansou_esta_livre() {
@@ -6116,7 +6380,7 @@ mod linha_do_aparelho_tests {
                 params![chip.id, format!("1199{:06}", i), sql_utc(chrono::Utc::now() - chrono::TimeDelta::minutes(61 + i))]).unwrap();
         }
         let (hora, dia, espera) = chip_limit_at(&db.conn(), &chip, chrono::Utc::now()).unwrap();
-        assert_eq!((hora, dia), (10, 60));
+        assert_eq!((hora, dia), (30, 180));
         // Pode falhar só perto da meia-noite local (tentativas do dia anterior não contam).
         assert_eq!(espera, 0);
     }
@@ -7871,5 +8135,79 @@ mod detector_tests {
         enviado(&fx, fx.c19, (fx.dev22, W4B, 0), "+5527999990002", "2026-11-17 12:00:00", "554799254497");
         db.conn().execute("INSERT INTO ESF_ReplyInbound(EventId,DeviceId,PhoneDigits,ReceivedAt,Text) VALUES('sem_pacote_business',?1,'2799990002','2026-11-17 12:05:00','oi')", params![fx.dev22]).unwrap();
         assert_eq!(ids(db, "2026-11-17"), vec!["normal", "sem_pacote"]);
+    }
+}
+
+#[cfg(test)]
+mod network_profile_tests {
+    use super::*;
+
+    #[test]
+    fn migracao_e_persistencia_completa_do_network_profile_gateway() {
+        let path = std::env::temp_dir().join(format!("esfera_netprof_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // Simula banco legado sem as novas colunas de gateway.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE ESF_NetworkProfile (
+                    DeviceId INTEGER PRIMARY KEY,
+                    Mode TEXT NOT NULL DEFAULT 'direto',
+                    ProxyUrl TEXT NOT NULL DEFAULT '',
+                    AllowedEgressIps TEXT NOT NULL DEFAULT '',
+                    BatchSize INTEGER NOT NULL DEFAULT 10,
+                    Status TEXT NOT NULL DEFAULT 'ativo',
+                    PauseReason TEXT NOT NULL DEFAULT '',
+                    LastEgressIp TEXT NOT NULL DEFAULT '',
+                    LastEgressAt TEXT NOT NULL DEFAULT '',
+                    LastEgressResult TEXT NOT NULL DEFAULT '',
+                    ConsecutiveFailures INTEGER NOT NULL DEFAULT 0,
+                    UpdatedAt TEXT NOT NULL DEFAULT (datetime('now'))
+                );"
+            ).unwrap();
+        }
+        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
+        let def = db.get_network_profile(99);
+        assert_eq!(def.mode, "direto");
+        assert_eq!(def.batch_size, DEFAULT_BATCH_SIZE);
+        assert_eq!(DEFAULT_GATEWAY_BATCH_SIZE, 5);
+        assert_eq!(def.rotation_policy, "manual");
+        assert!(!def.uses_gateway());
+
+        let input = NetworkProfileInput {
+            mode: "gateway",
+            proxy_url: "socks5://user:pass@1.2.3.4:1080",
+            allowed_egress_ips: "",
+            batch_size: DEFAULT_GATEWAY_BATCH_SIZE,
+            vpn_package: DEFAULT_VPN_PACKAGE,
+            vpn_tunnel: "",
+            lockdown: true,
+            proxy_pool: "socks5://u:p@1.1.1.1:1080\nsocks5://u:p@2.2.2.2:1080",
+            gateway_url: "https://187.77.243.224:8787",
+            gateway_token: "tok-segredo",
+            device_lan_ip: "192.168.1.105",
+            rotate_webhook_url: "https://modem.local/rotate",
+            rotation_policy: "on_batch",
+            forbidden_egress_ips: "177.10.20.30",
+        };
+        db.upsert_network_profile_full(1, &input).unwrap();
+        let loaded = db.get_network_profile(1);
+        assert!(loaded.is_isolated());
+        assert!(loaded.uses_gateway());
+        assert!(!loaded.captures_all_traffic());
+        assert_eq!(loaded.batch_size, 5);
+        assert_eq!(loaded.gateway_url, "https://187.77.243.224:8787");
+        assert_eq!(loaded.gateway_token, "tok-segredo");
+        assert_eq!(loaded.device_lan_ip, "192.168.1.105");
+        assert_eq!(loaded.rotate_webhook_url, "https://modem.local/rotate");
+        assert_eq!(loaded.rotation_policy, "on_batch");
+        assert_eq!(loaded.forbidden_egress_ips, "177.10.20.30");
+        assert_eq!(loaded.current_proxy_index, 0);
+
+        db.advance_proxy_index(1, 1).unwrap();
+        assert_eq!(db.get_network_profile(1).current_proxy_index, 1);
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
     }
 }

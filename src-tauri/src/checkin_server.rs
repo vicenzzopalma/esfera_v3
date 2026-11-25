@@ -25,6 +25,11 @@ pub fn agendar_conexao_adb(alvo: String, desconectar: bool) {
         };
         tokio::task::spawn_blocking(move || {
         let _permissao = permissao;
+        // Check-in de aparelho que já responde: reconectar derrubaria o envio em andamento nele.
+        if crate::adb_manager::AdbManager::adb_target_responds(&alvo) {
+            if let Ok(mut pending) = ADB_PENDENTES.lock() { pending.remove(&alvo); }
+            return;
+        }
         let executar = |acao: &str| {
             let mut cmd = crate::adb_manager::create_cmd("adb");
             cmd.arg(acao).arg(&alvo).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());

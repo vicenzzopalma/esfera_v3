@@ -206,8 +206,11 @@ pub fn fatos_externo(a: &Aviso) -> String {
 
 const EXTERNO_SISTEMA: &str = "Você escreve histórico externo de cobrança em português do Brasil, lido pelo credor: formal, \
 terceira pessoa do plural (ex.: realizamos), um único parágrafo de duas ou três frases. Inclua exatamente a data, os números de \
-telefone e o canal WhatsApp, e diga que a solicitação foi direcionada ao negociador responsável. Nunca cite valores, nunca use a \
-palavra robô, não use emoji, não cite nomes de pessoas, não acrescente fatos, prazos ou promessas. Responda só com o texto.";
+telefone e o canal WhatsApp, e diga que a solicitação foi direcionada ao negociador responsável. Escreva como um escritório \
+de cobrança, bem formal e bem escrito (ex.: 'Na data de hoje, o devedor retornou o nosso contato por meio do WhatsApp ...'; \
+é só um exemplo do tom, não um modelo). O contato é por mensagem: nunca diga ligação, chamada, telefonema nem ligando. Nunca \
+cite valores, nunca use a palavra robô, não use emoji, não cite nomes de pessoas, não acrescente fatos, prazos ou promessas. \
+Responda só com o texto.";
 
 /// Resposta da IA serve? Regras do histórico externo + nada de "robô".
 pub fn externo_ok(base: &str, texto: &str) -> bool {

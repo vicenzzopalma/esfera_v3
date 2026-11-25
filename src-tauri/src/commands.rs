@@ -4557,6 +4557,13 @@ pub async fn launch_virtual_display_stream(
 }
 
 #[tauri::command]
+pub async fn open_whatsapp_app(state: State<'_, AppState>, token: String, serial: String) -> Result<String, String> {
+    authorize_device_serial(&state, &token, &serial)?;
+    tauri::async_runtime::spawn_blocking(move || AdbManager::open_whatsapp_app(&serial))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn send_intent_to_display(
     state: State<'_, AppState>, token: String,
     serial: String,
@@ -5606,21 +5613,97 @@ pub fn set_network_profile(
     vpn_package: String,
     vpn_tunnel: String,
     lockdown: bool,
+    gateway_url: Option<String>,
+    gateway_token: Option<String>,
+    device_lan_ip: Option<String>,
+    proxy_pool: Option<String>,
+    rotate_webhook_url: Option<String>,
+    rotation_policy: Option<String>,
+    forbidden_egress_ips: Option<String>,
 ) -> Result<crate::db::NetworkProfile, String> {
     let device = authorize_device_access(&state, &token, device_id)?;
-    if !matches!(mode.as_str(), "direto" | "wireguard" | "socks5") {
+    if !matches!(mode.as_str(), "direto" | "wireguard" | "gateway" | "socks5") {
         return Err("Modo de rede inválido.".into());
     }
-    if !(1..=1000).contains(&batch_size) { return Err("O lote deve ser entre 1 e 1000 envios.".into()); }
+    let effective_batch = if mode == "gateway" && batch_size <= 0 {
+        crate::db::DEFAULT_GATEWAY_BATCH_SIZE
+    } else {
+        batch_size
+    };
+    if !(1..=1000).contains(&effective_batch) { return Err("O lote deve ser entre 1 e 1000 envios.".into()); }
     for ip in crate::network_manager::parse_list(&allowed_egress_ips) {
         if !crate::network_manager::looks_like_ip(&ip) { return Err(format!("IP autorizado inválido: {}", ip)); }
+    }
+    let forbidden = forbidden_egress_ips.unwrap_or_default();
+    for ip in crate::network_manager::parse_list(&forbidden) {
+        if !crate::network_manager::looks_like_ip(&ip) { return Err(format!("IP bloqueado inválido: {}", ip)); }
     }
     if mode == "socks5" && proxy_url.trim().is_empty() {
         return Err("Informe o endereço do proxy para o modo SOCKS5.".into());
     }
-    state.db.upsert_network_profile(device_id, &mode, &proxy_url, &allowed_egress_ips, batch_size, &vpn_package, &vpn_tunnel, lockdown)?;
+
+    let gw_url_raw = gateway_url.unwrap_or_default();
+    let gw_token = gateway_token.unwrap_or_default();
+    let lan_ip = device_lan_ip.unwrap_or_default();
+    let pool = proxy_pool.unwrap_or_default();
+    let webhook = rotate_webhook_url.unwrap_or_default();
+    let policy_raw = rotation_policy.unwrap_or_else(|| {
+        if mode == "gateway" { "on_batch".to_string() } else { "manual".to_string() }
+    });
+    let policy = if policy_raw.trim().is_empty() {
+        if mode == "gateway" { "on_batch" } else { "manual" }
+    } else {
+        policy_raw.trim()
+    };
+    if !matches!(policy, "on_batch" | "manual") {
+        return Err("Política de rotação inválida (use on_batch ou manual).".into());
+    }
+
+    let gw_url = if mode == "gateway" {
+        let cfg = crate::config::load_config();
+        let effective_url_raw = if gw_url_raw.trim().is_empty() {
+            cfg.gateway_primary_url.trim()
+        } else {
+            gw_url_raw.trim()
+        };
+        let _valid = crate::gateway_client::validate_gateway_url(effective_url_raw)?;
+        if !lan_ip.trim().is_empty() && !crate::network_manager::looks_like_ip(lan_ip.trim()) {
+            return Err("IP LAN/Peer do aparelho inválido.".into());
+        }
+        if !webhook.trim().is_empty() {
+            let w = webhook.trim();
+            if !w.starts_with("http://") && !w.starts_with("https://") {
+                return Err("Webhook de rotação 4G deve começar com http:// ou https://.".into());
+            }
+        }
+        let has_pool = !crate::gateway_client::parse_proxy_pool(&pool).is_empty()
+            || !crate::gateway_client::parse_proxy_pool(&cfg.gateway_global_pool).is_empty();
+        if !has_pool && proxy_url.trim().is_empty() && webhook.trim().is_empty() {
+            return Err("Informe ao menos um proxy no pool (local ou global) ou um webhook de rotação 4G.".into());
+        }
+        gw_url_raw.trim().trim_end_matches('/').to_string()
+    } else {
+        gw_url_raw.trim().to_string()
+    };
+
+    state.db.upsert_network_profile_full(device_id, &crate::db::NetworkProfileInput {
+        mode: &mode,
+        proxy_url: &proxy_url,
+        allowed_egress_ips: &allowed_egress_ips,
+        batch_size: effective_batch,
+        vpn_package: &vpn_package,
+        vpn_tunnel: &vpn_tunnel,
+        lockdown,
+        proxy_pool: &pool,
+        gateway_url: &gw_url,
+        gateway_token: &gw_token,
+        device_lan_ip: &lan_ip,
+        rotate_webhook_url: &webhook,
+        rotation_policy: policy,
+        forbidden_egress_ips: &forbidden,
+    })?;
     let profile = state.db.get_network_profile(device_id);
-    state.db.queue_add_log(device.company_id, "network", "rede", &format!("Perfil de rede do aparelho {} alterado para modo {} (lote de {} confirmados).", device_id, mode, batch_size));
+    state.db.queue_add_log(device.company_id, "network", "rede", &format!("Perfil de rede do aparelho {} alterado para modo {} (lote de {} confirmados, política {}).", device_id, mode, effective_batch, policy));
     Ok(profile)
 }
 
@@ -5659,6 +5742,180 @@ pub async fn check_device_egress_now(state: State<'_, AppState>, token: String, 
     if device.status != "online" { return Err("Aparelho offline: a verificação exige conexão com o aparelho.".into()); }
     let serial = device_serial(&device);
     crate::network_manager::check_device_now(state.db.clone(), device_id, serial).await
+}
+
+/// Executa a troca de IP no Gateway para este aparelho e valida o novo IP de saída.
+#[tauri::command]
+pub async fn rotate_device_egress_now(
+    state: State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+    token: String,
+    device_id: i32,
+) -> Result<crate::db::EgressCheckRow, String> {
+    let device = authorize_device_access(&state, &token, device_id)?;
+    if device.status != "online" {
+        return Err("Aparelho offline: trocar o IP exige conexão com o aparelho.".into());
+    }
+    let serial = device_serial(&device);
+    crate::network_manager::rotate_and_verify(state.db.clone(), device_id, serial, Some(app_handle)).await
+}
+
+/// Lê o IP Wi-Fi (wlan0) atual do aparelho conectado para preencher o perfil Gateway.
+#[tauri::command]
+pub async fn detect_device_lan_ip(
+    state: State<'_, AppState>,
+    token: String,
+    device_id: i32,
+) -> Result<String, String> {
+    let device = authorize_device_access(&state, &token, device_id)?;
+    if device.status != "online" {
+        return Err("Aparelho offline: detectar o IP Wi-Fi exige conexão com o aparelho.".into());
+    }
+    let serial = device_serial(&device);
+    tokio::task::spawn_blocking(move || AdbManager::get_device_lan_ip(&serial))
+        .await
+        .map_err(|e| format!("Falha ao detectar IP Wi-Fi: {}", e))?
+}
+
+/// Testa conectividade e autenticação com o servidor `esfera-gateway`.
+#[tauri::command]
+pub async fn test_gateway_connection(
+    state: State<'_, AppState>,
+    token: String,
+    gateway_url: String,
+    gateway_token: String,
+) -> Result<String, String> {
+    let _session = validate_session(&state.sessions, &token)?;
+    let cfg = crate::config::load_config();
+    let eff_url = if gateway_url.trim().is_empty() { cfg.gateway_primary_url } else { gateway_url };
+    let eff_tok = if gateway_token.trim().is_empty() { cfg.gateway_primary_token } else { gateway_token };
+    tokio::task::spawn_blocking(move || {
+        crate::gateway_client::check_health(&eff_url, &eff_tok)
+    })
+    .await
+    .map_err(|e| format!("Falha ao testar Gateway: {}", e))?
+}
+
+#[tauri::command]
+pub fn get_gateway_global_settings(state: State<'_, AppState>, token: String) -> Result<serde_json::Value, String> {
+    let _session = validate_session(&state.sessions, &token)?;
+    let cfg = crate::config::load_config();
+    Ok(serde_json::json!({
+        "primaryUrl": cfg.gateway_primary_url,
+        "primaryToken": cfg.gateway_primary_token,
+        "fallbackUrl": cfg.gateway_fallback_url,
+        "fallbackToken": cfg.gateway_fallback_token,
+        "officeIp": cfg.gateway_office_ip,
+        "globalPool": cfg.gateway_global_pool,
+    }))
+}
+
+#[tauri::command]
+pub fn save_gateway_global_settings(
+    state: State<'_, AppState>,
+    token: String,
+    primary_url: String,
+    primary_token: String,
+    fallback_url: String,
+    fallback_token: String,
+    office_ip: String,
+    global_pool: String,
+) -> Result<(), String> {
+    let session = validate_session(&state.sessions, &token)?;
+    if session.role == "colaborador" {
+        return Err("Apenas master ou gestor podem alterar o padrão global de Gateway.".into());
+    }
+    if !primary_url.trim().is_empty() {
+        crate::gateway_client::validate_gateway_url(&primary_url)?;
+    }
+    if !fallback_url.trim().is_empty() {
+        crate::gateway_client::validate_gateway_url(&fallback_url)?;
+    }
+    for ip in crate::network_manager::parse_list(&office_ip) {
+        if !crate::network_manager::looks_like_ip(&ip) {
+            return Err(format!("IP do escritório inválido: {}", ip));
+        }
+    }
+    let mut cfg = crate::config::load_config();
+    cfg.gateway_primary_url = primary_url.trim().trim_end_matches('/').to_string();
+    cfg.gateway_primary_token = primary_token.trim().to_string();
+    cfg.gateway_fallback_url = fallback_url.trim().trim_end_matches('/').to_string();
+    cfg.gateway_fallback_token = fallback_token.trim().to_string();
+    cfg.gateway_office_ip = office_ip.trim().to_string();
+    cfg.gateway_global_pool = global_pool.trim().to_string();
+    crate::config::save_config(&cfg)
+}
+
+#[tauri::command]
+pub async fn detect_office_public_ip(state: State<'_, AppState>, token: String) -> Result<String, String> {
+    let _session = validate_session(&state.sessions, &token)?;
+    tokio::task::spawn_blocking(crate::gateway_client::detect_office_public_ip)
+        .await
+        .map_err(|e| format!("Falha ao detectar IP público do escritório: {}", e))?
+}
+
+#[tauri::command]
+pub async fn test_device_proxy_pool(
+    state: State<'_, AppState>,
+    token: String,
+    gateway_url: String,
+    gateway_token: String,
+    proxy_pool: String,
+    forbidden_ips: String,
+) -> Result<Vec<crate::gateway_client::ProxyProbeItem>, String> {
+    let _session = validate_session(&state.sessions, &token)?;
+    let cfg = crate::config::load_config();
+    let eff_url = if gateway_url.trim().is_empty() { cfg.gateway_primary_url.clone() } else { gateway_url };
+    let eff_tok = if gateway_token.trim().is_empty() { cfg.gateway_primary_token.clone() } else { gateway_token };
+    let pool_raw = if proxy_pool.trim().is_empty() { cfg.gateway_global_pool.clone() } else { proxy_pool };
+    let upstreams = crate::gateway_client::parse_proxy_pool(&pool_raw);
+    if upstreams.is_empty() {
+        return Err("Informe ao menos um proxy no pool para testar.".into());
+    }
+    let mut forb = crate::network_manager::parse_list(&forbidden_ips);
+    for o in crate::network_manager::parse_list(&cfg.gateway_office_ip) {
+        if !forb.contains(&o) {
+            forb.push(o);
+        }
+    }
+    tokio::task::spawn_blocking(move || {
+        crate::gateway_client::probe_proxy_pool(&eff_url, &eff_tok, &upstreams, &forb)
+    })
+    .await
+    .map_err(|e| format!("Falha ao testar pool: {}", e))?
+}
+
+#[tauri::command]
+pub async fn provision_device_wireguard_peer(
+    state: State<'_, AppState>,
+    token: String,
+    device_id: i32,
+    gateway_url: String,
+    gateway_token: String,
+) -> Result<crate::gateway_client::WireGuardPeerConfig, String> {
+    let device = authorize_device_access(&state, &token, device_id)?;
+    let cfg = crate::config::load_config();
+    let eff_url = if gateway_url.trim().is_empty() { cfg.gateway_primary_url } else { gateway_url };
+    let eff_tok = if gateway_token.trim().is_empty() { cfg.gateway_primary_token } else { gateway_token };
+    let key = device
+        .esfera_device_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("dev_{}", device.id));
+    tokio::task::spawn_blocking(move || {
+        crate::gateway_client::provision_wireguard_peer(&eff_url, &eff_tok, &key)
+    })
+    .await
+    .map_err(|e| format!("Falha ao provisionar peer WireGuard: {}", e))?
+}
+
+#[tauri::command]
+pub fn get_fleet_network_summary(
+    state: State<'_, AppState>,
+    token: String,
+) -> Result<Vec<crate::db::FleetDeviceNetworkSummary>, String> {
+    let _session = validate_session(&state.sessions, &token)?;
+    Ok(state.db.fleet_network_summaries())
 }
 
 /// Estado completo de rede do aparelho para a tela: perfil, última verificação,

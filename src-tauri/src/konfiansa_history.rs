@@ -78,9 +78,9 @@ pub fn build_text(origem: &str, msgs: &[WaMessageRow]) -> String {
     let devedor = msgs.iter().find(|m| !m.from_me && !m.push_name.trim().is_empty())
         .map(|m| sem_emoji(m.push_name.trim())).unwrap_or_else(|| "Devedor".into());
     let titulo = if origem.trim().is_empty() {
-        format!("ENVIO IA REALESS para {} (devedor)", fmt_phone(destino))
+        format!("ENVIO REALESS para {} (devedor)", fmt_phone(destino))
     } else {
-        format!("ENVIO IA REALESS de {} para {} (devedor)", fmt_phone(origem), fmt_phone(destino))
+        format!("ENVIO REALESS de {} para {} (devedor)", fmt_phone(origem), fmt_phone(destino))
     };
     let mut linhas = vec![titulo, String::new()];
     for m in msgs {
@@ -118,10 +118,14 @@ pub fn build_external(origem: &str, motivo: &str, msgs: &[WaMessageRow]) -> (Str
 
 /// Instrução para a IA escrever o histórico externo (vai como instrução da empresa).
 const EXTERNO_PROMPT: &str = "O texto recebido NÃO é mensagem para o cliente: é uma lista de fatos de um contato de \
-cobrança. Com esses fatos, redija o registro formal para o histórico do processo, lido pelo credor: português formal, \
-terceira pessoa do plural (ex.: realizamos, permanecemos), um único parágrafo de duas ou três frases, sem saudação, \
-sem emoji, sem nomes de pessoas e sem a palavra fatos. Inclua exatamente a data, os números de telefone, o canal \
-WhatsApp e o resultado. Não acrescente fatos, valores, prazos ou promessas.";
+cobrança, às vezes seguida da conversa pelo WhatsApp. Redija o registro para o histórico do processo, lido pelo credor, \
+como um escritório de cobrança: bem formal e bem escrito, primeira pessoa do plural (ex.: entramos em contato, \
+esclarecemos, encaminhamos), um único parágrafo de duas a quatro frases, sem saudação, sem emoji, sem nomes de pessoas \
+e sem a palavra fatos. Conte o que de fato aconteceu neste caso: o que o devedor disse, pediu ou perguntou e o que foi \
+esclarecido ou encaminhado (ex.: 'Na data de hoje, entramos em contato com o devedor por meio do WhatsApp ..., \
+esclarecemos que o débito se refere a ... e o devedor solicitou ...'); isso é só um exemplo do tom, não um modelo: \
+adapte ao caso. Inclua exatamente a data, os números de telefone, o canal WhatsApp e o resultado. O contato é por \
+mensagem: nunca diga ligação, chamada, telefonema nem ligando. Não acrescente fatos, valores, prazos ou promessas.";
 
 /// Resposta da IA serve para o histórico externo? Mantém data, telefones e o resultado.
 pub fn external_ok(base: &str, tipo: i32, texto: &str) -> bool {
@@ -137,11 +141,15 @@ pub fn external_ok(base: &str, tipo: i32, texto: &str) -> bool {
         _ => t.contains("retorno") || t.contains("resposta"),
     };
     let sem_rotulo = !t.contains("fatos") && !t.contains("resultado:") && !t.contains("finalidade:");
-    dados_ok && resultado_ok && sem_rotulo && !t.contains("r$") && texto.chars().count() <= 900
+    // Dono (19/11): a IA escreveu "chamada telefônica"/"ligando" num contato que foi por mensagem.
+    let sem_ligacao = !["chamada", "ligação", "ligações", "ligando", "ligamos", "telefonema"].iter().any(|p| t.contains(p));
+    dados_ok && resultado_ok && sem_rotulo && sem_ligacao && !t.contains("r$") && texto.chars().count() <= 1200
 }
 
 /// Escreve o histórico externo com IA, um provedor depois do outro até um acertar.
-async fn external_by_ai(db: &Arc<Database>, campaign_id: i32, base: &str, tipo: i32) -> Result<String, String> {
+async fn external_by_ai(db: &Arc<Database>, campaign_id: i32, base: &str, tipo: i32, conversa: &str) -> Result<String, String> {
+    // A IA lê os fatos e a conversa (dono, 19/11: o externo conta o que aconteceu); a conferência usa só os fatos.
+    let entrada = if conversa.trim().is_empty() { base.to_string() } else { format!("{}\n\nConversa pelo WhatsApp:\n{}", base, conversa) };
     let db2 = db.clone();
     let chain = tokio::task::spawn_blocking(move || {
         let company = db2.get_campaign_company_id(campaign_id).unwrap_or(1);
@@ -151,7 +159,7 @@ async fn external_by_ai(db: &Arc<Database>, campaign_id: i32, base: &str, tipo: 
     }).await.map_err(|e| e.to_string())??;
     let mut erros = Vec::new();
     for cfg in &chain {
-        match crate::ai_engine::AiEngine::generate_message_chain(std::slice::from_ref(cfg), base, "").await {
+        match crate::ai_engine::AiEngine::generate_message_chain(std::slice::from_ref(cfg), &entrada, "").await {
             Ok(texto) => {
                 let texto = sem_emoji(texto.split_whitespace().collect::<Vec<_>>().join(" ").trim());
                 if external_ok(base, tipo, &texto) { return Ok(texto); }
@@ -161,6 +169,14 @@ async fn external_by_ai(db: &Arc<Database>, campaign_id: i32, base: &str, tipo: 
         }
     }
     Err(format!("Nenhuma IA escreveu o histórico externo: {}", erros.join(" | ")))
+}
+
+/// Conversa para a IA do externo: "Nós:"/"Devedor:", sem emoji, as últimas 40 mensagens.
+pub fn conversa_para_ia(msgs: &[WaMessageRow]) -> String {
+    let inicio = msgs.len().saturating_sub(40);
+    msgs[inicio..].iter().filter(|m| !m.text.trim().is_empty())
+        .map(|m| format!("{}: {}", if m.from_me { "Nós" } else { "Devedor" }, sem_emoji(m.text.trim()).replace('\n', " ")))
+        .collect::<Vec<_>>().join("\n")
 }
 
 /// Hora de fechar a conversa? "recusa" logo após o SAIR; "silencio" após 1 hora parada.
@@ -462,7 +478,7 @@ async fn tick(db: &Arc<Database>) -> Result<(), String> {
                 && db.return_case_exists(&key);
             // O externo é sempre escrito por IA; se nenhuma responder, tenta de novo no próximo minuto.
             let (externo, tipo) = if ja_no_retorno { (String::new(), 0) } else {
-                match external_by_ai(db, conversa[0].campaign_id, &base, tipo).await {
+                match external_by_ai(db, conversa[0].campaign_id, &base, tipo, &conversa_para_ia(&conversa)).await {
                     Ok(t) => (t, tipo),
                     Err(e) => { eprintln!("[KONFIANSA] {}: {}", fmt_phone(&key), e); continue; }
                 }
@@ -603,6 +619,10 @@ mod tests {
         assert!(!external_ok(&base, tipo, &base), "os fatos crus não servem");
         assert!(!external_ok(&base, tipo, "Contato por WhatsApp; houve retorno e foi ao negociador."));
         assert!(!external_ok(&base, TIPO_SEM_INTERESSE, &boa));
+        let ligacao = boa.replace("realizamos contato com o devedor via WhatsApp", "realizamos chamada telefônica ao devedor via WhatsApp");
+        assert!(!external_ok(&base, tipo, &ligacao), "contato por mensagem não vira ligação (19/11)");
+        let conversa = conversa_para_ia(&[enviada, m(1793820478, false, "Mel", "me manda o contrato\nassinado")]);
+        assert_eq!(conversa, "Nós: Oi\nDevedor: me manda o contrato assinado");
     }
 
     #[test]
@@ -614,7 +634,7 @@ mod tests {
         assert_eq!(conversation_origin(&[a.clone(), b], "5547999254497"), "5547996271722");
         assert_eq!(conversation_origin(&[m(1, true, "R", "oi")], "5547996834632"), "5547996834632");
         let t = build_text(&conversation_origin(&[a.clone()], ""), &[a]);
-        assert!(t.starts_with("ENVIO IA REALESS de (47) 99627-1722 para"), "{}", t);
+        assert!(t.starts_with("ENVIO REALESS de (47) 99627-1722 para"), "{}", t);
         assert_eq!(fmt_phone("554796834632"), "(47) 99683-4632");
         assert_eq!(fmt_phone("554733054406"), "(47) 3305-4406");
     }
@@ -651,7 +671,7 @@ mod tests {
         let msgs = [m(1793820390, true, "Realess", "Oi Rf Gravacoes LTDA, tudo certo? ✅"), m(1793820478, false, "Mel Silva", "Favor descadastrar 📲")];
         let t = build_text("5547999254497", &msgs);
         let linhas: Vec<&str> = t.lines().collect();
-        assert_eq!(linhas[0], "ENVIO IA REALESS de (47) 99925-4497 para (11) 99170-3561 (devedor)");
+        assert_eq!(linhas[0], "ENVIO REALESS de (47) 99925-4497 para (11) 99170-3561 (devedor)");
         assert_eq!(linhas[1], "");
         assert!(linhas[2].starts_with('[') && linhas[2].ends_with("] REALESS: Oi Rf Gravacoes LTDA, tudo certo?"), "{}", linhas[2]);
         assert!(linhas[3].ends_with("] Mel Silva: Favor descadastrar"), "{}", linhas[3]);
