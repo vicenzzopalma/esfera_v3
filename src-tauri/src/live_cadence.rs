@@ -1,0 +1,1805 @@
+// ============================================================
+// Esfera v3 — Régua Ao Vivo 15d/30d da carteira da Marcela (live_cadence.rs)
+// Tecnoponto (credor 598), cobradora Marcela (CodCobrador 151 no Konfiansa).
+//
+// Regras puras e testadas: estágio pela idade real do título mais antigo vencido em aberto
+// (15–29 dias -> 15d; 30+ -> 30d, pulando o 15d), travas de pagamento/acordo, um processo por
+// CNPJ a cada 7 dias, idempotência (processo, estágio, assinatura dos títulos), supressões da
+// VPS (conversa ativa/arquivada/aguardando humano travam o CNPJ; opt-out só o telefone) e a
+// carta de 30d com o bloco jurídico travado (a IA só pode mexer na abertura e no fechamento).
+// Tudo falha fechado: Konfiansa ou VPS sem resposta = nada sai.
+// ============================================================
+
+use std::collections::{HashMap, HashSet};
+
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Credor Tecnoponto no Konfiansa.
+pub const MARCELA_CREDOR: i32 = 598;
+/// Cobradora Marcela (Usuario.CodUsuario = Processo.CodCobrador), conferido no Konfiansa em 25/11/2026.
+pub const MARCELA_COBRADOR: i32 = 151;
+/// Situações de processo aceitas (1 Cadastro, 3 Acordo, 9 Quebra de Acordo, 25 Cobrança em andamento, 48 Em cobrança).
+pub const SITUACOES_ACEITAS: [i32; 5] = [1, 3, 9, 25, 48];
+/// Intervalo mínimo entre envios para processos diferentes do mesmo CNPJ.
+pub const CNPJ_INTERVALO_DIAS: i64 = 7;
+/// Janela de conversa recente consultada na VPS.
+pub const JANELA_CONVERSA_DIAS: u32 = 7;
+
+/// Lembrete de fatura vencida (sem SAIR, sem valores).
+pub const DEFAULT_TEMPLATE_15D: &str = "Gostaríamos de informar que sua fatura está VENCIDA. Aproveite para efetuar o pagamento agora mesmo.\n\
+Após a quitação da pendencia e baixa dos valores, será liberado o sistema da TECNOPONTO.\n\
+Caso o débito esteja regularizado, pedimos que nos envie o comprovante de pagamento para devidas baixas.";
+
+/// Aviso de Negativação e Protesto (sem SAIR). O bloco do título até "desconsiderar." é travado.
+pub const DEFAULT_TEMPLATE_30D: &str = "Aviso de Negativação e Protesto\n\n\
+Prezado(a) [EMPRESA] - [CNPJ]\n\n\
+Processo: [PROCESSO]\n\n\
+Informamos que, diante da inércia quanto às notificações anteriores, será iniciado o processo de inclusão do seu nome nos cadastros restritivos de crédito (SPC/Serasa) e protesto em cartório referente aos seguintes títulos:\n\n\
+[TITULOS]\n\n\
+O prazo final para evitar as medidas será em até 48h do envio desta notificação. Após este prazo, as providências serão tomadas sem nova comunicação.\n\n\
+Caso o débito já esteja quitado, por gentileza desconsiderar.\n\n\
+Agradecemos sua compreensão.";
+
+const TITULO_30D: &str = "Aviso de Negativação e Protesto";
+const FIM_BLOCO_30D: &str = "Caso o débito já esteja quitado, por gentileza desconsiderar.";
+/// Aberturas curtas pré-aprovadas (variação determinística anti-ban; "" = sem abertura).
+const ABERTURAS_30D: [&str; 4] = ["", "Bom dia.", "Olá.", "Comunicado importante."];
+/// Fechamentos pré-aprovados.
+const FECHAMENTOS_30D: [&str; 4] = ["Agradecemos sua compreensão.", "Agradecemos a atenção.", "Contamos com sua compreensão.", "Desde já, agradecemos."];
+/// Palavras que a IA nunca pode trazer na abertura/fechamento nem no 15d.
+const PROIBIDAS_IA: [&str; 18] = [
+    "taxa", "emissão", "emissao", "r$", "boleto", "pix", "http", "www", "wa.me", "whatsapp.com", ".com", "sair", "robô", "robo", "prazo", "protesto", "serasa", "cartório",
+];
+
+// ------------------------------------------------------------------
+// Tipos
+// ------------------------------------------------------------------
+
+/// Título do processo no Konfiansa.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KonfiansaTitle {
+    pub titulo: String,
+    pub especie: String,
+    pub vencimento: NaiveDate,
+    /// Tem recebimento lançado (ProcessoRecebimentoTitulo).
+    pub pago: bool,
+    /// Encerrado no Konfiansa (DtaEncerrado/TipEncerrado): quitado aqui ou em outro processo.
+    pub quitado_em_outro: bool,
+}
+
+/// Boleto/PIX/parcela de acordo do processo.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KonfiansaCharge {
+    pub qtd_parcelas: i32,
+    pub vencimento: NaiveDate,
+    pub recebido: bool,
+    pub cancelado: bool,
+}
+
+/// Processo da carteira da Marcela com tudo o que a régua precisa decidir.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KonfiansaProcessCandidate {
+    pub processo: i64,
+    pub devedor: i64,
+    pub situacao: i32,
+    pub empresa: String,
+    /// Só dígitos.
+    pub cnpj: String,
+    pub titulos: Vec<KonfiansaTitle>,
+    pub cobrancas: Vec<KonfiansaCharge>,
+    /// Celulares na ordem de preferência do cadastro (qualificados primeiro).
+    pub telefones: Vec<String>,
+}
+
+/// Situação de um telefone na VPS.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct VpsPhoneFlags {
+    #[serde(default)]
+    pub optout: bool,
+    #[serde(default)]
+    pub arquivada: bool,
+    #[serde(default)]
+    pub conversa_ativa: bool,
+    #[serde(default)]
+    pub aguardando_humano: bool,
+}
+
+/// Resposta da VPS para um documento (CNPJ/CPF).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct VpsSuppressionResult {
+    pub cnpj_suprimido: bool,
+    #[serde(default)]
+    pub motivos_cnpj: Vec<String>,
+    #[serde(default)]
+    pub telefones: HashMap<String, VpsPhoneFlags>,
+}
+
+/// Decisão da régua para um processo. `blocked = None` e `stage = Some` = pode enviar.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CadenceDecision {
+    pub processo: i64,
+    pub devedor: i64,
+    pub situacao: i32,
+    pub empresa: String,
+    pub cnpj: String,
+    pub stage: Option<String>,
+    pub phone: Option<String>,
+    pub titulos_lines: Vec<String>,
+    pub signature: String,
+    pub dias_atraso: i64,
+    pub blocked: Option<String>,
+}
+
+// ------------------------------------------------------------------
+// Elegibilidade
+// ------------------------------------------------------------------
+
+fn digits(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_digit()).collect()
+}
+
+/// Celular brasileiro no formato 55 + DDD + 9XXXXXXXX; fixo e lixo ficam de fora.
+pub fn normalize_mobile(raw: &str) -> Option<String> {
+    let d = digits(raw);
+    let d = d.trim_start_matches('0').to_string();
+    let local = if (d.len() == 12 || d.len() == 13) && d.starts_with("55") { d[2..].to_string() } else { d };
+    let local = if local.len() == 10 && matches!(local.as_bytes()[2], b'6'..=b'9') { format!("{}9{}", &local[..2], &local[2..]) } else { local };
+    (local.len() == 11 && local.as_bytes()[2] == b'9' && local[..2].bytes().all(|b| b != b'0')).then(|| format!("55{}", local))
+}
+
+/// Linha de `[TITULOS]`: `<ESPECIE> - <TITULO> - <DD/MM/AAAA>`.
+pub fn title_line(t: &KonfiansaTitle) -> String {
+    format!("{} - {} - {}", t.especie.trim(), t.titulo.trim(), t.vencimento.format("%d/%m/%Y"))
+}
+
+/// Assinatura dos títulos vencidos elegíveis (ordem não importa).
+pub fn titles_signature(lines: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut v: Vec<&str> = lines.iter().map(|s| s.trim()).collect();
+    v.sort_unstable();
+    hex::encode(Sha256::digest(v.join("\n").as_bytes()))[..16].to_string()
+}
+
+fn decision_base(c: &KonfiansaProcessCandidate) -> CadenceDecision {
+    CadenceDecision {
+        processo: c.processo,
+        devedor: c.devedor,
+        situacao: c.situacao,
+        empresa: c.empresa.clone(),
+        cnpj: digits(&c.cnpj),
+        stage: None,
+        phone: None,
+        titulos_lines: vec![],
+        signature: String::new(),
+        dias_atraso: 0,
+        blocked: None,
+    }
+}
+
+fn block(mut d: CadenceDecision, motivo: &str) -> CadenceDecision {
+    d.stage = None;
+    d.phone = None;
+    d.blocked = Some(motivo.to_string());
+    d
+}
+
+fn evaluate_one(
+    c: &KonfiansaProcessCandidate,
+    today: NaiveDate,
+    vps: &HashMap<String, VpsSuppressionResult>,
+    local_optouts: &HashSet<String>,
+    sent_signatures: &HashSet<(i64, String, String)>,
+) -> CadenceDecision {
+    let mut d = decision_base(c);
+    if !SITUACOES_ACEITAS.contains(&c.situacao) {
+        return block(d, "situacao_fora");
+    }
+    let abertos: Vec<&KonfiansaTitle> = c.titulos.iter().filter(|t| !t.pago && !t.quitado_em_outro).collect();
+    let mut vencidos: Vec<&KonfiansaTitle> = abertos.iter().copied().filter(|t| t.vencimento < today).collect();
+    if vencidos.is_empty() {
+        return block(d, if abertos.is_empty() { "ja_pago" } else { "abaixo_15d" });
+    }
+    vencidos.sort_by(|a, b| (a.vencimento, a.titulo.as_str()).cmp(&(b.vencimento, b.titulo.as_str())));
+    d.titulos_lines = vencidos.iter().map(|t| title_line(t)).collect();
+    d.signature = titles_signature(&d.titulos_lines);
+    d.dias_atraso = (today - vencidos[0].vencimento).num_days();
+    // Pagamento recebido aguardando baixa; acordo vivo ou cobrança ainda no prazo.
+    let vivas: Vec<&KonfiansaCharge> = c.cobrancas.iter().filter(|x| !x.cancelado).collect();
+    if vivas.iter().any(|x| x.recebido) {
+        return block(d, "ja_pago");
+    }
+    if vivas.iter().any(|x| x.qtd_parcelas > 1 || x.vencimento >= today) {
+        return block(d, "acordo_ativo");
+    }
+    let stage = match d.dias_atraso {
+        n if n >= 30 => "30d",
+        n if n >= 15 => "15d",
+        _ => return block(d, "abaixo_15d"),
+    };
+    if sent_signatures.contains(&(c.processo, stage.to_string(), d.signature.clone())) {
+        return block(d, "ja_enviado");
+    }
+    // Celulares válidos do cadastro (sem repetir).
+    let mut celulares: Vec<String> = Vec::new();
+    for t in &c.telefones {
+        if let Some(m) = normalize_mobile(t) {
+            if !celulares.contains(&m) { celulares.push(m); }
+        }
+    }
+    if celulares.is_empty() {
+        return block(d, "sem_telefone_valido");
+    }
+    // VPS: sem resposta para o documento = não envia.
+    let Some(res) = vps.get(&d.cnpj) else { return block(d, "vps_sem_resposta"); };
+    if res.cnpj_suprimido {
+        let motivo = ["conversa_ativa", "aguardando_humano", "arquivada"].into_iter()
+            .find(|m| res.motivos_cnpj.iter().any(|x| x == m)).unwrap_or("conversa_ativa");
+        return block(d, motivo);
+    }
+    for (flag, motivo) in [
+        (res.telefones.values().any(|f| f.conversa_ativa), "conversa_ativa"),
+        (res.telefones.values().any(|f| f.aguardando_humano), "aguardando_humano"),
+        (res.telefones.values().any(|f| f.arquivada), "arquivada"),
+    ] {
+        if flag { return block(d, motivo); }
+    }
+    let key = crate::db::Database::opt_out_key;
+    let optout_vps = |tel: &str| res.telefones.iter().any(|(k, f)| f.optout && key(k) == key(tel));
+    match celulares.into_iter().find(|tel| !local_optouts.contains(&key(tel)) && !optout_vps(tel)) {
+        Some(tel) => {
+            d.stage = Some(stage.to_string());
+            d.phone = Some(tel);
+            d
+        }
+        None => block(d, "optout_telefone"),
+    }
+}
+
+/// Decide a régua para cada processo da carteira. `sent_signatures`: (processo, estágio,
+/// assinatura) já enviados; `recent_cnpj_sends`: último envio da régua por CNPJ (dígitos);
+/// `local_optouts`: chaves (`opt_out_key`) descartadas localmente (opt-out em qualquer empresa e
+/// números sem WhatsApp). No máximo 1 processo por CNPJ: 30d antes de 15d, o mais antigo antes.
+pub fn evaluate_candidates(
+    candidates: &[KonfiansaProcessCandidate],
+    today: NaiveDate,
+    vps: &HashMap<String, VpsSuppressionResult>,
+    local_optouts: &HashSet<String>,
+    sent_signatures: &HashSet<(i64, String, String)>,
+    recent_cnpj_sends: &HashMap<String, NaiveDate>,
+) -> Vec<CadenceDecision> {
+    let mut out: Vec<CadenceDecision> = candidates.iter().map(|c| evaluate_one(c, today, vps, local_optouts, sent_signatures)).collect();
+    let mut por_cnpj: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, d) in out.iter().enumerate() {
+        if d.blocked.is_none() { por_cnpj.entry(d.cnpj.clone()).or_default().push(i); }
+    }
+    for (cnpj, mut idx) in por_cnpj {
+        let recente = recent_cnpj_sends.get(&cnpj).map(|dt| (today - *dt).num_days() < CNPJ_INTERVALO_DIAS).unwrap_or(false);
+        if recente {
+            for i in idx { out[i] = block(out[i].clone(), "cnpj_intervalo"); }
+            continue;
+        }
+        idx.sort_by_key(|&i| (out[i].stage.as_deref() != Some("30d"), -out[i].dias_atraso, out[i].processo));
+        for &i in &idx[1..] { out[i] = block(out[i].clone(), "cnpj_outro_processo"); }
+    }
+    out
+}
+
+// ------------------------------------------------------------------
+// Textos: 30d com bloco jurídico travado e 15d com os 3 fatos
+// ------------------------------------------------------------------
+
+fn normalize_text(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n").trim().to_string()
+}
+
+/// Bloco travado (do título até "desconsiderar.") do modelo padrão, com os marcadores.
+fn locked_core_template() -> &'static str {
+    let fim = DEFAULT_TEMPLATE_30D.find(FIM_BLOCO_30D).expect("bloco do 30d") + FIM_BLOCO_30D.len();
+    &DEFAULT_TEMPLATE_30D[..fim]
+}
+
+/// O modelo de 30d mantém o bloco jurídico exato; depois dele só pode vir um fechamento curto.
+pub fn locked_30d_template_ok(template: &str) -> bool {
+    let t = normalize_text(template);
+    let core = locked_core_template();
+    let Some(rest) = t.strip_prefix(core) else { return false; };
+    let rest = rest.trim();
+    rest.is_empty() || (!rest.contains('\n') && valid_ai_fragment(rest))
+}
+
+/// Trecho curto livre (abertura/fechamento): uma linha, sem números, sem marcador, sem link e sem
+/// nenhuma palavra que mexa no conteúdo jurídico ou fale de taxa/boleto/PIX.
+pub fn valid_ai_fragment(s: &str) -> bool {
+    let t = s.trim();
+    let low = t.to_lowercase();
+    !t.is_empty()
+        && t.chars().count() <= 80
+        && !t.contains('\n')
+        && !t.chars().any(|c| c.is_ascii_digit() || matches!(c, '[' | ']' | '{' | '}' | '<' | '>' | '/' | '@'))
+        && !PROIBIDAS_IA.iter().any(|p| low.contains(p))
+        && !low.split(|c: char| !c.is_alphanumeric()).any(|w| w == "ia")
+}
+
+fn render_30d_core(empresa: &str, cnpj: &str, processo: i64, titulos_lines: &[String]) -> String {
+    locked_core_template()
+        .replace("[EMPRESA]", empresa.trim())
+        .replace("[CNPJ]", cnpj.trim())
+        .replace("[PROCESSO]", &processo.to_string())
+        .replace("[TITULOS]", &titulos_lines.iter().map(|l| l.trim()).collect::<Vec<_>>().join("\n"))
+}
+
+fn check_30d_fields(empresa: &str, cnpj: &str, processo: i64, titulos_lines: &[String]) -> Result<(), String> {
+    if empresa.trim().is_empty() { return Err("campo_vazio: EMPRESA".into()); }
+    if digits(cnpj).is_empty() { return Err("campo_vazio: CNPJ".into()); }
+    if processo <= 0 { return Err("campo_vazio: PROCESSO".into()); }
+    if titulos_lines.is_empty() || titulos_lines.iter().any(|l| l.trim().is_empty() || l.contains('\n')) {
+        return Err("campo_vazio: TITULOS".into());
+    }
+    Ok(())
+}
+
+/// Monta o Aviso de Negativação e Protesto. A IA só entra na abertura (depois do título) e no
+/// fechamento; saída fora das regras é descartada e entra a variação pré-aprovada escolhida por
+/// `seed`. O texto final passa por `verify_30d_invariants` (erro = não envia).
+pub fn build_locked_30d_message(
+    template: &str,
+    empresa: &str,
+    cnpj: &str,
+    processo: i64,
+    titulos_lines: &[String],
+    ai_opening: Option<&str>,
+    ai_closing: Option<&str>,
+    seed: u64,
+) -> Result<String, String> {
+    if !locked_30d_template_ok(template) {
+        return Err("O modelo de 30d precisa manter o bloco jurídico exato (do título até \"desconsiderar.\").".into());
+    }
+    check_30d_fields(empresa, cnpj, processo, titulos_lines)?;
+    let t = normalize_text(template);
+    let fechamento_modelo = t[locked_core_template().len()..].trim().to_string();
+    let abertura = match ai_opening.map(str::trim) {
+        Some(a) if valid_ai_fragment(a) => a.to_string(),
+        _ => ABERTURAS_30D[(seed % ABERTURAS_30D.len() as u64) as usize].to_string(),
+    };
+    let fechamento = match ai_closing.map(str::trim) {
+        Some(f) if valid_ai_fragment(f) => f.to_string(),
+        _ => {
+            let i = ((seed / ABERTURAS_30D.len() as u64) % FECHAMENTOS_30D.len() as u64) as usize;
+            if i == 0 && !fechamento_modelo.is_empty() { fechamento_modelo } else { FECHAMENTOS_30D[i].to_string() }
+        }
+    };
+    let core = render_30d_core(empresa, cnpj, processo, titulos_lines);
+    let corpo = core.strip_prefix(TITULO_30D).unwrap_or(&core).trim_start();
+    let mut partes = vec![TITULO_30D.to_string()];
+    if !abertura.is_empty() { partes.push(abertura); }
+    partes.push(corpo.to_string());
+    partes.push(fechamento);
+    let texto = partes.join("\n\n");
+    verify_30d_invariants(&texto, empresa, cnpj, processo, titulos_lines)?;
+    Ok(texto)
+}
+
+/// Conferência final do 30d, caractere a caractere: título, bloco jurídico com empresa, CNPJ,
+/// processo, todos os títulos e o prazo de 48h intactos; fora do bloco só abertura e fechamento
+/// curtos; nenhum marcador, link, valor ou menção a taxa.
+pub fn verify_30d_invariants(final_text: &str, empresa: &str, cnpj: &str, processo: i64, titulos_lines: &[String]) -> Result<(), String> {
+    check_30d_fields(empresa, cnpj, processo, titulos_lines)?;
+    let texto = normalize_text(final_text);
+    let core = render_30d_core(empresa, cnpj, processo, titulos_lines);
+    let corpo = core.strip_prefix(TITULO_30D).unwrap_or(&core).trim_start().to_string();
+    let Some(resto) = texto.strip_prefix(TITULO_30D) else { return Err("bloco_alterado: título".into()); };
+    let resto = resto.strip_prefix("\n\n").ok_or("bloco_alterado: título")?;
+    let Some(pos) = resto.find(&corpo) else { return Err("bloco_alterado: conteúdo jurídico ou dados do Konfiansa".into()); };
+    let abertura = resto[..pos].trim();
+    if !abertura.is_empty() && !valid_ai_fragment(abertura) {
+        return Err("bloco_alterado: abertura fora do padrão".into());
+    }
+    let fechamento = resto[pos + corpo.len()..].trim();
+    if fechamento.is_empty() || !valid_ai_fragment(fechamento) {
+        return Err("bloco_alterado: fechamento fora do padrão".into());
+    }
+    let sobras = crate::body_vars::find_unresolved_markers(&texto);
+    if !sobras.is_empty() {
+        return Err(format!("campo_vazio: {}", sobras.join(", ")));
+    }
+    let low = texto.to_lowercase();
+    if low.contains("taxa") || low.contains("r$") || crate::dispatcher::find_link(&texto).is_some() {
+        return Err("bloco_alterado: valor, taxa ou link".into());
+    }
+    Ok(())
+}
+
+/// Resposta da IA para o 15d serve? Mantém os 3 fatos (vencida, sistema da TECNOPONTO liberado,
+/// comprovante), sem números, valores, taxa, link, marcador nem SAIR.
+pub fn valid_15d_variant(s: &str) -> bool {
+    let t = normalize_text(s);
+    let low = t.to_lowercase();
+    !t.is_empty()
+        && t.chars().count() <= 600
+        && low.contains("vencid")
+        && low.contains("tecnoponto")
+        && low.contains("comprovante")
+        && !t.chars().any(|c| c.is_ascii_digit() || matches!(c, '[' | ']' | '{' | '}' | '<' | '>' | '@'))
+        && !["taxa", "emissão", "emissao", "r$", "boleto", "pix", "http", "www", "wa.me", ".com", "sair", "robô", "robo"].iter().any(|p| low.contains(p))
+        && !low.split(|c: char| !c.is_alphanumeric()).any(|w| w == "ia")
+}
+
+/// Lembrete de 15d: o modelo com [EMPRESA]/[NOME] preenchidos pela razão social; a variação da
+/// IA só substitui o modelo se passar em `valid_15d_variant`. Marcador sem valor = erro.
+pub fn build_15d_message(template: &str, empresa: &str, ai_text: Option<&str>) -> Result<String, String> {
+    let mut campos = HashMap::new();
+    if !empresa.trim().is_empty() { campos.insert("empresa".to_string(), empresa.trim().to_string()); }
+    let base = normalize_text(&crate::body_vars::render_contact_vars(template, empresa, &campos));
+    let sobras = crate::body_vars::find_unresolved_markers(&base);
+    if !sobras.is_empty() {
+        return Err(format!("campo_vazio: {}", sobras.join(", ")));
+    }
+    if base.is_empty() {
+        return Err("campo_vazio: modelo de 15d vazio".into());
+    }
+    Ok(match ai_text {
+        Some(a) if valid_15d_variant(a) => normalize_text(a),
+        _ => base,
+    })
+}
+
+// ------------------------------------------------------------------
+// Variação leve por IA (15d e 30d)
+// A IA reescreve só o que pode variar: abertura e fechamento do 30d (o bloco jurídico nunca vai
+// para a IA) e o lembrete do 15d (o modelo, sem os dados do devedor). Toda saída passa pelas
+// travas determinísticas (`valid_ai_fragment`, `valid_15d_variant`, `verify_30d_invariants`);
+// falha, demora ou quebra de regra = sai o texto pré-aprovado.
+// ------------------------------------------------------------------
+
+/// Variação de um item. `None` = sai a abertura/fechamento/texto pré-aprovado.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CadenceAiVariation {
+    pub opening: Option<String>,
+    pub closing: Option<String>,
+    pub text_15d: Option<String>,
+}
+
+impl CadenceAiVariation {
+    pub fn is_empty(&self) -> bool {
+        self.opening.is_none() && self.closing.is_none() && self.text_15d.is_none()
+    }
+}
+
+/// Itens que recebem IA por ciclo; os demais saem com a variação pré-aprovada.
+const IA_ITENS_POR_CICLO: usize = 12;
+/// Tempo máximo de cada pedido à cadeia de IA.
+const IA_TIMEOUT_SECS: u64 = 120;
+/// Instrução da régua (subordinada às regras fixas do motor de IA).
+const IA_PROMPT_REGUA: &str = "Variação leve: troque poucas palavras e mantenha o mesmo sentido, o mesmo tom formal e o mesmo tamanho aproximado. \
+Não cite taxa, taxa de emissão, valores, boleto, PIX, links, números nem a palavra SAIR. Não acrescente prazos, datas, consequências, saudação ou despedida que não estejam no texto.";
+
+/// Abertura e fechamento pré-aprovados de um item (mesmo `seed` do fallback). São a base que a IA
+/// varia; a abertura vazia vira "Comunicado importante." só como base para a IA.
+pub fn approved_30d_fragments(template: &str, seed: u64) -> (String, String) {
+    let abertura = ABERTURAS_30D[(seed % ABERTURAS_30D.len() as u64) as usize];
+    let abertura = if abertura.is_empty() { "Comunicado importante." } else { abertura };
+    let fechamento_modelo = if locked_30d_template_ok(template) {
+        normalize_text(template)[locked_core_template().len()..].trim().to_string()
+    } else {
+        String::new()
+    };
+    let i = ((seed / ABERTURAS_30D.len() as u64) % FECHAMENTOS_30D.len() as u64) as usize;
+    let fechamento = if i == 0 && !fechamento_modelo.is_empty() { fechamento_modelo } else { FECHAMENTOS_30D[i].to_string() };
+    (abertura.to_string(), fechamento)
+}
+
+/// Limpa a resposta da IA para abertura/fechamento: tira aspas e espaços repetidos. `None` se não
+/// passar em `valid_ai_fragment`.
+pub fn clean_ai_fragment(raw: &str) -> Option<String> {
+    let t = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '“' | '”' | '*')).trim();
+    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    valid_ai_fragment(&t).then_some(t)
+}
+
+/// Variação do 15d: a IA recebe o modelo (sem dados do devedor). Marcadores do modelo precisam
+/// voltar intactos; depois de preenchidos, o texto passa em `valid_15d_variant`.
+pub fn render_15d_ai(template: &str, empresa: &str, raw: &str) -> Option<String> {
+    let modelo = normalize_text(template);
+    if crate::body_vars::find_unresolved_markers(&modelo).iter().any(|m| !raw.contains(m.as_str())) {
+        return None;
+    }
+    let mut campos = HashMap::new();
+    if !empresa.trim().is_empty() { campos.insert("empresa".to_string(), empresa.trim().to_string()); }
+    let texto = normalize_text(&crate::body_vars::render_contact_vars(raw, empresa, &campos));
+    (crate::body_vars::find_unresolved_markers(&texto).is_empty() && valid_15d_variant(&texto)).then_some(texto)
+}
+
+/// Texto final com a variação da IA. Se a variação não fechar as travas, cai no pré-aprovado.
+pub fn message_for_with_ai(cfg: &LiveCadenceConfig, d: &CadenceDecision, ai: &CadenceAiVariation) -> Result<String, String> {
+    let com_ia = match d.stage.as_deref() {
+        Some("30d") => build_locked_30d_message(&cfg.template_30d, &d.empresa, &fmt_document(&d.cnpj), d.processo, &d.titulos_lines, ai.opening.as_deref(), ai.closing.as_deref(), d.processo as u64),
+        Some("15d") => build_15d_message(&cfg.template_15d, &d.empresa, ai.text_15d.as_deref()),
+        _ => return Err("estágio inválido".into()),
+    };
+    match com_ia {
+        Ok(t) => Ok(t),
+        Err(_) if !ai.is_empty() => message_for(cfg, d),
+        Err(e) => Err(e),
+    }
+}
+
+/// Cadeia de IA da empresa (a mesma das campanhas), com a instrução da régua.
+pub fn cadence_ai_chain(db: &Database, company_id: i32) -> Vec<crate::db::AiConfig> {
+    let config = db.get_ai_config(company_id).unwrap_or_else(|| crate::db::AiConfig {
+        company_id,
+        provider: "groq".to_string(),
+        model: "openai/gpt-oss-120b".to_string(),
+        temperature: 0.7,
+        system_prompt: String::new(),
+        api_key: String::new(),
+        endpoint: String::new(),
+    });
+    let mut chain = crate::dispatcher::build_ai_fallback_chain(db, company_id, &config);
+    for c in chain.iter_mut() { c.system_prompt = IA_PROMPT_REGUA.to_string(); }
+    chain
+}
+
+/// Pede a variação à IA. Qualquer falha vira `None` no campo (fallback pré-aprovado).
+pub async fn generate_ai_variation(chain: &[crate::db::AiConfig], cfg: &LiveCadenceConfig, d: &CadenceDecision) -> CadenceAiVariation {
+    if chain.is_empty() { return CadenceAiVariation::default(); }
+    let pedir = |base: String| async move {
+        match tokio::time::timeout(std::time::Duration::from_secs(IA_TIMEOUT_SECS), crate::ai_engine::AiEngine::generate_message_chain(chain, &base, "")).await {
+            Ok(Ok(t)) => Some(t),
+            _ => None,
+        }
+    };
+    match d.stage.as_deref() {
+        Some("30d") => {
+            let (abertura, fechamento) = approved_30d_fragments(&cfg.template_30d, d.processo as u64);
+            let (a, f) = tokio::join!(pedir(abertura), pedir(fechamento));
+            CadenceAiVariation {
+                opening: a.and_then(|t| clean_ai_fragment(&t)),
+                closing: f.and_then(|t| clean_ai_fragment(&t)),
+                text_15d: None,
+            }
+        }
+        Some("15d") => CadenceAiVariation {
+            text_15d: pedir(normalize_text(&cfg.template_15d)).await.and_then(|t| render_15d_ai(&cfg.template_15d, &d.empresa, &t)),
+            ..Default::default()
+        },
+        _ => CadenceAiVariation::default(),
+    }
+}
+
+/// Variação guardada por item (processo, estágio, assinatura, modelos): o texto de um item
+/// pendente não muda a cada ciclo e a IA não é chamada de novo para ele.
+type AiCacheKey = (i64, String, String, u64);
+static AI_CACHE: std::sync::Mutex<Option<HashMap<AiCacheKey, CadenceAiVariation>>> = std::sync::Mutex::new(None);
+
+fn ai_cache_key(cfg: &LiveCadenceConfig, d: &CadenceDecision) -> AiCacheKey {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    cfg.template_15d.hash(&mut h);
+    cfg.template_30d.hash(&mut h);
+    (d.processo, d.stage.clone().unwrap_or_default(), d.signature.clone(), h.finish())
+}
+
+fn cached_ai_variation(cfg: &LiveCadenceConfig, d: &CadenceDecision) -> Option<CadenceAiVariation> {
+    AI_CACHE.lock().ok()?.as_ref()?.get(&ai_cache_key(cfg, d)).cloned()
+}
+
+fn store_ai_variation(cfg: &LiveCadenceConfig, d: &CadenceDecision, v: CadenceAiVariation) {
+    if let Ok(mut g) = AI_CACHE.lock() {
+        let mapa = g.get_or_insert_with(HashMap::new);
+        if mapa.len() > 5000 { mapa.clear(); }
+        mapa.insert(ai_cache_key(cfg, d), v);
+    }
+}
+
+/// Teste sintético de 30d no número pessoal do dono (sem processo no Konfiansa): dados fictícios,
+/// mesmo render + variação por IA + bolha única. Nunca grava item da fila nem histórico no Konfiansa.
+pub const TESTE_SINTETICO_FONE: &str = "5575988052539";
+
+pub fn synthetic_30d_decision() -> CadenceDecision {
+    CadenceDecision {
+        processo: 123,
+        devedor: 0,
+        situacao: 25,
+        empresa: "EMPRESA TESTE LTDA".into(),
+        cnpj: "00000000000100".into(),
+        stage: Some("30d".into()),
+        phone: Some(TESTE_SINTETICO_FONE.into()),
+        titulos_lines: vec!["DP - 1001 - 01/09/2026".into(), "DP - 1002 - 01/10/2026".into()],
+        signature: "teste-sintetico".into(),
+        dias_atraso: 85,
+        blocked: None,
+    }
+}
+
+/// Carta sintética de 30d (com IA quando houver) já conferida pelas invariantes. Devolve o texto
+/// e se a IA entrou (abertura ou fechamento).
+pub async fn synthetic_30d_message(db: std::sync::Arc<Database>) -> Result<(String, bool), String> {
+    let cfg = db.live_cadence_config();
+    let d = synthetic_30d_decision();
+    let db2 = db.clone();
+    let company = cfg.company_id;
+    let chain = tokio::task::spawn_blocking(move || cadence_ai_chain(&db2, company)).await.map_err(|e| e.to_string())?;
+    let ai = generate_ai_variation(&chain, &cfg, &d).await;
+    let texto = message_for_with_ai(&cfg, &d, &ai)?;
+    verify_30d_invariants(&texto, &d.empresa, &fmt_document(&d.cnpj), d.processo, &d.titulos_lines)?;
+    Ok((texto, !ai.is_empty()))
+}
+
+/// Envia a carta sintética só para o número de teste do dono, pelo primeiro celular autorizado
+/// da régua. Sem item na fila e sem histórico no Konfiansa.
+pub async fn send_synthetic_30d(db: std::sync::Arc<Database>) -> Result<String, String> {
+    let (texto, _) = synthetic_30d_message(db.clone()).await?;
+    let cfg = db.live_cadence_config();
+    let Some((device, serial)) = pick_device(&db, &cfg) else {
+        return Err("Nenhum celular autorizado da régua está online.".into());
+    };
+    let campanha = db.ensure_live_cadence_campaign(cfg.company_id, "teste")?;
+    crate::dispatcher::send_cadence_message(db.clone(), device, serial, TESTE_SINTETICO_FONE.to_string(), texto.clone(), campanha).await?;
+    db.live_cadence_log("info", "teste_sintetico", "carta sintética de 30d enviada ao número de teste do dono (sem histórico no Konfiansa)");
+    Ok(texto)
+}
+
+// ------------------------------------------------------------------
+// Konfiansa (somente leitura)
+// ------------------------------------------------------------------
+
+fn in_list(ids: &[i64]) -> String {
+    ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+}
+
+/// Títulos da carteira (credor + cobrador) nas situações aceitas, com a data do servidor.
+/// `Encerrado`: título encerrado no Konfiansa; `Recebido`: tem recebimento lançado.
+pub fn query_marcela_portfolio_sql(credor: i32, cobrador: i32) -> String {
+    query_marcela_portfolio_sql_for(credor, cobrador, None)
+}
+
+/// Igual a `query_marcela_portfolio_sql`, opcionalmente só de um processo (revalidação no envio).
+pub fn query_marcela_portfolio_sql_for(credor: i32, cobrador: i32, processo: Option<i64>) -> String {
+    let filtro = processo.map(|p| format!(" AND p.CodProcesso={}", p)).unwrap_or_default();
+    let situacoes = SITUACOES_ACEITAS.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(",");
+    format!(
+        "SELECT p.CodProcesso AS Processo, p.CodDevedor AS Devedor, p.CodProcessoSituacao AS Situacao, \
+         ISNULL(c.NomCliente,'') AS Empresa, ISNULL(c.NumCpfCnpj,'') AS Cnpj, \
+         ISNULL(t.CodEspecie,'') AS Especie, ISNULL(t.CodTitulo,'') AS Titulo, \
+         CONVERT(varchar(10), t.DtaVencimento, 23) AS Vencimento, \
+         CASE WHEN t.DtaEncerrado IS NOT NULL OR t.TipEncerrado IS NOT NULL THEN 1 ELSE 0 END AS Encerrado, \
+         CASE WHEN EXISTS (SELECT 1 FROM ProcessoRecebimentoTitulo r WHERE r.CodProcesso=t.CodProcesso AND r.CodTitulo=t.CodTitulo \
+              AND ISNULL(r.CodParcela,'')=ISNULL(t.CodParcela,'')) THEN 1 ELSE 0 END AS Recebido, \
+         CONVERT(varchar(10), CAST(GETDATE() AS date), 23) AS Hoje \
+         FROM Processo p JOIN Cliente c ON c.CodCliente=p.CodDevedor JOIN ProcessoTitulo t ON t.CodProcesso=p.CodProcesso \
+         WHERE p.CodCliente={credor} AND p.CodCobrador={cobrador} AND p.CodProcessoSituacao IN ({situacoes}) AND t.DtaVencimento IS NOT NULL{filtro} \
+         ORDER BY p.CodProcesso, t.DtaVencimento",
+        credor = credor, cobrador = cobrador, situacoes = situacoes, filtro = filtro
+    )
+}
+
+/// Boletos/PIX/parcelas dos processos (último ano). Recebido há mais de 30 dias já foi baixado e
+/// não conta; `QtdParcelas` vem da proposta de acordo ligada ao boleto (avulso = 1).
+pub fn query_charges_sql(processos: &[i64]) -> String {
+    if processos.is_empty() { return String::new(); }
+    format!(
+        "SELECT b.CodProcesso AS Processo, ISNULL(pp.QtdParcela,1) AS QtdParcelas, CONVERT(varchar(10), b.DtaVencimento, 23) AS Vencimento, \
+         CASE WHEN b.DtaRecebido IS NULL THEN 0 ELSE 1 END AS Recebido, \
+         CASE WHEN ISNULL(b.CodCancelado,0)<>0 OR pp.DtaCancelado IS NOT NULL THEN 1 ELSE 0 END AS Cancelado \
+         FROM Boleto b \
+         LEFT JOIN ProcessoPropostaParcela ppp ON ppp.CodProcesso=b.CodProcesso AND ppp.CodBoleto=b.CodBoleto \
+         LEFT JOIN ProcessoProposta pp ON pp.CodProcesso=ppp.CodProcesso AND pp.CodProcessoProposta=ppp.CodProcessoProposta \
+         WHERE b.CodProcesso IN ({}) AND b.DtaVencimento IS NOT NULL AND b.DtaVencimento >= DATEADD(day,-365,CAST(GETDATE() AS date)) \
+         AND (b.DtaRecebido IS NULL OR b.DtaRecebido >= DATEADD(day,-30,CAST(GETDATE() AS date)))",
+        in_list(processos)
+    )
+}
+
+/// Celulares ativos dos devedores: qualificados primeiro (maior qualificação), depois os mais novos.
+pub fn query_phones_sql(devedores: &[i64]) -> String {
+    if devedores.is_empty() { return String::new(); }
+    format!(
+        "SELECT t.CodCliente AS Devedor, ISNULL(t.NumDDD,'')+ISNULL(t.NumTelefone,'') AS Fone FROM ClienteTelefone t \
+         WHERE t.CodCliente IN ({}) AND t.DtaCancelado IS NULL AND t.TipTelefone=1 \
+         ORDER BY t.CodCliente, CASE WHEN ISNULL(t.CodContatoQualificacao,0)>0 THEN 0 ELSE 1 END, t.CodContatoQualificacao DESC, t.DtaCadastro DESC",
+        in_list(devedores)
+    )
+}
+
+fn v_i64(r: &Value, k: &str) -> Option<i64> {
+    match r.get(k)? {
+        Value::Number(n) => n.as_i64(),
+        Value::Bool(b) => Some(*b as i64),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn v_str(r: &Value, k: &str) -> String {
+    r.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string()
+}
+
+fn v_date(r: &Value, k: &str) -> Result<NaiveDate, String> {
+    let s = v_str(r, k);
+    let s = s.get(..10).unwrap_or(&s);
+    NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| format!("Konfiansa devolveu data inválida em {}.", k))
+}
+
+/// Monta os candidatos a partir das 3 consultas. Linha ilegível = erro (falha fechada).
+pub fn parse_portfolio(titulos: &[Value], cobrancas: &[Value], telefones: &[Value]) -> Result<(NaiveDate, Vec<KonfiansaProcessCandidate>), String> {
+    let mut hoje: Option<NaiveDate> = None;
+    let mut ordem: Vec<i64> = Vec::new();
+    let mut por_processo: HashMap<i64, KonfiansaProcessCandidate> = HashMap::new();
+    for r in titulos {
+        let processo = v_i64(r, "Processo").ok_or("Konfiansa devolveu processo inválido.")?;
+        let h = v_date(r, "Hoje")?;
+        hoje.get_or_insert(h);
+        let c = por_processo.entry(processo).or_insert_with(|| {
+            ordem.push(processo);
+            KonfiansaProcessCandidate {
+                processo,
+                devedor: v_i64(r, "Devedor").unwrap_or(0),
+                situacao: v_i64(r, "Situacao").unwrap_or(0) as i32,
+                empresa: v_str(r, "Empresa"),
+                cnpj: digits(&v_str(r, "Cnpj")),
+                titulos: vec![],
+                cobrancas: vec![],
+                telefones: vec![],
+            }
+        });
+        c.titulos.push(KonfiansaTitle {
+            titulo: v_str(r, "Titulo"),
+            especie: v_str(r, "Especie"),
+            vencimento: v_date(r, "Vencimento")?,
+            pago: v_i64(r, "Recebido").ok_or("Konfiansa devolveu recebimento inválido.")? != 0,
+            quitado_em_outro: v_i64(r, "Encerrado").ok_or("Konfiansa devolveu encerramento inválido.")? != 0,
+        });
+    }
+    for r in cobrancas {
+        let processo = v_i64(r, "Processo").ok_or("Konfiansa devolveu cobrança sem processo.")?;
+        let charge = KonfiansaCharge {
+            qtd_parcelas: v_i64(r, "QtdParcelas").unwrap_or(1) as i32,
+            vencimento: v_date(r, "Vencimento")?,
+            recebido: v_i64(r, "Recebido").ok_or("Konfiansa devolveu cobrança ilegível.")? != 0,
+            cancelado: v_i64(r, "Cancelado").ok_or("Konfiansa devolveu cobrança ilegível.")? != 0,
+        };
+        if let Some(c) = por_processo.get_mut(&processo) { c.cobrancas.push(charge); }
+    }
+    let mut fones: HashMap<i64, Vec<String>> = HashMap::new();
+    for r in telefones {
+        let devedor = v_i64(r, "Devedor").ok_or("Konfiansa devolveu telefone sem devedor.")?;
+        let f = digits(&v_str(r, "Fone"));
+        let lista = fones.entry(devedor).or_default();
+        if !f.is_empty() && !lista.contains(&f) { lista.push(f); }
+    }
+    let mut out = Vec::with_capacity(ordem.len());
+    for p in ordem {
+        let mut c = por_processo.remove(&p).expect("processo");
+        c.telefones = fones.get(&c.devedor).cloned().unwrap_or_default();
+        out.push(c);
+    }
+    Ok((hoje.unwrap_or_else(|| chrono::Local::now().date_naive()), out))
+}
+
+/// Lê a carteira da Marcela no Konfiansa (3 consultas somente leitura). Qualquer erro = Err.
+pub fn fetch_marcela_portfolio() -> Result<(NaiveDate, Vec<KonfiansaProcessCandidate>), String> {
+    fetch_marcela_portfolio_for(None)
+}
+
+/// Carteira inteira ou um processo só.
+pub fn fetch_marcela_portfolio_for(processo: Option<i64>) -> Result<(NaiveDate, Vec<KonfiansaProcessCandidate>), String> {
+    let titulos = crate::konfiansa_history::konfiansa_query(&query_marcela_portfolio_sql_for(MARCELA_CREDOR, MARCELA_COBRADOR, processo))?;
+    let processos: Vec<i64> = titulos.iter().filter_map(|r| v_i64(r, "Processo")).collect::<HashSet<_>>().into_iter().collect();
+    let devedores: Vec<i64> = titulos.iter().filter_map(|r| v_i64(r, "Devedor")).collect::<HashSet<_>>().into_iter().collect();
+    let mut cobrancas = Vec::new();
+    for lote in processos.chunks(400) {
+        cobrancas.extend(crate::konfiansa_history::konfiansa_query(&query_charges_sql(lote))?);
+    }
+    let mut telefones = Vec::new();
+    for lote in devedores.chunks(400) {
+        telefones.extend(crate::konfiansa_history::konfiansa_query(&query_phones_sql(lote))?);
+    }
+    parse_portfolio(&titulos, &cobrancas, &telefones)
+}
+
+// ------------------------------------------------------------------
+// VPS (hub-standalone -> Marcela), somente leitura e fail-closed
+// ------------------------------------------------------------------
+
+/// Só 200 com `ok: true` e resposta para TODO documento pedido passa.
+pub fn parse_vps_response(status: u16, body: &Value, documentos: &[String]) -> Result<HashMap<String, VpsSuppressionResult>, String> {
+    if status != 200 {
+        return Err(format!("VPS respondeu HTTP {} à consulta de supressões: régua pausada.", status));
+    }
+    if body.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err("VPS não confirmou as supressões (ok != true): régua pausada.".into());
+    }
+    let resultados = body.get("resultados").and_then(Value::as_object).ok_or("VPS sem resultados de supressão: régua pausada.")?;
+    let mut out = HashMap::new();
+    for doc in documentos {
+        let item = resultados.get(doc).ok_or("VPS não respondeu por todos os documentos: régua pausada.")?;
+        if item.get("cnpj_suprimido").and_then(Value::as_bool).is_none() {
+            return Err("VPS respondeu sem cnpj_suprimido: régua pausada.".into());
+        }
+        let r: VpsSuppressionResult = serde_json::from_value(item.clone()).map_err(|_| "Resposta de supressão ilegível: régua pausada.".to_string())?;
+        out.insert(doc.clone(), r);
+    }
+    Ok(out)
+}
+
+/// Endereço base do hub (`https://IP:8443`) a partir do `IP:porta` da configuração.
+pub fn hub_base_url(hub_address: &str) -> Result<String, String> {
+    let addr: std::net::SocketAddr = hub_address.trim().parse().map_err(|_| "Endereço do hub deve ser IP:porta.".to_string())?;
+    let host = match addr.ip() {
+        std::net::IpAddr::V4(ip) => ip.to_string(),
+        std::net::IpAddr::V6(ip) => format!("[{}]", ip),
+    };
+    Ok(format!("https://{}:8443", host))
+}
+
+/// Consulta as supressões na VPS (`POST /api/desktop/regua/supressoes`), em lotes de até 500
+/// documentos e 20 telefones. Qualquer falha devolve Err (a régua pausa sem enviar).
+pub async fn fetch_vps_suppressions(
+    hub_url: &str,
+    hub_token: &str,
+    janela_dias: u32,
+    itens: &[(String, Vec<String>)],
+) -> Result<HashMap<String, VpsSuppressionResult>, String> {
+    if hub_token.trim().is_empty() {
+        return Err("Token do hub não configurado: régua pausada.".into());
+    }
+    let itens: Vec<(String, Vec<String>)> = itens.iter()
+        .map(|(doc, tels)| (digits(doc), tels.iter().map(|t| digits(t)).filter(|t| (8..=15).contains(&t.len())).take(20).collect::<Vec<_>>()))
+        .filter(|(doc, tels)| !doc.is_empty() && !tels.is_empty())
+        .collect();
+    let mut out = HashMap::new();
+    if itens.is_empty() { return Ok(out); }
+    let url = format!("{}/api/desktop/regua/supressoes", hub_url.trim_end_matches('/'));
+    let timeout = std::time::Duration::from_secs(25);
+    let client = if crate::hub_client::usa_certificado_vps(&url) {
+        crate::hub_client::client_vps(timeout)?
+    } else {
+        reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(timeout).build()
+            .map_err(|_| "Falha ao preparar a conexão com o hub.".to_string())?
+    };
+    for lote in itens.chunks(500) {
+        let corpo = serde_json::json!({
+            "janela_dias": janela_dias,
+            "itens": lote.iter().map(|(d, t)| serde_json::json!({"documento": d, "telefones": t})).collect::<Vec<_>>(),
+        });
+        let resp = client.post(&url).bearer_auth(hub_token.trim()).json(&corpo).send().await
+            .map_err(|_| "VPS sem resposta à consulta de supressões: régua pausada.".to_string())?;
+        let status = resp.status().as_u16();
+        let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+        let docs: Vec<String> = lote.iter().map(|(d, _)| d.clone()).collect();
+        out.extend(parse_vps_response(status, &body, &docs)?);
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------------
+// Governança, ciclo e envio (agendador)
+// ------------------------------------------------------------------
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::db::{Database, LiveCadenceConfig, LiveCadenceItem};
+
+/// Só master e gestor ligam a régua, editam os modelos, aprovam lote ou pulam item.
+pub fn can_manage_cadence(role: &str) -> bool {
+    role == "master" || role == "gestor"
+}
+
+/// Confere a configuração antes de salvar.
+pub fn validate_config(cfg: &LiveCadenceConfig) -> Result<(), String> {
+    if cfg.mode_30d != "confirm" && cfg.mode_30d != "auto" {
+        return Err("Modo do 30d deve ser Confirmar lote ou Automático.".into());
+    }
+    if !locked_30d_template_ok(&cfg.template_30d) {
+        return Err("O modelo de 30d precisa manter o bloco jurídico exato (empresa, CNPJ, processo, títulos e prazo de 48h); só o fechamento pode mudar.".into());
+    }
+    build_15d_message(&cfg.template_15d, "EMPRESA", None).map_err(|e| format!("Modelo de 15d: {}", e))?;
+    let low = cfg.template_15d.to_lowercase();
+    if low.contains("taxa") || low.contains("r$") || crate::dispatcher::find_link(&cfg.template_15d).is_some() {
+        return Err("O modelo de 15d não pode ter valores, taxa ou link.".into());
+    }
+    if cfg.enabled && !cfg.dry_run && cfg.device_ids.is_empty() {
+        return Err("Escolha pelo menos um celular antes de ligar o envio real.".into());
+    }
+    if cfg.company_id <= 0 {
+        return Err("Empresa da régua inválida.".into());
+    }
+    Ok(())
+}
+
+/// Status inicial do item: simulação; 30d em Confirmar lote espera aprovação; o resto vai aprovado.
+pub fn initial_item_status(stage: &str, dry_run: bool, mode_30d: &str) -> &'static str {
+    if dry_run {
+        "dry_run"
+    } else if stage == "30d" && mode_30d != "auto" {
+        "pending_approval"
+    } else {
+        "approved"
+    }
+}
+
+/// CNPJ (14) e CPF (11) formatados para a carta; outro tamanho fica como veio.
+pub fn fmt_document(doc: &str) -> String {
+    let d = digits(doc);
+    match d.len() {
+        14 => format!("{}.{}.{}/{}-{}", &d[..2], &d[2..5], &d[5..8], &d[8..12], &d[12..]),
+        11 => format!("{}.{}.{}-{}", &d[..3], &d[3..6], &d[6..9], &d[9..]),
+        _ => d,
+    }
+}
+
+/// Resumo de um ciclo (sem telefone nem documento).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CycleReport {
+    pub candidatos: usize,
+    pub elegiveis: usize,
+    pub itens: usize,
+    pub dry_run: bool,
+    pub por_motivo: BTreeMap<String, usize>,
+}
+
+/// Lote da consulta à VPS: um item por documento, com todos os celulares do CNPJ.
+pub fn vps_items_for(cands: &[KonfiansaProcessCandidate]) -> Vec<(String, Vec<String>)> {
+    let mut ordem: Vec<String> = Vec::new();
+    let mut por_doc: HashMap<String, Vec<String>> = HashMap::new();
+    for c in cands {
+        let doc = digits(&c.cnpj);
+        if doc.is_empty() { continue; }
+        let lista = por_doc.entry(doc.clone()).or_insert_with(|| { ordem.push(doc.clone()); vec![] });
+        for t in c.telefones.iter().filter_map(|t| normalize_mobile(t)) {
+            if !lista.contains(&t) && lista.len() < 20 { lista.push(t); }
+        }
+    }
+    ordem.into_iter().filter_map(|d| { let t = por_doc.remove(&d)?; (!t.is_empty()).then_some((d, t)) }).collect()
+}
+
+/// Texto do item para a decisão (15d ou 30d com bloco travado).
+pub fn message_for(cfg: &LiveCadenceConfig, d: &CadenceDecision) -> Result<String, String> {
+    match d.stage.as_deref() {
+        Some("30d") => build_locked_30d_message(&cfg.template_30d, &d.empresa, &fmt_document(&d.cnpj), d.processo, &d.titulos_lines, None, None, d.processo as u64),
+        Some("15d") => build_15d_message(&cfg.template_15d, &d.empresa, None),
+        _ => Err("estágio inválido".into()),
+    }
+}
+
+/// Planeja o ciclo com o que veio do Konfiansa e da VPS. Qualquer um com erro: registra, não
+/// grava item nenhum e devolve Err (a régua pausa sem enviar).
+pub fn plan_cycle(
+    db: &Database,
+    portfolio: Result<(NaiveDate, Vec<KonfiansaProcessCandidate>), String>,
+    vps: Result<HashMap<String, VpsSuppressionResult>, String>,
+    cfg: &LiveCadenceConfig,
+    dry_run: bool,
+) -> Result<CycleReport, String> {
+    plan_cycle_with(db, portfolio, vps, cfg, dry_run, &|_| CadenceAiVariation::default())
+}
+
+/// `plan_cycle` com a variação por IA de cada item elegível (`vary`).
+pub fn plan_cycle_with(
+    db: &Database,
+    portfolio: Result<(NaiveDate, Vec<KonfiansaProcessCandidate>), String>,
+    vps: Result<HashMap<String, VpsSuppressionResult>, String>,
+    cfg: &LiveCadenceConfig,
+    dry_run: bool,
+    vary: &dyn Fn(&CadenceDecision) -> CadenceAiVariation,
+) -> Result<CycleReport, String> {
+    let (today, cands) = match portfolio {
+        Ok(p) => p,
+        Err(e) => {
+            db.live_cadence_log("erro", "konfiansa_indisponivel", &e);
+            return Err(format!("Konfiansa indisponível: régua pausada sem enviar ({})", e));
+        }
+    };
+    let vps = match vps {
+        Ok(v) => v,
+        Err(e) => {
+            db.live_cadence_log("erro", "vps_indisponivel", &e);
+            return Err(format!("VPS indisponível: régua pausada sem enviar ({})", e));
+        }
+    };
+    let mut excluidos = HashSet::new();
+    for c in &cands {
+        for t in c.telefones.iter().filter_map(|t| normalize_mobile(t)) {
+            if db.live_cadence_excluded_phone(&t) { excluidos.insert(crate::db::Database::opt_out_key(&t)); }
+        }
+    }
+    let decisoes = evaluate_candidates(&cands, today, &vps, &excluidos, &db.live_cadence_sent_signatures(), &db.live_cadence_recent_cnpj_sends());
+    let mut rel = CycleReport { candidatos: cands.len(), dry_run, ..Default::default() };
+    for d in &decisoes {
+        if let Some(m) = &d.blocked {
+            *rel.por_motivo.entry(m.clone()).or_default() += 1;
+            continue;
+        }
+        let (Some(stage), Some(phone)) = (d.stage.as_deref(), d.phone.as_deref()) else { continue };
+        rel.elegiveis += 1;
+        let texto = match message_for_with_ai(cfg, d, &vary(d)) {
+            Ok(t) => t,
+            Err(e) => {
+                *rel.por_motivo.entry("campo_vazio".into()).or_default() += 1;
+                db.live_cadence_log("aviso", "texto_recusado", &format!("processo {}: {}", d.processo, e));
+                continue;
+            }
+        };
+        let status = initial_item_status(stage, dry_run, &cfg.mode_30d);
+        db.live_cadence_upsert_item(d.processo, d.situacao, &d.cnpj, &d.empresa, stage, phone, &d.titulos_lines, &d.signature, &texto, status)?;
+        rel.itens += 1;
+    }
+    db.live_cadence_log("info", "ciclo", &serde_json::to_string(&rel).unwrap_or_default());
+    Ok(rel)
+}
+
+static CYCLE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn fetch_portfolio_for(processo: Option<i64>) -> Result<(NaiveDate, Vec<KonfiansaProcessCandidate>), String> {
+    tokio::task::spawn_blocking(move || fetch_marcela_portfolio_for(processo)).await.map_err(|e| format!("consulta ao Konfiansa: {}", e))?
+}
+
+async fn fetch_vps_for(cands: &[KonfiansaProcessCandidate]) -> Result<HashMap<String, VpsSuppressionResult>, String> {
+    let cfg = crate::config::load_config();
+    let base = hub_base_url(&cfg.hub_address)?;
+    fetch_vps_suppressions(&base, &cfg.hub_token, JANELA_CONVERSA_DIAS, &vps_items_for(cands)).await
+}
+
+/// Ciclo completo: Konfiansa -> VPS -> decisões -> fila. `force_dry_run` (varredura manual com a
+/// régua desligada) só gera prévia.
+pub async fn run_cycle(db: Arc<Database>, force_dry_run: bool) -> Result<CycleReport, String> {
+    let _ciclo = CYCLE_LOCK.lock().await;
+    let cfg = db.live_cadence_config();
+    let dry_run = force_dry_run || cfg.dry_run || !cfg.enabled;
+    let portfolio = fetch_portfolio_for(None).await;
+    let vps = match &portfolio {
+        Ok((_, cands)) => fetch_vps_for(cands).await,
+        Err(_) => Err("não consultada (Konfiansa falhou)".into()),
+    };
+    let db2 = db.clone();
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let chain = cadence_ai_chain(&db2, cfg.company_id);
+        let pedidos = std::sync::atomic::AtomicUsize::new(0);
+        let vary = |d: &CadenceDecision| -> CadenceAiVariation {
+            if let Some(v) = cached_ai_variation(&cfg, d) { return v; }
+            // Item já fechado ou aprovado com o mesmo telefone: o texto não muda, sem IA.
+            if !db2.live_cadence_item_needs_text(d.processo, d.stage.as_deref().unwrap_or(""), &d.signature, d.phone.as_deref().unwrap_or("")) {
+                return CadenceAiVariation::default();
+            }
+            if pedidos.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= IA_ITENS_POR_CICLO {
+                return CadenceAiVariation::default();
+            }
+            let v = runtime.block_on(generate_ai_variation(&chain, &cfg, d));
+            store_ai_variation(&cfg, d, v.clone());
+            v
+        };
+        plan_cycle_with(&db2, portfolio, vps, &cfg, dry_run, &vary)
+    }).await.map_err(|e| e.to_string())?
+}
+
+/// Revalidação na hora do envio: o processo continua elegível no mesmo estágio, com a mesma
+/// assinatura e o mesmo telefone. Telefone diferente volta o item para a fila (30d em Confirmar
+/// lote pede nova aprovação).
+async fn revalidate(db: &Arc<Database>, cfg: &LiveCadenceConfig, item: &LiveCadenceItem) -> Result<(), String> {
+    let (today, cands) = fetch_portfolio_for(Some(item.processo)).await.map_err(|e| format!("konfiansa_indisponivel: {}", e))?;
+    let vps = fetch_vps_for(&cands).await.map_err(|e| format!("vps_indisponivel: {}", e))?;
+    let db2 = db.clone();
+    let decisoes = tokio::task::spawn_blocking(move || {
+        let mut excluidos = HashSet::new();
+        for c in &cands {
+            for t in c.telefones.iter().filter_map(|t| normalize_mobile(t)) {
+                if db2.live_cadence_excluded_phone(&t) { excluidos.insert(crate::db::Database::opt_out_key(&t)); }
+            }
+        }
+        evaluate_candidates(&cands, today, &vps, &excluidos, &db2.live_cadence_sent_signatures(), &db2.live_cadence_recent_cnpj_sends())
+    }).await.map_err(|e| e.to_string())?;
+    let d = decisoes.into_iter().find(|d| d.processo == item.processo).ok_or("ja_pago")?;
+    if let Some(m) = &d.blocked { return Err(m.clone()); }
+    if d.stage.as_deref() != Some(item.stage.as_str()) || d.signature != item.signature {
+        return Err("titulos_mudaram".into());
+    }
+    let phone = d.phone.clone().unwrap_or_default();
+    if phone != item.phone {
+        let texto = message_for_with_ai(cfg, &d, &cached_ai_variation(cfg, &d).unwrap_or_default())?;
+        let status = initial_item_status(&item.stage, false, &cfg.mode_30d);
+        db.live_cadence_upsert_item(d.processo, d.situacao, &d.cnpj, &d.empresa, &item.stage, &phone, &d.titulos_lines, &d.signature, &texto, status)?;
+        return Err("telefone_trocado".into());
+    }
+    Ok(())
+}
+
+/// Até quantos envios uma rodada do agendador faz (o intervalo entre eles vem da fila da rede).
+const ENVIOS_POR_RODADA: usize = 3;
+
+/// Envia os itens aprovados (régua ligada, fora da simulação, dentro da janela comercial).
+pub async fn send_approved_items(db: Arc<Database>) -> Result<usize, String> {
+    let cfg = db.live_cadence_config();
+    if !cfg.enabled || cfg.dry_run || !crate::dispatcher::within_send_window() {
+        return Ok(0);
+    }
+    let mut enviados = 0;
+    for item in db.live_cadence_items_with_status("approved").into_iter().take(ENVIOS_POR_RODADA) {
+        if let Err(motivo) = revalidate(&db, &cfg, &item).await {
+            if motivo.starts_with("konfiansa_indisponivel") || motivo.starts_with("vps_indisponivel") {
+                db.live_cadence_log("erro", "revalidacao_falhou", &motivo);
+                return Err(motivo);
+            }
+            if motivo != "telefone_trocado" {
+                let _ = db.live_cadence_set_status(item.item_id, &["approved"], "bloqueado", &motivo);
+            }
+            db.live_cadence_log("info", "revalidacao", &format!("processo {}: {}", item.processo, motivo));
+            continue;
+        }
+        let Some((device, serial)) = pick_device(&db, &cfg) else {
+            db.live_cadence_log("aviso", "sem_aparelho", "nenhum celular autorizado online");
+            break;
+        };
+        let campanha = db.ensure_live_cadence_campaign(cfg.company_id, &item.stage)?;
+        let res = crate::dispatcher::send_cadence_message(db.clone(), device.clone(), serial, item.phone.clone(), item.message.clone(), campanha).await;
+        match res {
+            Ok(()) => {
+                db.live_cadence_mark_sent(item.item_id, campanha)?;
+                enviados += 1;
+                let logon = crate::config::load_config().konfiansa_logon;
+                let it = item.clone();
+                let hist = tokio::task::spawn_blocking(move || {
+                    crate::konfiansa_history::record_cadence_history(it.processo, it.situacao, &it.stage, &it.phone, &it.titulos, &logon)
+                }).await.map_err(|e| e.to_string()).and_then(|r| r);
+                match hist {
+                    Ok(r) => db.live_cadence_set_history(item.item_id, &r),
+                    Err(e) => {
+                        db.live_cadence_set_history(item.item_id, &format!("erro: {}", e));
+                        db.live_cadence_log("erro", "historico_konfiansa", &format!("processo {}: {}", item.processo, e));
+                    }
+                }
+                db.live_cadence_log("info", "enviado", &format!("processo {} estágio {}", item.processo, item.stage));
+            }
+            Err(e) if e.starts_with("SEM_WHATSAPP") => {
+                let _ = db.add_no_whatsapp(device.company_id, &item.phone, "regua_ao_vivo");
+                let _ = db.live_cadence_set_status(item.item_id, &["approved"], "sem_whatsapp", "número sem WhatsApp; próximo celular no próximo ciclo");
+                db.live_cadence_log("aviso", "sem_whatsapp", &format!("processo {}", item.processo));
+            }
+            Err(e) if e.starts_with("INCERTO") || e.starts_with("PARCIAL") || e.contains("pode ter saído") => {
+                let _ = db.live_cadence_set_status(item.item_id, &["approved"], "incerto", &e);
+                db.live_cadence_log("erro", "envio_incerto", &format!("processo {}", item.processo));
+            }
+            Err(e) => {
+                let _ = db.live_cadence_set_status(item.item_id, &["approved"], "failed", &e);
+                db.live_cadence_log("aviso", "envio_falhou", &format!("processo {}: {}", item.processo, e));
+            }
+        }
+    }
+    Ok(enviados)
+}
+
+/// Primeiro celular autorizado e online (serial atual para o ADB).
+fn pick_device(db: &Database, cfg: &LiveCadenceConfig) -> Option<(crate::db::Device, String)> {
+    db.get_devices(cfg.company_id).into_iter()
+        .filter(|d| d.status == "online")
+        .find(|d| cfg.device_ids.iter().any(|id| d.esfera_device_id.as_deref() == Some(id.as_str()) || d.serial == *id))
+        .map(|d| {
+            let serial = d.current_adb_address.clone().filter(|a| !a.trim().is_empty()).unwrap_or_else(|| d.serial.clone());
+            (d, serial)
+        })
+}
+
+/// Intervalo do agendador.
+const CICLO_SEGUNDOS: u64 = 600;
+
+/// Agendador em segundo plano: só age com a régua ligada. Ciclo com erro (Konfiansa ou VPS)
+/// não envia nada naquela rodada.
+pub fn start_worker(db: Arc<Database>) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(CICLO_SEGUNDOS)).await;
+            let cfg = db.live_cadence_config();
+            if !cfg.enabled { continue; }
+            match run_cycle(db.clone(), false).await {
+                Ok(_) => {
+                    if let Err(e) = send_approved_items(db.clone()).await {
+                        eprintln!("[REGUA] envio pausado: {}", e);
+                    }
+                }
+                Err(e) => eprintln!("[REGUA] ciclo pausado: {}", e),
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDate;
+    use std::collections::{HashMap, HashSet};
+
+    const CNPJ: &str = "00000000000100";
+    const FONE1: &str = "75988052539";
+    const FONE2: &str = "75988050000";
+
+    fn d(y: i32, m: u32, dia: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, dia).unwrap()
+    }
+
+    fn hoje() -> NaiveDate {
+        d(2026, 11, 25)
+    }
+
+    fn titulo(t: &str, venc: NaiveDate) -> KonfiansaTitle {
+        KonfiansaTitle { titulo: t.into(), especie: "DP".into(), vencimento: venc, pago: false, quitado_em_outro: false }
+    }
+
+    fn proc_(processo: i64, cnpj: &str, titulos: Vec<KonfiansaTitle>) -> KonfiansaProcessCandidate {
+        KonfiansaProcessCandidate {
+            processo,
+            devedor: processo * 10,
+            situacao: 48,
+            empresa: "EMPRESA TESTE LTDA".into(),
+            cnpj: cnpj.into(),
+            titulos,
+            cobrancas: vec![],
+            telefones: vec![FONE1.into(), FONE2.into()],
+        }
+    }
+
+    fn vps_limpa(cnpj: &str) -> HashMap<String, VpsSuppressionResult> {
+        let mut m = HashMap::new();
+        m.insert(cnpj.to_string(), VpsSuppressionResult::default());
+        m
+    }
+
+    fn avaliar(c: &[KonfiansaProcessCandidate], vps: &HashMap<String, VpsSuppressionResult>) -> Vec<CadenceDecision> {
+        evaluate_candidates(c, hoje(), vps, &HashSet::new(), &HashSet::new(), &HashMap::new())
+    }
+
+    fn um(c: KonfiansaProcessCandidate) -> CadenceDecision {
+        let cnpj = c.cnpj.clone();
+        avaliar(&[c], &vps_limpa(&cnpj)).remove(0)
+    }
+
+    #[test]
+    fn live_cadence_estagio_pela_idade_do_titulo_mais_antigo() {
+        let r = um(proc_(1, CNPJ, vec![titulo("A", d(2026, 11, 11))]));
+        assert_eq!((r.stage.as_deref(), r.blocked.as_deref(), r.dias_atraso), (None, Some("abaixo_15d"), 14));
+        let r = um(proc_(1, CNPJ, vec![titulo("A", d(2026, 11, 10))]));
+        assert_eq!((r.stage.as_deref(), r.dias_atraso), (Some("15d"), 15));
+        let r = um(proc_(1, CNPJ, vec![titulo("A", d(2026, 11, 9))]));
+        assert_eq!((r.stage.as_deref(), r.dias_atraso), (Some("15d"), 16));
+        let r = um(proc_(1, CNPJ, vec![titulo("A", d(2026, 10, 27))]));
+        assert_eq!((r.stage.as_deref(), r.dias_atraso), (Some("15d"), 29));
+        let r = um(proc_(1, CNPJ, vec![titulo("A", d(2026, 10, 26)), titulo("B", d(2026, 11, 20))]));
+        assert_eq!((r.stage.as_deref(), r.dias_atraso), (Some("30d"), 30), "30+ pula o 15d");
+        let r = um(proc_(1, CNPJ, vec![titulo("A", d(2026, 11, 11))]));
+        assert_eq!(r.stage, None, "14 dias ainda não entra");
+    }
+
+    #[test]
+    fn live_cadence_situacoes_aceitas_e_bloqueadas() {
+        for s in [1, 3, 9, 25, 48] {
+            let mut c = proc_(1, CNPJ, vec![titulo("A", d(2026, 10, 1))]);
+            c.situacao = s;
+            assert_eq!(um(c).stage.as_deref(), Some("30d"), "situação {}", s);
+        }
+        for s in [2, 5, 12, 36, 46] {
+            let mut c = proc_(1, CNPJ, vec![titulo("A", d(2026, 10, 1))]);
+            c.situacao = s;
+            let r = um(c);
+            assert_eq!((r.stage, r.blocked.as_deref()), (None, Some("situacao_fora")), "situação {}", s);
+        }
+    }
+
+    #[test]
+    fn live_cadence_pix_vencido_nao_bloqueia_mas_parcelamento_e_cobranca_no_prazo_bloqueiam() {
+        let cobranca = |qtd: i32, venc: NaiveDate, recebido: bool| KonfiansaCharge { qtd_parcelas: qtd, vencimento: venc, recebido, cancelado: false };
+        let mut c = proc_(1, CNPJ, vec![titulo("A", d(2026, 10, 1))]);
+        c.cobrancas = vec![cobranca(1, d(2026, 11, 1), false)];
+        assert_eq!(um(c).stage.as_deref(), Some("30d"), "PIX à vista vencido e não pago não trava a régua");
+        let mut c = proc_(1, CNPJ, vec![titulo("A", d(2026, 10, 1))]);
+        c.cobrancas = vec![cobranca(3, d(2026, 11, 1), false)];
+        assert_eq!(um(c).blocked.as_deref(), Some("acordo_ativo"), "parcelamento vivo");
+        let mut c = proc_(1, CNPJ, vec![titulo("A", d(2026, 10, 1))]);
+        c.cobrancas = vec![cobranca(1, d(2026, 11, 25), false)];
+        assert_eq!(um(c).blocked.as_deref(), Some("acordo_ativo"), "boleto/PIX ainda no prazo (vence hoje)");
+        let mut c = proc_(1, CNPJ, vec![titulo("A", d(2026, 10, 1))]);
+        c.cobrancas = vec![cobranca(1, d(2026, 11, 1), true)];
+        assert_eq!(um(c).blocked.as_deref(), Some("ja_pago"), "pagamento recebido aguardando baixa");
+        let mut c = proc_(1, CNPJ, vec![titulo("A", d(2026, 10, 1))]);
+        c.cobrancas = vec![KonfiansaCharge { qtd_parcelas: 3, vencimento: d(2026, 12, 1), recebido: false, cancelado: true }];
+        assert_eq!(um(c).stage.as_deref(), Some("30d"), "cobrança cancelada não conta");
+    }
+
+    #[test]
+    fn live_cadence_titulos_do_30d_e_assinatura() {
+        let mut pago = titulo("PAGO", d(2026, 9, 1));
+        pago.pago = true;
+        let mut outro = titulo("OUTRO", d(2026, 9, 2));
+        outro.quitado_em_outro = true;
+        let c = proc_(7, CNPJ, vec![titulo("B", d(2026, 11, 24)), titulo("A", d(2026, 10, 1)), pago, outro, titulo("FUTURO", d(2026, 11, 25))]);
+        let r = um(c.clone());
+        assert_eq!(r.stage.as_deref(), Some("30d"));
+        assert_eq!(r.titulos_lines, vec!["DP - A - 01/10/2026".to_string(), "DP - B - 24/11/2026".to_string()], "todos os vencidos em aberto (>= 1 dia), sem pagos nem vincendos");
+        let sig = r.signature.clone();
+        assert_eq!(sig, titles_signature(&r.titulos_lines));
+        // Já enviado para a mesma assinatura: não repete.
+        let mut enviados = HashSet::new();
+        enviados.insert((7i64, "30d".to_string(), sig.clone()));
+        let r2 = evaluate_candidates(&[c.clone()], hoje(), &vps_limpa(CNPJ), &HashSet::new(), &enviados, &HashMap::new()).remove(0);
+        assert_eq!(r2.blocked.as_deref(), Some("ja_enviado"));
+        // Recebeu 15d para a mesma assinatura: 30d ainda é permitido uma vez.
+        let mut so15 = HashSet::new();
+        so15.insert((7i64, "15d".to_string(), sig.clone()));
+        let r3 = evaluate_candidates(&[c.clone()], hoje(), &vps_limpa(CNPJ), &HashSet::new(), &so15, &HashMap::new()).remove(0);
+        assert_eq!(r3.stage.as_deref(), Some("30d"));
+        // Título novo muda a assinatura: reavalia.
+        let mut c2 = c.clone();
+        c2.titulos.push(titulo("C", d(2026, 11, 20)));
+        let r4 = evaluate_candidates(&[c2], hoje(), &vps_limpa(CNPJ), &HashSet::new(), &enviados, &HashMap::new()).remove(0);
+        assert_eq!(r4.stage.as_deref(), Some("30d"));
+        assert_ne!(r4.signature, sig);
+        // Nenhum vencido em aberto: já pago.
+        let mut so_pago = titulo("X", d(2026, 9, 1));
+        so_pago.pago = true;
+        assert_eq!(um(proc_(8, CNPJ, vec![so_pago])).blocked.as_deref(), Some("ja_pago"));
+    }
+
+    #[test]
+    fn live_cadence_um_processo_por_cnpj_e_intervalo_de_7_dias() {
+        let p15 = proc_(1, CNPJ, vec![titulo("A", d(2026, 11, 1))]);
+        let p30 = proc_(2, CNPJ, vec![titulo("B", d(2026, 10, 1))]);
+        let p30b = proc_(3, CNPJ, vec![titulo("C", d(2026, 10, 10))]);
+        let r = avaliar(&[p15.clone(), p30.clone(), p30b.clone()], &vps_limpa(CNPJ));
+        let enviar: Vec<i64> = r.iter().filter(|x| x.blocked.is_none()).map(|x| x.processo).collect();
+        assert_eq!(enviar, vec![2], "30d antes de 15d, o mais antigo primeiro");
+        assert!(r.iter().filter(|x| x.processo != 2).all(|x| x.blocked.as_deref() == Some("cnpj_outro_processo")));
+        let mut recentes = HashMap::new();
+        recentes.insert(CNPJ.to_string(), d(2026, 11, 20));
+        let r = evaluate_candidates(&[p30.clone()], hoje(), &vps_limpa(CNPJ), &HashSet::new(), &HashSet::new(), &recentes);
+        assert_eq!(r[0].blocked.as_deref(), Some("cnpj_intervalo"), "outro processo do CNPJ há 5 dias");
+        recentes.insert(CNPJ.to_string(), d(2026, 11, 18));
+        let r = evaluate_candidates(&[p30], hoje(), &vps_limpa(CNPJ), &HashSet::new(), &HashSet::new(), &recentes);
+        assert_eq!(r[0].stage.as_deref(), Some("30d"), "7 dias depois libera");
+    }
+
+    #[test]
+    fn live_cadence_supressao_por_telefone_e_por_cnpj() {
+        let c = proc_(1, CNPJ, vec![titulo("A", d(2026, 10, 1))]);
+        let tel1 = format!("55{}", FONE1);
+        let tel2 = format!("55{}", FONE2);
+        // optout no telefone 1: escolhe o telefone 2.
+        let mut vps = vps_limpa(CNPJ);
+        vps.get_mut(CNPJ).unwrap().telefones.insert(tel1.clone(), VpsPhoneFlags { optout: true, ..Default::default() });
+        let r = avaliar(&[c.clone()], &vps).remove(0);
+        assert_eq!((r.stage.as_deref(), r.phone.as_deref()), (Some("30d"), Some(tel2.as_str())));
+        // optout local (qualquer empresa) também só descarta o telefone.
+        let mut locais = HashSet::new();
+        locais.insert(crate::db::Database::opt_out_key(&tel1));
+        let r = evaluate_candidates(&[c.clone()], hoje(), &vps_limpa(CNPJ), &locais, &HashSet::new(), &HashMap::new()).remove(0);
+        assert_eq!(r.phone.as_deref(), Some(tel2.as_str()));
+        // Os dois em optout: bloqueia o processo.
+        let mut vps2 = vps.clone();
+        vps2.get_mut(CNPJ).unwrap().telefones.insert(tel2.clone(), VpsPhoneFlags { optout: true, ..Default::default() });
+        assert_eq!(avaliar(&[c.clone()], &vps2)[0].blocked.as_deref(), Some("optout_telefone"));
+        // arquivada ou conversa ativa em um telefone: CNPJ inteiro.
+        for (flags, motivo) in [
+            (VpsPhoneFlags { arquivada: true, ..Default::default() }, "arquivada"),
+            (VpsPhoneFlags { conversa_ativa: true, ..Default::default() }, "conversa_ativa"),
+            (VpsPhoneFlags { aguardando_humano: true, ..Default::default() }, "aguardando_humano"),
+        ] {
+            let mut v = vps_limpa(CNPJ);
+            v.get_mut(CNPJ).unwrap().telefones.insert(tel1.clone(), flags);
+            assert_eq!(avaliar(&[c.clone()], &v)[0].blocked.as_deref(), Some(motivo));
+        }
+        let mut v = vps_limpa(CNPJ);
+        v.get_mut(CNPJ).unwrap().cnpj_suprimido = true;
+        v.get_mut(CNPJ).unwrap().motivos_cnpj = vec!["conversa_ativa".into()];
+        assert_eq!(avaliar(&[c.clone()], &v)[0].blocked.as_deref(), Some("conversa_ativa"));
+        // CNPJ sem resposta da VPS: fail-closed.
+        assert_eq!(avaliar(&[c.clone()], &HashMap::new())[0].blocked.as_deref(), Some("vps_sem_resposta"));
+        // Sem celular válido.
+        let mut fixo = c.clone();
+        fixo.telefones = vec!["7533334444".into()];
+        assert_eq!(avaliar(&[fixo], &vps_limpa(CNPJ))[0].blocked.as_deref(), Some("sem_telefone_valido"));
+    }
+
+    fn linhas() -> Vec<String> {
+        vec!["DP - Q.C - 1234/56789 - 01/09/2026".to_string(), "DP - 1002 - 01/10/2026".to_string()]
+    }
+
+    #[test]
+    fn live_cadence_30d_bloco_juridico_travado() {
+        let ok = build_locked_30d_message(DEFAULT_TEMPLATE_30D, "EMPRESA TESTE LTDA", "00.000.000/0001-00", 123, &linhas(), Some("Bom dia."), Some("Agradecemos a atenção."), 0).unwrap();
+        assert!(ok.contains("Prezado(a) EMPRESA TESTE LTDA - 00.000.000/0001-00\n\nProcesso: 123"));
+        assert!(ok.contains("seguintes títulos:\n\nDP - Q.C - 1234/56789 - 01/09/2026\nDP - 1002 - 01/10/2026\n\nO prazo final"));
+        assert!(ok.starts_with("Aviso de Negativação e Protesto\n\nBom dia."));
+        assert!(ok.ends_with("Agradecemos a atenção."));
+        assert!(!ok.contains("SAIR"));
+        verify_30d_invariants(&ok, "EMPRESA TESTE LTDA", "00.000.000/0001-00", 123, &linhas()).unwrap();
+        // IA tentando mexer: abertura com número, taxa, marcador, link -> fallback determinístico.
+        for ruim in ["Prazo de 24h.", "Sem taxa de emissão do boleto.", "Olá [NOME].", "Veja wa.me/5575", "Pague o PIX hoje.", "Linha 1\nLinha 2"] {
+            let t = build_locked_30d_message(DEFAULT_TEMPLATE_30D, "EMPRESA TESTE LTDA", "00.000.000/0001-00", 123, &linhas(), Some(ruim), Some(ruim), 0).unwrap();
+            assert!(!t.contains(ruim), "{}", ruim);
+            verify_30d_invariants(&t, "EMPRESA TESTE LTDA", "00.000.000/0001-00", 123, &linhas()).unwrap();
+        }
+        // Qualquer caractere do bloco alterado: rejeita.
+        let alterados = [
+            ok.replace("00.000.000/0001-00", "00.000.000/0001-01"),
+            ok.replace("Processo: 123", "Processo: 124"),
+            ok.replace("1234/56789", "1234/56780"),
+            ok.replace("48h", "72h"),
+            ok.replace("(SPC/Serasa)", "(SPC)"),
+            ok.replace("protesto em cartório", "protesto"),
+            ok.replace("01/10/2026", "02/10/2026"),
+            format!("{}\nTaxa de emissão do boleto: R$ 3,00", ok),
+            format!("{}\n[NOME]", ok),
+            ok.replace("DP - 1002 - 01/10/2026", ""),
+        ];
+        for t in alterados.iter() {
+            assert!(verify_30d_invariants(t, "EMPRESA TESTE LTDA", "00.000.000/0001-00", 123, &linhas()).is_err(), "{}", t);
+        }
+        // Modelo sem o bloco jurídico ou com marcador sem valor: erro (não envia).
+        assert!(build_locked_30d_message("Oi [EMPRESA]", "EMPRESA TESTE LTDA", "00.000.000/0001-00", 123, &linhas(), None, None, 0).is_err());
+        assert!(build_locked_30d_message(DEFAULT_TEMPLATE_30D, "", "00.000.000/0001-00", 123, &linhas(), None, None, 0).is_err(), "campo vazio");
+        assert!(build_locked_30d_message(DEFAULT_TEMPLATE_30D, "EMPRESA TESTE LTDA", "00.000.000/0001-00", 123, &[], None, None, 0).is_err(), "sem títulos");
+        assert!(locked_30d_template_ok(DEFAULT_TEMPLATE_30D));
+        assert!(!locked_30d_template_ok(&DEFAULT_TEMPLATE_30D.replace("48h", "72h")));
+        // Variação determinística muda entre processos sem tocar no bloco.
+        let v: HashSet<String> = (0..12u64).map(|s| build_locked_30d_message(DEFAULT_TEMPLATE_30D, "E", "1", 1, &linhas(), None, None, s).unwrap()).collect();
+        assert!(v.len() >= 2);
+    }
+
+    #[test]
+    fn live_cadence_15d_mantem_fatos_e_nao_tem_sair() {
+        assert!(!DEFAULT_TEMPLATE_15D.contains("SAIR") && !DEFAULT_TEMPLATE_30D.contains("SAIR"));
+        let base = build_15d_message(DEFAULT_TEMPLATE_15D, "EMPRESA", None).unwrap();
+        assert_eq!(base, DEFAULT_TEMPLATE_15D);
+        let boa = "Olá! Sua fatura está VENCIDA. Faça o pagamento agora.\nApós a quitação e baixa dos valores, o sistema da TECNOPONTO será liberado.\nSe já regularizou, envie o comprovante de pagamento para as baixas.";
+        assert_eq!(build_15d_message(DEFAULT_TEMPLATE_15D, "EMPRESA", Some(boa)).unwrap(), boa);
+        for ruim in [
+            "Sua fatura venceu, pague R$ 100,00 hoje. TECNOPONTO. comprovante",
+            "Fatura vencida. TECNOPONTO liberado. Envie o comprovante. Taxa de emissão zero.",
+            "Fatura vencida, sistema TECNOPONTO.",
+            "Fatura vencida [NOME], TECNOPONTO, comprovante",
+        ] {
+            assert_eq!(build_15d_message(DEFAULT_TEMPLATE_15D, "EMPRESA", Some(ruim)).unwrap(), DEFAULT_TEMPLATE_15D, "{}", ruim);
+        }
+        assert!(build_15d_message("Oi [CAMPO_SEM_ORIGEM]", "EMPRESA", None).is_err());
+        assert_eq!(build_15d_message("Prezado(a) [EMPRESA], fatura vencida.", "EMPRESA X", None).unwrap(), "Prezado(a) EMPRESA X, fatura vencida.");
+    }
+
+    #[test]
+    fn live_cadence_sql_somente_leitura_da_carteira_da_marcela() {
+        let sql = query_marcela_portfolio_sql(MARCELA_CREDOR, MARCELA_COBRADOR);
+        assert!(sql.contains("p.CodCliente=598") && sql.contains("p.CodCobrador=151"));
+        assert!(sql.contains("IN (1,3,9,25,48)"));
+        for proibido in ["insert ", "update ", "delete ", "drop ", "exec ", "merge "] {
+            assert!(!sql.to_lowercase().contains(proibido), "{}", proibido);
+        }
+        let cob = query_charges_sql(&[1, 2]);
+        assert!(cob.contains("IN (1,2)") && !cob.to_lowercase().contains("update "));
+        let tel = query_phones_sql(&[10, 20]);
+        assert!(tel.contains("IN (10,20)") && tel.contains("DtaCancelado IS NULL"));
+        assert!(query_charges_sql(&[]).is_empty() && query_phones_sql(&[]).is_empty());
+    }
+
+    #[test]
+    fn live_cadence_parse_da_carteira() {
+        let titulos = serde_json::json!([
+            {"Processo": 1, "Devedor": 10, "Situacao": 48, "Empresa": "EMPRESA A", "Cnpj": "00.000.000/0001-00", "Especie": "DP ", "Titulo": "Q.C - 1", "Vencimento": "2026-10-01", "Encerrado": 0, "Recebido": 0, "Hoje": "2026-11-25"},
+            {"Processo": 1, "Devedor": 10, "Situacao": 48, "Empresa": "EMPRESA A", "Cnpj": "00.000.000/0001-00", "Especie": "DP", "Titulo": "2", "Vencimento": "2026-10-02T00:00:00", "Encerrado": 1, "Recebido": 0, "Hoje": "2026-11-25"}
+        ]);
+        let cob = serde_json::json!([{"Processo": 1, "QtdParcelas": 1, "Vencimento": "2026-11-01", "Recebido": 0, "Cancelado": 0}]);
+        let tel = serde_json::json!([{"Devedor": 10, "Fone": "75988052539"}, {"Devedor": 10, "Fone": "75988052539"}]);
+        let (hoje_srv, lista) = parse_portfolio(titulos.as_array().unwrap(), cob.as_array().unwrap(), tel.as_array().unwrap()).unwrap();
+        assert_eq!(hoje_srv, d(2026, 11, 25));
+        assert_eq!(lista.len(), 1);
+        let c = &lista[0];
+        assert_eq!((c.processo, c.cnpj.as_str(), c.titulos.len(), c.telefones.len()), (1, "00000000000100", 2, 1));
+        assert_eq!(c.titulos[0].especie, "DP");
+        assert!(c.titulos[1].quitado_em_outro);
+        assert_eq!(c.cobrancas.len(), 1);
+        // Linha sem data válida: erro (fail-closed), não ignora.
+        let ruim = serde_json::json!([{"Processo": 1, "Devedor": 10, "Situacao": 48, "Empresa": "E", "Cnpj": "1", "Especie": "DP", "Titulo": "1", "Vencimento": "ontem", "Encerrado": 0, "Recebido": 0, "Hoje": "2026-11-25"}]);
+        assert!(parse_portfolio(ruim.as_array().unwrap(), &[], &[]).is_err());
+    }
+
+    #[test]
+    fn live_cadence_resposta_da_vps_fail_closed() {
+        let pedidos = vec![CNPJ.to_string()];
+        let ok = serde_json::json!({"ok": true, "janela_dias": 7, "resultados": {CNPJ: {
+            "cnpj_suprimido": false, "motivos_cnpj": [], "ultimo_evento_em": null,
+            "telefones": {"5575988052539": {"optout": true, "arquivada": false, "conversa_ativa": false, "aguardando_humano": false}}}}});
+        let m = parse_vps_response(200, &ok, &pedidos).unwrap();
+        assert!(m[CNPJ].telefones["5575988052539"].optout);
+        assert!(!m[CNPJ].cnpj_suprimido);
+        assert!(parse_vps_response(503, &ok, &pedidos).is_err());
+        assert!(parse_vps_response(200, &serde_json::json!({"ok": false}), &pedidos).is_err());
+        assert!(parse_vps_response(200, &serde_json::json!({"ok": true, "resultados": {}}), &pedidos).is_err(), "documento pedido sem resposta");
+        assert!(parse_vps_response(200, &serde_json::json!({"ok": true, "resultados": {CNPJ: {"telefones": {}}}}), &pedidos).is_err(), "sem cnpj_suprimido");
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+    use chrono::NaiveDate;
+
+    fn banco(nome: &str) -> Database {
+        let path = std::env::temp_dir().join(format!("esfera_regua_ciclo_{}_{}.db", nome, std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Database::init(path.to_string_lossy().as_ref()).unwrap()
+    }
+
+    fn hoje() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 11, 25).unwrap()
+    }
+
+    fn candidato(processo: i64, cnpj: &str, venc: NaiveDate) -> KonfiansaProcessCandidate {
+        KonfiansaProcessCandidate {
+            processo,
+            devedor: processo,
+            situacao: 48,
+            empresa: "EMPRESA TESTE LTDA".into(),
+            cnpj: cnpj.into(),
+            titulos: vec![KonfiansaTitle { titulo: format!("T{}", processo), especie: "DP".into(), vencimento: venc, pago: false, quitado_em_outro: false }],
+            cobrancas: vec![],
+            telefones: vec!["75988052539".into()],
+        }
+    }
+
+    fn vps(docs: &[&str]) -> HashMap<String, VpsSuppressionResult> {
+        docs.iter().map(|d| (d.to_string(), VpsSuppressionResult::default())).collect()
+    }
+
+    #[test]
+    fn live_cadence_rbac_so_master_e_gestor() {
+        assert!(can_manage_cadence("master"));
+        assert!(can_manage_cadence("gestor"));
+        assert!(!can_manage_cadence("colaborador"));
+        assert!(!can_manage_cadence(""));
+        assert!(!can_manage_cadence("Gestor"), "papel exato");
+    }
+
+    #[test]
+    fn live_cadence_validacao_da_configuracao() {
+        let mut c = LiveCadenceConfig::default();
+        validate_config(&c).unwrap();
+        c.mode_30d = "talvez".into();
+        assert!(validate_config(&c).is_err());
+        c.mode_30d = "auto".into();
+        c.template_30d = DEFAULT_TEMPLATE_30D.replace("[TITULOS]", "");
+        assert!(validate_config(&c).is_err(), "não remove marcador do bloco jurídico");
+        c.template_30d = DEFAULT_TEMPLATE_30D.replace("Agradecemos sua compreensão.", "Atenciosamente.");
+        validate_config(&c).unwrap();
+        c.template_15d = "Fatura vencida, taxa de emissão de boleto.".into();
+        assert!(validate_config(&c).is_err());
+        c.template_15d = "Fatura [SEM_ORIGEM] vencida.".into();
+        assert!(validate_config(&c).is_err());
+        c.template_15d = DEFAULT_TEMPLATE_15D.into();
+        c.enabled = true;
+        c.dry_run = false;
+        assert!(validate_config(&c).is_err(), "envio real sem celular");
+        c.device_ids = vec!["ESF-1".into()];
+        validate_config(&c).unwrap();
+    }
+
+    #[test]
+    fn live_cadence_status_inicial_por_modo() {
+        assert_eq!(initial_item_status("30d", true, "auto"), "dry_run");
+        assert_eq!(initial_item_status("15d", true, "confirm"), "dry_run");
+        assert_eq!(initial_item_status("30d", false, "confirm"), "pending_approval");
+        assert_eq!(initial_item_status("30d", false, "auto"), "approved");
+        assert_eq!(initial_item_status("15d", false, "confirm"), "approved");
+        assert_eq!(fmt_document("00000000000100"), "00.000.000/0001-00");
+        assert_eq!(fmt_document("12345678909"), "123.456.789-09");
+    }
+
+    #[test]
+    fn live_cadence_lote_da_vps_agrupa_por_documento() {
+        let mut a = candidato(1, "00000000000100", hoje());
+        a.telefones = vec!["75988052539".into(), "7533334444".into()];
+        let mut b = candidato(2, "00.000.000/0001-00", hoje());
+        b.telefones = vec!["75988050000".into(), "75988052539".into()];
+        let sem = candidato(3, "", hoje());
+        let itens = vps_items_for(&[a, b, sem]);
+        assert_eq!(itens, vec![("00000000000100".to_string(), vec!["5575988052539".to_string(), "5575988050000".to_string()])]);
+    }
+
+    #[test]
+    fn live_cadence_fail_closed_konfiansa_ou_vps_nao_grava_nada() {
+        let db = banco("failclosed");
+        let cfg = LiveCadenceConfig::default();
+        let cands = vec![candidato(1, "00000000000100", NaiveDate::from_ymd_opt(2026, 10, 1).unwrap())];
+        assert!(plan_cycle(&db, Err("timeout".into()), Ok(vps(&["00000000000100"])), &cfg, false).is_err());
+        assert!(plan_cycle(&db, Ok((hoje(), cands.clone())), Err("HTTP 503".into()), &cfg, false).is_err());
+        assert!(db.live_cadence_items(50).is_empty(), "nenhum item na falha");
+        let logs = db.live_cadence_logs(10);
+        assert!(logs.iter().any(|l| l.event == "konfiansa_indisponivel") && logs.iter().any(|l| l.event == "vps_indisponivel"));
+    }
+
+    #[test]
+    fn live_cadence_ciclo_simulacao_e_confirmar_lote() {
+        let db = banco("ciclo");
+        let mut cfg = LiveCadenceConfig::default();
+        let cands = vec![
+            candidato(1, "00000000000100", NaiveDate::from_ymd_opt(2026, 10, 1).unwrap()),
+            candidato(2, "00000000000200", NaiveDate::from_ymd_opt(2026, 11, 5).unwrap()),
+            candidato(3, "00000000000300", NaiveDate::from_ymd_opt(2026, 11, 20).unwrap()),
+        ];
+        let v = vps(&["00000000000100", "00000000000200", "00000000000300"]);
+        let rel = plan_cycle(&db, Ok((hoje(), cands.clone())), Ok(v.clone()), &cfg, true).unwrap();
+        assert_eq!((rel.candidatos, rel.elegiveis, rel.itens), (3, 2, 2));
+        assert_eq!(rel.por_motivo.get("abaixo_15d"), Some(&1));
+        assert!(db.live_cadence_items(50).iter().all(|i| i.status == "dry_run"), "simulação nunca aprova");
+        // Fora da simulação, Confirmar lote: 30d pendente, 15d aprovado.
+        cfg.dry_run = false;
+        plan_cycle(&db, Ok((hoje(), cands.clone())), Ok(v.clone()), &cfg, false).unwrap();
+        let itens = db.live_cadence_items(50);
+        let st = |p: i64| itens.iter().find(|i| i.processo == p).unwrap().status.clone();
+        assert_eq!((st(1).as_str(), st(2).as_str()), ("pending_approval", "approved"));
+        let carta = &itens.iter().find(|i| i.processo == 1).unwrap().message;
+        assert!(carta.contains("Prezado(a) EMPRESA TESTE LTDA - 00.000.000/0001-00") && carta.contains("DP - T1 - 01/10/2026"));
+        // Opt-out local do único celular: processo some da fila nova com motivo.
+        db.pooled_conn().unwrap().execute("INSERT INTO ESF_OptOut(CompanyId,PhoneDigits,Reason) VALUES(5,?1,'SAIR')", rusqlite::params![Database::opt_out_key("5575988052539")]).unwrap();
+        let rel = plan_cycle(&db, Ok((hoje(), cands)), Ok(v), &cfg, false).unwrap();
+        assert_eq!(rel.por_motivo.get("optout_telefone"), Some(&2));
+        assert_eq!(rel.itens, 0);
+    }
+}
+
+#[cfg(test)]
+mod ia_variacao_tests {
+    use super::*;
+    use crate::db::{Database, LiveCadenceConfig};
+
+    fn decisao(stage: &str, processo: i64) -> CadenceDecision {
+        CadenceDecision {
+            processo,
+            devedor: processo,
+            situacao: 48,
+            empresa: "EMPRESA TESTE LTDA".into(),
+            cnpj: "00000000000100".into(),
+            stage: Some(stage.into()),
+            phone: Some("5575988052539".into()),
+            titulos_lines: vec!["DP - 1001 - 01/09/2026".into(), "DP - 1002 - 01/10/2026".into()],
+            signature: format!("sig{}", processo),
+            dias_atraso: 40,
+            blocked: None,
+        }
+    }
+
+    fn confere_30d(texto: &str, d: &CadenceDecision) {
+        verify_30d_invariants(texto, &d.empresa, &fmt_document(&d.cnpj), d.processo, &d.titulos_lines).unwrap();
+        let core = render_30d_core(&d.empresa, &fmt_document(&d.cnpj), d.processo, &d.titulos_lines);
+        let corpo = core.strip_prefix(TITULO_30D).unwrap().trim_start();
+        assert!(texto.starts_with(TITULO_30D) && texto.contains(corpo), "bloco jurídico intacto: {}", texto);
+        let low = texto.to_lowercase();
+        assert!(!low.contains("taxa") && !low.contains("emissão") && !low.contains("sair"), "{}", texto);
+    }
+
+    #[test]
+    fn ia_30d_variacao_valida_entra_na_abertura_e_no_fechamento() {
+        let cfg = LiveCadenceConfig::default();
+        let d = decisao("30d", 7);
+        let ai = CadenceAiVariation { opening: clean_ai_fragment("\"Prezado cliente, bom dia.\""), closing: clean_ai_fragment("Agradecemos pela atenção dispensada."), text_15d: None };
+        assert_eq!(ai.opening.as_deref(), Some("Prezado cliente, bom dia."));
+        let t = message_for_with_ai(&cfg, &d, &ai).unwrap();
+        assert!(t.starts_with("Aviso de Negativação e Protesto\n\nPrezado cliente, bom dia.\n\nPrezado(a) EMPRESA TESTE LTDA - 00.000.000/0001-00"), "{}", t);
+        assert!(t.ends_with("desconsiderar.\n\nAgradecemos pela atenção dispensada."), "{}", t);
+        confere_30d(&t, &d);
+    }
+
+    #[test]
+    fn ia_30d_variacao_rejeitada_cai_no_pre_aprovado() {
+        let cfg = LiveCadenceConfig::default();
+        let d = decisao("30d", 7);
+        let pre = message_for(&cfg, &d).unwrap();
+        for (abertura, fechamento) in [
+            ("Pague a taxa de emissão hoje.", "Responda SAIR para não receber."),
+            ("Prazo de 24h para pagar.", "Acesse www.exemplo.com.br agora."),
+            ("Seu nome irá ao Serasa.", "Valor de R$ 350,00 em aberto."),
+            ("Mensagem enviada por IA.", "[EMPRESA] agradece."),
+            ("Contato: financeiro@exemplo", "Fale com o robô."),
+        ] {
+            assert!(clean_ai_fragment(abertura).is_none() && clean_ai_fragment(fechamento).is_none(), "{} / {}", abertura, fechamento);
+            // Mesmo que a resposta crua chegue até o montador, a trava a descarta.
+            let ai = CadenceAiVariation { opening: Some(abertura.into()), closing: Some(fechamento.into()), text_15d: None };
+            let t = message_for_with_ai(&cfg, &d, &ai).unwrap();
+            assert_eq!(t, pre, "fallback pré-aprovado");
+            confere_30d(&t, &d);
+        }
+    }
+
+    #[test]
+    fn ia_30d_invariantes_sempre_valem_com_qualquer_resposta() {
+        let cfg = LiveCadenceConfig::default();
+        let respostas = ["", "Olá.", "Bom dia, tudo bem?", "taxa", "SAIR", "123", "Comunicado importante para a empresa.", "Prezado(a) EMPRESA TESTE LTDA", "Agradecemos.", "Até logo, obrigado pela compreensão e atenção de sempre com nossa equipe!"];
+        for p in 1..=8i64 {
+            let d = decisao("30d", p);
+            for a in respostas {
+                for f in respostas {
+                    let ai = CadenceAiVariation { opening: clean_ai_fragment(a), closing: clean_ai_fragment(f), text_15d: None };
+                    confere_30d(&message_for_with_ai(&cfg, &d, &ai).unwrap(), &d);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ia_15d_variacao_valida_e_rejeitada() {
+        let cfg = LiveCadenceConfig::default();
+        let d = decisao("15d", 9);
+        let pre = message_for(&cfg, &d).unwrap();
+        let boa = "Informamos que sua fatura consta como VENCIDA; aproveite para regularizar agora.\nCom a quitação e a baixa, o sistema da TECNOPONTO será liberado.\nSe já pagou, envie o comprovante de pagamento para a baixa.";
+        let v = render_15d_ai(&cfg.template_15d, &d.empresa, boa).unwrap();
+        let t = message_for_with_ai(&cfg, &d, &CadenceAiVariation { text_15d: Some(v), ..Default::default() }).unwrap();
+        assert_eq!(t, boa);
+        for ruim in [
+            "Sua fatura está VENCIDA. Sistema da TECNOPONTO liberado após pagamento. Envie o comprovante. Para sair, responda SAIR.",
+            "Sua fatura está VENCIDA, há uma taxa de emissão do boleto. Sistema da TECNOPONTO liberado. Envie o comprovante.",
+            "Sua fatura está VENCIDA. Envie o comprovante.",
+            "Sua fatura de R$ 200 está VENCIDA. Sistema da TECNOPONTO. Envie o comprovante.",
+        ] {
+            assert!(render_15d_ai(&cfg.template_15d, &d.empresa, ruim).is_none(), "{}", ruim);
+            let t = message_for_with_ai(&cfg, &d, &CadenceAiVariation { text_15d: Some(ruim.into()), ..Default::default() }).unwrap();
+            assert_eq!(t, pre, "fallback pré-aprovado: {}", ruim);
+        }
+    }
+
+    #[test]
+    fn ia_15d_marcador_do_modelo_precisa_voltar_intacto() {
+        let modelo = "Olá [EMPRESA], sua fatura está VENCIDA. Após a quitação o sistema da TECNOPONTO é liberado. Envie o comprovante.";
+        let ok = render_15d_ai(modelo, "EMPRESA TESTE LTDA", "Prezados [EMPRESA], a fatura está VENCIDA. Quitando, o sistema da TECNOPONTO é liberado. Mande o comprovante.").unwrap();
+        assert!(ok.starts_with("Prezados EMPRESA TESTE LTDA,"), "{}", ok);
+        assert!(render_15d_ai(modelo, "EMPRESA TESTE LTDA", "Prezados, a fatura está VENCIDA. Quitando, o sistema da TECNOPONTO é liberado. Mande o comprovante.").is_none());
+    }
+
+    #[tokio::test]
+    async fn ia_sem_cadeia_nao_inventa_texto() {
+        let cfg = LiveCadenceConfig::default();
+        assert!(generate_ai_variation(&[], &cfg, &decisao("30d", 3)).await.is_empty());
+        assert!(generate_ai_variation(&[], &cfg, &decisao("15d", 3)).await.is_empty());
+    }
+
+    #[test]
+    fn ia_fragmentos_pre_aprovados_seguem_o_seed() {
+        let cfg = LiveCadenceConfig::default();
+        for seed in 0..16u64 {
+            let (a, f) = approved_30d_fragments(&cfg.template_30d, seed);
+            assert!(valid_ai_fragment(&a) && valid_ai_fragment(&f), "{} / {}", a, f);
+        }
+    }
+
+    #[test]
+    fn ia_teste_sintetico_30d_passa_nas_invariantes_e_e_ficticio() {
+        let cfg = LiveCadenceConfig::default();
+        let d = synthetic_30d_decision();
+        assert_eq!(d.phone.as_deref(), Some(TESTE_SINTETICO_FONE));
+        assert_eq!(d.empresa, "EMPRESA TESTE LTDA");
+        let t = message_for(&cfg, &d).unwrap();
+        confere_30d(&t, &d);
+        assert_eq!(crate::adb_manager::AdbManager::single_bubble_part(&t).len(), 1, "bolha única");
+    }
+
+    #[test]
+    fn ia_plan_cycle_usa_a_variacao_e_o_item_guarda_o_texto() {
+        let path = std::env::temp_dir().join(format!("esfera_regua_ia_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
+        let cfg = LiveCadenceConfig::default();
+        let hoje = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        let cand = KonfiansaProcessCandidate {
+            processo: 77, devedor: 77, situacao: 48, empresa: "EMPRESA TESTE LTDA".into(), cnpj: "00000000000100".into(),
+            titulos: vec![KonfiansaTitle { titulo: "T77".into(), especie: "DP".into(), vencimento: NaiveDate::from_ymd_opt(2026, 9, 1).unwrap(), pago: false, quitado_em_outro: false }],
+            cobrancas: vec![], telefones: vec!["75988052539".into()],
+        };
+        let vps: HashMap<String, VpsSuppressionResult> = [("00000000000100".to_string(), VpsSuppressionResult::default())].into_iter().collect();
+        let vary = |_: &CadenceDecision| CadenceAiVariation { opening: Some("Prezado cliente, bom dia.".into()), closing: Some("Agradecemos pela atenção.".into()), text_15d: None };
+        let rel = plan_cycle_with(&db, Ok((hoje, vec![cand])), Ok(vps), &cfg, true, &vary).unwrap();
+        assert_eq!(rel.itens, 1);
+        let item = db.live_cadence_items(10).into_iter().next().unwrap();
+        assert!(item.message.contains("\n\nPrezado cliente, bom dia.\n\n") && item.message.ends_with("Agradecemos pela atenção."), "{}", item.message);
+        assert!(db.live_cadence_item_needs_text(77, "30d", &item.signature, &item.phone), "simulação ainda pode mudar");
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+}

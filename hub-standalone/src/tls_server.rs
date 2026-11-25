@@ -137,6 +137,8 @@ pub async fn start(db: Arc<Database>, tls_port: u16) {
         .route("/api/desktop/central", get(crate::evolution_relay::central))
         .route("/api/desktop/central/acao", post(crate::evolution_relay::central_acao))
         .route("/api/desktop/central/devedor", get(crate::evolution_relay::central_devedor))
+        // Régua ao vivo: supressões por CNPJ/telefone consultadas na Marcela (fail-closed).
+        .route("/api/desktop/regua/supressoes", post(crate::evolution_relay::regua_supressoes))
         .route("/api/devices/check-in", post(handle_checkin))
         .route("/api/egress", get(crate::checkin_server::handle_egress))
         .route("/api/egress/report", post(crate::checkin_server::handle_egress_report))

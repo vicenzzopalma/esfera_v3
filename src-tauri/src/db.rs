@@ -432,6 +432,14 @@ pub struct Contact {
     pub phone: String,
     pub status: String,
     pub sent_at: Option<String>,
+    /// Colunas extras da planilha (nome original da coluna -> valor), para os marcadores do corpo.
+    #[serde(default)]
+    pub extra_fields: std::collections::HashMap<String, String>,
+}
+
+/// Lê o JSON de colunas extras; vazio, NULL ou inválido vira mapa vazio.
+fn parse_extra_fields(json: Option<String>) -> std::collections::HashMap<String, String> {
+    json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
 }
 
 /// Linha do relatório de enviados (planilha).
@@ -1262,6 +1270,7 @@ impl Database {
                 CustomMessage TEXT DEFAULT '',
                 SentAt TEXT,
                 ExcluidoEm TEXT DEFAULT NULL,
+                ExtraFieldsJson TEXT DEFAULT '{}',
                 CreatedAt TEXT NOT NULL DEFAULT (datetime('now'))
             );",
             [],
@@ -1709,6 +1718,7 @@ impl Database {
         // Histórico externo (visível ao credor): texto formal do resultado e o tipo do Konfiansa.
         let _ = self.conn().execute("ALTER TABLE ESF_KonfiansaHistory ADD COLUMN TextoExterno TEXT NOT NULL DEFAULT '';", []);
         let _ = self.conn().execute("ALTER TABLE ESF_KonfiansaHistory ADD COLUMN TipoExterno INTEGER NOT NULL DEFAULT 0;", []);
+        let _ = self.conn().execute("ALTER TABLE ESF_Contact ADD COLUMN ExtraFieldsJson TEXT DEFAULT '{}';", []);
         // Limpeza APENAS de dispositivos mockados de testes 'adb-dev-%' (NUNCA deletar conexões reais Wi-Fi/IP)
         let _ = self.conn().execute("DELETE FROM ESF_Device WHERE AdbDeviceId LIKE 'adb-dev-%';", []);
         let _ = self.conn().execute("DELETE FROM ESF_AuditLog WHERE Message LIKE '%adb-dev-%';", []);
@@ -3708,7 +3718,7 @@ impl Database {
     pub fn get_contacts(&self, campaign_id: i32) -> Vec<Contact> {
         let conn = self.conn();
         let mut stmt = match conn.prepare_cached(
-            "SELECT ContactId, CampaignId, ContactName, Phone, Status, SentAt
+            "SELECT ContactId, CampaignId, ContactName, Phone, Status, SentAt, ExtraFieldsJson
              FROM ESF_Contact WHERE CampaignId = ?1 AND ExcluidoEm IS NULL ORDER BY ContactId ASC"
         ) {
             Ok(s) => s,
@@ -3723,6 +3733,7 @@ impl Database {
                 phone: row.get(3)?,
                 status: row.get(4)?,
                 sent_at: row.get(5)?,
+                extra_fields: parse_extra_fields(row.get(6)?),
             })
         });
 
@@ -3735,7 +3746,7 @@ impl Database {
     pub fn get_pending_contacts(&self, campaign_id: i32, limit: i32) -> Vec<Contact> {
         let conn = self.conn();
         let mut stmt = match conn.prepare_cached(
-            "SELECT ContactId, CampaignId, ContactName, Phone, Status, SentAt
+            "SELECT ContactId, CampaignId, ContactName, Phone, Status, SentAt, ExtraFieldsJson
              FROM ESF_Contact WHERE CampaignId = ?1 AND Status = 'pending' AND ExcluidoEm IS NULL
              ORDER BY ContactId ASC LIMIT ?2"
         ) {
@@ -3751,6 +3762,7 @@ impl Database {
                 phone: row.get(3)?,
                 status: row.get(4)?,
                 sent_at: row.get(5)?,
+                extra_fields: parse_extra_fields(row.get(6)?),
             })
         });
 
@@ -3761,12 +3773,30 @@ impl Database {
     }
 
     pub fn import_contacts(&self, campaign_id: i32, contacts_list: Vec<(String, String)>) -> Result<(), String> {
-        self.import_contacts_with_documents(campaign_id, contacts_list.into_iter().map(|(n, p)| (n, p, String::new())).collect())
+        self.import_contacts_full(campaign_id, contacts_list.into_iter().map(|(n, p)| (n, p, String::new(), std::collections::HashMap::new())).collect())
     }
 
     /// Importa (nome, telefone, CNPJ/documento). Documento vazio herda o que o mesmo número já
     /// tinha nesta campanha: somar contatos reenvia a fila pendente sem o documento.
     pub fn import_contacts_with_documents(&self, campaign_id: i32, contacts_list: Vec<(String, String, String)>) -> Result<(), String> {
+        self.import_contacts_full(campaign_id, contacts_list.into_iter().map(|(n, p, d)| (n, p, d, std::collections::HashMap::new())).collect())
+    }
+
+    /// Importa os contatos com as colunas extras da planilha (nome, telefone, colunas).
+    pub fn import_contacts_with_fields(
+        &self,
+        campaign_id: i32,
+        contacts_list: Vec<(String, String, std::collections::HashMap<String, String>)>,
+    ) -> Result<(), String> {
+        self.import_contacts_full(campaign_id, contacts_list.into_iter().map(|(n, p, f)| (n, p, String::new(), f)).collect())
+    }
+
+    /// Importa (nome, telefone, CNPJ/documento, colunas extras da planilha).
+    pub fn import_contacts_full(
+        &self,
+        campaign_id: i32,
+        contacts_list: Vec<(String, String, String, std::collections::HashMap<String, String>)>,
+    ) -> Result<(), String> {
         let conn = self.conn();
         conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
         let result = (|| -> Result<()> {
@@ -3774,11 +3804,17 @@ impl Database {
                 "UPDATE ESF_Contact SET ExcluidoEm=datetime('now') WHERE CampaignId=?1 AND Status='pending' AND ExcluidoEm IS NULL;",
                 params![campaign_id],
             )?;
-            for (name, phone, document) in contacts_list {
+            for (name, phone, document, fields) in contacts_list {
+                let fields: std::collections::HashMap<String, String> = fields
+                    .into_iter()
+                    .filter(|(k, _)| !k.trim().is_empty())
+                    .map(|(k, v)| (k.trim().to_string(), v))
+                    .collect();
+                let json = serde_json::to_string(&fields).unwrap_or_else(|_| "{}".to_string());
                 conn.execute(
-                    "INSERT INTO ESF_Contact (CampaignId, ContactName, Phone, Status, Document) VALUES (?1, ?2, ?3, 'pending',
-                        coalesce(nullif(trim(?4),''), (SELECT Document FROM ESF_Contact WHERE CampaignId=?1 AND Phone=?3 AND Document<>'' ORDER BY ContactId DESC LIMIT 1), ''));",
-                    params![campaign_id, name, phone, document],
+                    "INSERT INTO ESF_Contact (CampaignId, ContactName, Phone, Status, Document, ExtraFieldsJson) VALUES (?1, ?2, ?3, 'pending',
+                        coalesce(nullif(trim(?4),''), (SELECT Document FROM ESF_Contact WHERE CampaignId=?1 AND Phone=?3 AND Document<>'' ORDER BY ContactId DESC LIMIT 1), ''), ?5);",
+                    params![campaign_id, name, phone, document, json],
                 )?;
             }
             // Reimportação não ressuscita descadastrados: aplica a lista da empresa na hora.
@@ -3836,6 +3872,42 @@ impl Database {
             out.push(row);
         }
         Ok(out)
+    }
+
+    /// Colunas da planilha presentes nos contatos ativos da campanha (união, em ordem alfabética).
+    pub fn campaign_sheet_columns(&self, campaign_id: i32) -> Result<Vec<String>, String> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare("SELECT ExtraFieldsJson FROM ESF_Contact WHERE CampaignId=?1 AND ExcluidoEm IS NULL")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![campaign_id], |r| r.get::<_, Option<String>>(0))
+            .map_err(|e| e.to_string())?;
+        let mut cols = std::collections::BTreeSet::new();
+        for row in rows {
+            cols.extend(parse_extra_fields(row.map_err(|e| e.to_string())?).into_keys());
+        }
+        Ok(cols.into_iter().collect())
+    }
+
+    /// Trava final do corpo: o contato sai da fila como 'blocked_missing_var' (motivo em
+    /// CustomMessage), sem passar pelo chip. Só age em contato ainda pendente.
+    pub fn mark_contact_blocked_missing_var(&self, contact_id: i32, campaign_id: i32, reason: &str) -> Result<(), String> {
+        let conn = self.conn();
+        conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+        let result = (|| -> Result<()> {
+            conn.execute(
+                "UPDATE ESF_Contact SET Status='blocked_missing_var', CustomMessage=?1, SentAt=datetime('now')
+                 WHERE ContactId=?2 AND CampaignId=?3 AND Status='pending' AND ExcluidoEm IS NULL",
+                params![reason, contact_id, campaign_id],
+            )?;
+            conn.execute("UPDATE ESF_Campaign SET UpdatedAt=datetime('now') WHERE CampaignId=?1", params![campaign_id])?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => conn.execute_batch("COMMIT;").map_err(|e| e.to_string()),
+            Err(e) => { let _ = conn.execute_batch("ROLLBACK;"); Err(e.to_string()) }
+        }
     }
 
     pub fn update_contact_status(&self, contact_id: i32, status: &str) -> Result<(), String> {
@@ -3920,7 +3992,7 @@ impl Database {
     /// Próximo contato pendente com id maior que `after_id` (pré-carregamento da mensagem).
     pub fn try_get_pending_contact_after(&self, campaign_id: i32, after_id: i32) -> Result<Option<Contact>> {
         self.pooled_conn()?.query_row(
-            "SELECT ContactId, CampaignId, ContactName, Phone, Status, SentAt
+            "SELECT ContactId, CampaignId, ContactName, Phone, Status, SentAt, ExtraFieldsJson
              FROM ESF_Contact WHERE CampaignId = ?1 AND Status = 'pending' AND ExcluidoEm IS NULL AND ContactId > ?2
              ORDER BY ContactId ASC LIMIT 1",
             params![campaign_id, after_id],
@@ -3932,6 +4004,7 @@ impl Database {
                     phone: row.get(3)?,
                     status: row.get(4)?,
                     sent_at: row.get(5)?,
+                    extra_fields: parse_extra_fields(row.get(6)?),
                 })
             },
         ).optional()
@@ -3939,7 +4012,7 @@ impl Database {
 
     pub fn try_get_next_pending_contact(&self, campaign_id: i32) -> Result<Option<Contact>> {
         self.pooled_conn()?.query_row(
-            "SELECT ContactId, CampaignId, ContactName, Phone, Status, SentAt
+            "SELECT ContactId, CampaignId, ContactName, Phone, Status, SentAt, ExtraFieldsJson
              FROM ESF_Contact WHERE CampaignId = ?1 AND Status = 'pending' AND ExcluidoEm IS NULL
              ORDER BY ContactId ASC LIMIT 1",
             params![campaign_id],
@@ -3951,6 +4024,7 @@ impl Database {
                     phone: row.get(3)?,
                     status: row.get(4)?,
                     sent_at: row.get(5)?,
+                    extra_fields: parse_extra_fields(row.get(6)?),
                 })
             },
         ).optional()
@@ -3961,7 +4035,7 @@ impl Database {
     pub fn try_get_pending_contacts(&self, campaign_id: i32, limit: i64) -> Result<Vec<Contact>> {
         let conn = self.pooled_conn()?;
         let mut stmt = conn.prepare_cached(
-            "SELECT ContactId, CampaignId, ContactName, Phone, Status, SentAt
+            "SELECT ContactId, CampaignId, ContactName, Phone, Status, SentAt, ExtraFieldsJson
              FROM ESF_Contact WHERE CampaignId = ?1 AND Status = 'pending' AND ExcluidoEm IS NULL
              ORDER BY ContactId ASC LIMIT ?2",
         )?;
@@ -3973,6 +4047,7 @@ impl Database {
                 phone: row.get(3)?,
                 status: row.get(4)?,
                 sent_at: row.get(5)?,
+                extra_fields: parse_extra_fields(row.get(6)?),
             })
         })?;
         rows.collect()
@@ -4083,6 +4158,18 @@ impl Database {
                 params![company_id, key],
                 |row| row.get(0),
             )
+            .unwrap_or(true)
+    }
+
+    /// Descadastrado em QUALQUER empresa do Esfera (régua ao vivo). Falha fechada: erro na
+    /// consulta conta como descadastrado.
+    pub fn is_opted_out_any_company(&self, phone: &str) -> bool {
+        let key = Self::opt_out_key(phone);
+        if key.is_empty() {
+            return false;
+        }
+        self.conn()
+            .query_row("SELECT EXISTS(SELECT 1 FROM ESF_OptOut WHERE PhoneDigits = ?1);", params![key], |row| row.get(0))
             .unwrap_or(true)
     }
 
@@ -7345,7 +7432,9 @@ impl Database {
     /// conta para a campanha X se o número consta como ENVIADO na X (chave sem o 9, então com e sem o
     /// 9), a resposta chegou no mesmo aparelho que enviou, depois do envio (folga de 15 min) e até 30
     /// dias depois. Número enviado por mais de uma campanha da empresa não entra em nenhuma (não dá
-    /// para saber a qual ela responde). O número do disparo precisa ser o escolhido ("*" = todos).
+    /// para saber a qual ela responde), exceto quando todas são do mesmo credor do Konfiansa
+    /// (`KonfiansaCredor > 0`, ex.: régua 15d e depois 30d): aí vale o envio mais recente.
+    /// O número do disparo precisa ser o escolhido ("*" = todos).
     pub fn return_replies(&self, since: &str) -> Result<Vec<ReturnReply>, String> {
         let conn = self.conn();
         let mut out = Vec::new();
@@ -7353,8 +7442,9 @@ impl Database {
             "SELECT a.CompanyId, a.CampaignId, r.PhoneDigits, a.TargetNumber, r.DeviceId,
                     COALESCE(NULLIF(a.SourceNumber,''), ch.PhoneNumber, ''), c.ReturnNumber, r.ReceivedAt,
                     COALESCE(NULLIF(r.Text,''), CASE WHEN json_valid(o.Line) THEN json_extract(o.Line,'$.text') END, ''),
-                    (SELECT count(DISTINCT y.CampaignId) FROM ESF_ChipAttempt y WHERE y.CompanyId=a.CompanyId
-                        AND y.PhoneDigits=r.PhoneDigits AND y.Purpose='campaign' AND y.Outcome='enviado')
+                    (SELECT count(DISTINCT CASE WHEN yc.KonfiansaCredor > 0 THEN 'k' || yc.KonfiansaCredor ELSE 'c' || y.CampaignId END)
+                        FROM ESF_ChipAttempt y LEFT JOIN ESF_Campaign yc ON yc.CampaignId=y.CampaignId
+                        WHERE y.CompanyId=a.CompanyId AND y.PhoneDigits=r.PhoneDigits AND y.Purpose='campaign' AND y.Outcome='enviado')
              FROM ESF_ReplyInbound r
              JOIN ESF_ChipAttempt a ON a.AttemptId = (SELECT max(x.AttemptId) FROM ESF_ChipAttempt x
                     WHERE x.PhoneDigits=r.PhoneDigits AND x.SourceDeviceId=r.DeviceId AND x.Purpose='campaign'
@@ -8209,5 +8299,579 @@ mod network_profile_tests {
 
         drop(db);
         let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod extra_fields_tests {
+    use super::{Campaign, Database};
+    use rusqlite::params;
+    use std::collections::HashMap;
+
+    fn temp_db(tag: &str) -> Database {
+        let path = std::env::temp_dir().join(format!("esfera_extra_fields_{}_{}.db", tag, std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Database::init(path.to_string_lossy().as_ref()).expect("db")
+    }
+
+    fn campanha(db: &Database) -> i32 {
+        db.create_campaign(&Campaign { id: 0, return_number: String::new(), name: "Teste".into(), greeting: "Olá".into(), message: "Corpo".into(), closing: "SAIR".into(), delay_min: 30, delay_max: 60, use_spintax: false, use_ai: false, ai_model: String::new(), ai_provider: String::new(), ai_prompt: String::new(), device_ids: vec![], status: "draft".into(), contacts_count: 0, sent_count: 0, failed_count: 0, company_id: 1, updated_at: String::new(), pause_reason: None }).unwrap()
+    }
+
+    fn campos(pares: &[(&str, &str)]) -> HashMap<String, String> {
+        pares.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn extra_fields_migracao_preserva_contatos_antigos() {
+        let path = std::env::temp_dir().join(format!("esfera_extra_fields_old_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            // Esquema da versão anterior: tudo menos ExtraFieldsJson.
+            conn.execute_batch("CREATE TABLE ESF_Contact (ContactId INTEGER PRIMARY KEY AUTOINCREMENT, CampaignId INTEGER NOT NULL, ContactName TEXT DEFAULT '', Phone TEXT NOT NULL, Status TEXT NOT NULL DEFAULT 'pending', DeviceId TEXT DEFAULT '', RetryCount INTEGER NOT NULL DEFAULT 0, CustomMessage TEXT DEFAULT '', SentAt TEXT, ExcluidoEm TEXT DEFAULT NULL, CreatedAt TEXT NOT NULL DEFAULT (datetime('now')));
+                INSERT INTO ESF_Contact (CampaignId, ContactName, Phone) VALUES (7, 'Contato Antigo', '5500000000001');").unwrap();
+        }
+        let db = Database::init(path.to_string_lossy().as_ref()).expect("db");
+        let contatos = db.get_contacts(7);
+        assert_eq!(contatos.len(), 1);
+        assert!(contatos[0].extra_fields.is_empty());
+        // NULL e texto vazio também viram mapa vazio.
+        db.conn().execute("UPDATE ESF_Contact SET ExtraFieldsJson=NULL", []).unwrap();
+        assert!(db.get_contacts(7)[0].extra_fields.is_empty());
+        db.conn().execute("UPDATE ESF_Contact SET ExtraFieldsJson=''", []).unwrap();
+        assert!(db.get_contacts(7)[0].extra_fields.is_empty());
+        assert_eq!(db.campaign_sheet_columns(7).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn extra_fields_importa_e_devolve_as_colunas() {
+        let db = temp_db("import");
+        let id = campanha(&db);
+        db.import_contacts_with_fields(id, vec![
+            ("Contato A".into(), "5500000000001".into(), campos(&[("Data Convidada", "10/12"), ("Razão Social", "Empresa Teste A")])),
+            ("Contato B".into(), "5500000000002".into(), campos(&[("Data Convidada", ""), ("Unidade", "Centro")])),
+        ]).unwrap();
+        let contatos = db.get_contacts(id);
+        assert_eq!(contatos[0].extra_fields.get("Data Convidada").map(String::as_str), Some("10/12"));
+        assert_eq!(contatos[1].extra_fields.get("Unidade").map(String::as_str), Some("Centro"));
+        assert_eq!(db.try_get_next_pending_contact(id).unwrap().unwrap().extra_fields.get("Razão Social").map(String::as_str), Some("Empresa Teste A"));
+        assert_eq!(db.get_pending_contacts(id, 10)[1].extra_fields.len(), 2);
+        assert_eq!(db.try_get_pending_contact_after(id, contatos[0].id).unwrap().unwrap().extra_fields.get("Unidade").map(String::as_str), Some("Centro"));
+        assert_eq!(db.campaign_sheet_columns(id).unwrap(), vec!["Data Convidada", "Razão Social", "Unidade"]);
+        // A importação antiga (nome, telefone) segue funcionando, sem colunas.
+        db.import_contacts(id, vec![("Contato C".into(), "5500000000003".into())]).unwrap();
+        let pendentes = db.get_pending_contacts(id, 10);
+        assert_eq!(pendentes.len(), 1);
+        assert!(pendentes[0].extra_fields.is_empty());
+        assert_eq!(db.campaign_sheet_columns(id).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn extra_fields_bloqueio_sai_da_fila_sem_gastar_chip() {
+        let db = temp_db("blocked");
+        let id = campanha(&db);
+        db.import_contacts_with_fields(id, vec![
+            ("Contato A".into(), "5500000000001".into(), campos(&[("Data Convidada", "")])),
+        ]).unwrap();
+        let c = db.try_get_next_pending_contact(id).unwrap().unwrap();
+        let tentativas = |db: &Database| db.conn().query_row("SELECT COUNT(*) FROM ESF_ChipAttempt", [], |r| r.get::<_, i64>(0)).unwrap();
+        let antes = tentativas(&db);
+        db.mark_contact_blocked_missing_var(c.id, id, "variável sem valor: [DATA CONVIDADA]").unwrap();
+        assert_eq!(tentativas(&db), antes);
+        assert!(!db.has_pending_contact(id));
+        assert!(db.try_get_next_pending_contact(id).unwrap().is_none());
+        let (status, motivo): (String, String) = db.conn().query_row(
+            "SELECT Status, CustomMessage FROM ESF_Contact WHERE ContactId=?1", params![c.id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(status, "blocked_missing_var");
+        assert!(motivo.contains("[DATA CONVIDADA]"));
+        // Contato já enviado não é rebaixado.
+        db.update_contact_status(c.id, "sent").unwrap();
+        db.mark_contact_blocked_missing_var(c.id, id, "outro").unwrap();
+        assert_eq!(db.get_contacts(id)[0].status, "sent");
+    }
+}
+
+#[cfg(test)]
+mod regua_retorno_tests {
+    use super::*;
+
+    struct Fx { db: Database, chip: i64, dev: i32 }
+
+    fn fixture(nome: &str) -> Fx {
+        let path = std::env::temp_dir().join(format!("esfera_regua_ret_{}_{}.db", nome, std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
+        db.conn().execute("INSERT INTO ESF_Device(AdbDeviceId,DeviceName,CompanyId,EsferaDeviceId) VALUES('usbR','R',1,'ESF-R')", []).unwrap();
+        let dev = db.get_all_devices().into_iter().find(|d| d.serial == "usbR").unwrap().id;
+        let chip = db.add_chip(dev, "4799990366", "RESERVA").unwrap() as i64;
+        Fx { db, chip, dev }
+    }
+
+    fn campanha(fx: &Fx, nome: &str, credor: i32) -> i32 {
+        fx.db.conn().execute("INSERT INTO ESF_Campaign(CampaignName,MessageBody,CompanyId,Status,SelectedDevices,ReturnNumber,KonfiansaCredor) VALUES(?1,'Oi',1,'running','[\"ESF-R\"]','*',?2)",
+            params![nome, credor]).unwrap();
+        fx.db.conn().last_insert_rowid() as i32
+    }
+
+    fn enviado(fx: &Fx, campaign: i32, phone: &str, at: &str) {
+        fx.db.conn().execute("INSERT INTO ESF_Contact(CampaignId,ContactName,Phone,Status,SentAt) VALUES(?1,'Cliente',?2,'sent',?3)", params![campaign, phone, at]).unwrap();
+        fx.db.conn().execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Outcome,CreatedAt,SourceNumber,SourceDeviceId,TargetNumber,CompletedAt)
+            VALUES(?1,1,?2,?3,'enviado',?4,'554799990366',?5,?6,?4)",
+            params![fx.chip, campaign, Database::opt_out_key(phone), at, fx.dev, normalize_brazil_phone(phone).unwrap()]).unwrap();
+    }
+
+    #[test]
+    fn return_replies_mesmo_credor_roteia_pelo_envio_mais_recente() {
+        let fx = fixture("mesmo_credor");
+        let c15 = campanha(&fx, "REGUA 15D", 598);
+        let c30 = campanha(&fx, "REGUA 30D", 598);
+        enviado(&fx, c15, "+5527999990001", "2026-11-10 12:00:00");
+        enviado(&fx, c30, "+5527999990001", "2026-11-20 12:00:00");
+        fx.db.remember_reply("r1", 1, "usbR", "Esfera 5527999990001", "2026-11-20 12:30:00", "Já paguei").unwrap();
+        let r = fx.db.return_replies("2026-11-01").unwrap();
+        assert_eq!(r.iter().map(|x| x.campaign_id).collect::<Vec<_>>(), vec![c30], "15d seguido de 30d: vai para o envio mais recente");
+    }
+
+    #[test]
+    fn return_replies_credores_diferentes_ou_desconhecidos_continuam_descartados() {
+        let fx = fixture("credores");
+        let tecno = campanha(&fx, "TECNOPONTO", 598);
+        let outro = campanha(&fx, "OUTRO", 777);
+        enviado(&fx, tecno, "+5527999990002", "2026-11-10 12:00:00");
+        enviado(&fx, outro, "+5527999990002", "2026-11-11 12:00:00");
+        fx.db.remember_reply("r2", 1, "usbR", "Esfera 5527999990002", "2026-11-11 12:30:00", "oi").unwrap();
+        assert!(fx.db.return_replies("2026-11-01").unwrap().is_empty(), "credores diferentes: não dá para saber a qual responde");
+        let a = campanha(&fx, "SEM CREDOR A", 0);
+        let b = campanha(&fx, "SEM CREDOR B", 0);
+        enviado(&fx, a, "+5527999990003", "2026-11-10 12:00:00");
+        enviado(&fx, b, "+5527999990003", "2026-11-11 12:00:00");
+        fx.db.remember_reply("r3", 1, "usbR", "Esfera 5527999990003", "2026-11-11 12:30:00", "oi").unwrap();
+        assert!(fx.db.return_replies("2026-11-01").unwrap().is_empty(), "credor desconhecido (0) não agrupa");
+        // Um só envio continua valendo como antes.
+        enviado(&fx, a, "+5527999990004", "2026-11-12 12:00:00");
+        fx.db.remember_reply("r4", 1, "usbR", "Esfera 5527999990004", "2026-11-12 12:30:00", "oi").unwrap();
+        assert_eq!(fx.db.return_replies("2026-11-01").unwrap().iter().map(|x| x.campaign_id).collect::<Vec<_>>(), vec![a]);
+    }
+
+    #[test]
+    fn is_opted_out_any_company_acha_descadastro_de_outra_empresa() {
+        let fx = fixture("optout_global");
+        assert!(!fx.db.is_opted_out_any_company("+55 75 98805-2539"));
+        fx.db.conn().execute("INSERT INTO ESF_OptOut(CompanyId,PhoneDigits,Reason) VALUES(7,?1,'SAIR')", params![Database::opt_out_key("5575988052539")]).unwrap();
+        assert!(fx.db.is_opted_out_any_company("+55 75 98805-2539"), "descadastro em qualquer empresa vale para a régua");
+        assert!(fx.db.is_opted_out_any_company("557588052539"), "com e sem o 9");
+        assert!(!fx.db.is_opted_out_any_company("5575988050000"));
+    }
+}
+
+// ============================================================
+// RÉGUA AO VIVO 15d/30d (carteira da Marcela): configuração, fila e registro
+// ============================================================
+
+/// Configuração da régua (linha única). Padrão seguro: desligada, simulação e 30d com confirmação.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveCadenceConfig {
+    pub enabled: bool,
+    pub dry_run: bool,
+    /// "confirm" (Confirmar lote) ou "auto" (Automático), só para o 30d.
+    pub mode_30d: String,
+    pub device_ids: Vec<String>,
+    pub template_15d: String,
+    pub template_30d: String,
+    pub company_id: i32,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub updated_by: String,
+}
+
+impl Default for LiveCadenceConfig {
+    fn default() -> Self {
+        LiveCadenceConfig {
+            enabled: false,
+            dry_run: true,
+            mode_30d: "confirm".into(),
+            device_ids: vec![],
+            template_15d: crate::live_cadence::DEFAULT_TEMPLATE_15D.into(),
+            template_30d: crate::live_cadence::DEFAULT_TEMPLATE_30D.into(),
+            company_id: 1,
+            updated_at: String::new(),
+            updated_by: String::new(),
+        }
+    }
+}
+
+/// Item da fila da régua: um processo, um estágio, uma assinatura de títulos.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveCadenceItem {
+    pub item_id: i64,
+    pub processo: i64,
+    pub situacao: i32,
+    pub cnpj: String,
+    pub empresa: String,
+    pub stage: String,
+    pub phone: String,
+    pub titulos: Vec<String>,
+    pub signature: String,
+    pub message: String,
+    /// dry_run | pending_approval | approved | sent | skipped | sem_whatsapp | failed | incerto | bloqueado
+    pub status: String,
+    pub reason: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub sent_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveCadenceLog {
+    pub created_at: String,
+    pub level: String,
+    pub event: String,
+    pub detail: String,
+}
+
+/// Status que já usaram a assinatura (nunca repetem o envio): enviado ou incerto.
+const CADENCE_DONE: [&str; 2] = ["sent", "incerto"];
+
+const CADENCE_ITEM_COLS: &str = "ItemId,Processo,Situacao,Cnpj,Empresa,Stage,Phone,TitulosJson,Signature,Message,Status,Reason,CreatedAt,UpdatedAt,SentAt";
+
+fn cadence_item_row(r: &rusqlite::Row) -> rusqlite::Result<LiveCadenceItem> {
+    let titulos: String = r.get(7)?;
+    Ok(LiveCadenceItem {
+        item_id: r.get(0)?, processo: r.get(1)?, situacao: r.get(2)?, cnpj: r.get(3)?, empresa: r.get(4)?, stage: r.get(5)?,
+        phone: r.get(6)?, titulos: serde_json::from_str(&titulos).unwrap_or_default(), signature: r.get(8)?, message: r.get(9)?,
+        status: r.get(10)?, reason: r.get(11)?, created_at: r.get(12)?, updated_at: r.get(13)?, sent_at: r.get(14)?,
+    })
+}
+
+impl Database {
+    fn ensure_live_cadence_tables(&self) {
+        let _ = self.conn().execute_batch(
+            "CREATE TABLE IF NOT EXISTS ESF_LiveCadenceConfig (
+                Id INTEGER PRIMARY KEY CHECK (Id = 1), Json TEXT NOT NULL, UpdatedAt TEXT NOT NULL DEFAULT (datetime('now')), UpdatedBy TEXT NOT NULL DEFAULT '');
+             CREATE TABLE IF NOT EXISTS ESF_LiveCadenceItem (
+                ItemId INTEGER PRIMARY KEY AUTOINCREMENT, Processo INTEGER NOT NULL, Situacao INTEGER NOT NULL DEFAULT 0,
+                Cnpj TEXT NOT NULL DEFAULT '', Empresa TEXT NOT NULL DEFAULT '', Stage TEXT NOT NULL, Phone TEXT NOT NULL DEFAULT '',
+                TitulosJson TEXT NOT NULL DEFAULT '[]', Signature TEXT NOT NULL, Message TEXT NOT NULL DEFAULT '',
+                Status TEXT NOT NULL, Reason TEXT NOT NULL DEFAULT '', CreatedAt TEXT NOT NULL DEFAULT (datetime('now')),
+                UpdatedAt TEXT NOT NULL DEFAULT (datetime('now')), SentAt TEXT, ContactId INTEGER, HistoryRef TEXT NOT NULL DEFAULT '');
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_live_cadence_item_key ON ESF_LiveCadenceItem(Processo, Stage, Signature);
+             CREATE INDEX IF NOT EXISTS idx_live_cadence_item_status ON ESF_LiveCadenceItem(Status, UpdatedAt);
+             CREATE TABLE IF NOT EXISTS ESF_LiveCadenceLog (
+                LogId INTEGER PRIMARY KEY AUTOINCREMENT, CreatedAt TEXT NOT NULL DEFAULT (datetime('now')),
+                Level TEXT NOT NULL, Event TEXT NOT NULL, Detail TEXT NOT NULL DEFAULT '');",
+        );
+    }
+
+    /// Configuração salva (ou o padrão seguro).
+    pub fn live_cadence_config(&self) -> LiveCadenceConfig {
+        self.ensure_live_cadence_tables();
+        self.conn()
+            .query_row("SELECT Json, UpdatedAt, UpdatedBy FROM ESF_LiveCadenceConfig WHERE Id=1", [], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            })
+            .ok()
+            .and_then(|(json, at, by)| serde_json::from_str::<LiveCadenceConfig>(&json).ok().map(|mut c| { c.updated_at = at; c.updated_by = by; c }))
+            .unwrap_or_default()
+    }
+
+    pub fn save_live_cadence_config(&self, cfg: &LiveCadenceConfig, user: &str) -> Result<(), String> {
+        self.ensure_live_cadence_tables();
+        let json = serde_json::to_string(cfg).map_err(|e| e.to_string())?;
+        self.conn().execute(
+            "INSERT INTO ESF_LiveCadenceConfig(Id,Json,UpdatedAt,UpdatedBy) VALUES(1,?1,datetime('now'),?2)
+             ON CONFLICT(Id) DO UPDATE SET Json=excluded.Json, UpdatedAt=excluded.UpdatedAt, UpdatedBy=excluded.UpdatedBy",
+            params![json, user],
+        ).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Registro da régua (sem telefone nem documento no texto).
+    pub fn live_cadence_log(&self, level: &str, event: &str, detail: &str) {
+        self.ensure_live_cadence_tables();
+        let _ = self.conn().execute("INSERT INTO ESF_LiveCadenceLog(Level,Event,Detail) VALUES(?1,?2,?3)", params![level, event, detail]);
+    }
+
+    pub fn live_cadence_logs(&self, limit: i64) -> Vec<LiveCadenceLog> {
+        self.ensure_live_cadence_tables();
+        let conn = self.conn();
+        let Ok(mut stmt) = conn.prepare("SELECT CreatedAt,Level,Event,Detail FROM ESF_LiveCadenceLog ORDER BY LogId DESC LIMIT ?1") else { return vec![]; };
+        stmt.query_map(params![limit], |r| Ok(LiveCadenceLog { created_at: r.get(0)?, level: r.get(1)?, event: r.get(2)?, detail: r.get(3)? }))
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    /// (processo, estágio, assinatura) já enviados ou incertos: nunca repetem.
+    pub fn live_cadence_sent_signatures(&self) -> std::collections::HashSet<(i64, String, String)> {
+        self.ensure_live_cadence_tables();
+        let conn = self.conn();
+        let Ok(mut stmt) = conn.prepare("SELECT Processo, Stage, Signature FROM ESF_LiveCadenceItem WHERE Status IN ('sent','incerto')") else { return Default::default(); };
+        stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Último envio da régua por CNPJ (data local do envio).
+    pub fn live_cadence_recent_cnpj_sends(&self) -> std::collections::HashMap<String, chrono::NaiveDate> {
+        self.ensure_live_cadence_tables();
+        let conn = self.conn();
+        let Ok(mut stmt) = conn.prepare("SELECT Cnpj, max(date(SentAt,'localtime')) FROM ESF_LiveCadenceItem WHERE Status IN ('sent','incerto') AND SentAt IS NOT NULL GROUP BY Cnpj") else { return Default::default(); };
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map(|rows| rows.filter_map(|r| r.ok())
+                .filter_map(|(c, d)| chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok().map(|d| (c, d)))
+                .collect())
+            .unwrap_or_default()
+    }
+
+    /// Telefone descartado pela régua: descadastro em qualquer empresa ou sem WhatsApp em
+    /// qualquer empresa. Falha fechada.
+    pub fn live_cadence_excluded_phone(&self, phone: &str) -> bool {
+        let key = Self::opt_out_key(phone);
+        if key.is_empty() { return true; }
+        self.is_opted_out_any_company(phone)
+            || self.conn().query_row("SELECT EXISTS(SELECT 1 FROM ESF_NoWhatsApp WHERE PhoneDigits=?1)", params![key], |r| r.get::<_, bool>(0)).unwrap_or(true)
+    }
+
+    pub fn live_cadence_item(&self, item_id: i64) -> Option<LiveCadenceItem> {
+        self.ensure_live_cadence_tables();
+        self.conn().query_row(&format!("SELECT {} FROM ESF_LiveCadenceItem WHERE ItemId=?1", CADENCE_ITEM_COLS), params![item_id], cadence_item_row).ok()
+    }
+
+    pub fn live_cadence_items(&self, limit: i64) -> Vec<LiveCadenceItem> {
+        self.ensure_live_cadence_tables();
+        let conn = self.conn();
+        let Ok(mut stmt) = conn.prepare(&format!("SELECT {} FROM ESF_LiveCadenceItem ORDER BY UpdatedAt DESC, ItemId DESC LIMIT ?1", CADENCE_ITEM_COLS)) else { return vec![]; };
+        stmt.query_map(params![limit], cadence_item_row).map(|rows| rows.filter_map(|r| r.ok()).collect()).unwrap_or_default()
+    }
+
+    pub fn live_cadence_items_with_status(&self, status: &str) -> Vec<LiveCadenceItem> {
+        self.ensure_live_cadence_tables();
+        let conn = self.conn();
+        let Ok(mut stmt) = conn.prepare(&format!("SELECT {} FROM ESF_LiveCadenceItem WHERE Status=?1 ORDER BY ItemId", CADENCE_ITEM_COLS)) else { return vec![]; };
+        stmt.query_map(params![status], cadence_item_row).map(|rows| rows.filter_map(|r| r.ok()).collect()).unwrap_or_default()
+    }
+
+    /// Grava a decisão na fila. Regras: enviado/incerto/pulado nunca mudam; aprovado só continua
+    /// aprovado se o telefone for o mesmo (troca de telefone volta para aprovação quando o novo
+    /// status pede aprovação); pendente/simulação/falha/sem WhatsApp recebem o novo estado.
+    pub fn live_cadence_upsert_item(
+        &self,
+        processo: i64,
+        situacao: i32,
+        cnpj: &str,
+        empresa: &str,
+        stage: &str,
+        phone: &str,
+        titulos: &[String],
+        signature: &str,
+        message: &str,
+        status: &str,
+    ) -> Result<i64, String> {
+        self.ensure_live_cadence_tables();
+        let conn = self.conn();
+        let titulos_json = serde_json::to_string(titulos).map_err(|e| e.to_string())?;
+        let atual: Option<(i64, String, String)> = conn.query_row(
+            "SELECT ItemId, Status, Phone FROM ESF_LiveCadenceItem WHERE Processo=?1 AND Stage=?2 AND Signature=?3",
+            params![processo, stage, signature], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).optional().map_err(|e| e.to_string())?;
+        let Some((id, st, fone)) = atual else {
+            conn.execute(
+                "INSERT INTO ESF_LiveCadenceItem(Processo,Situacao,Cnpj,Empresa,Stage,Phone,TitulosJson,Signature,Message,Status) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![processo, situacao, cnpj, empresa, stage, phone, titulos_json, signature, message, status],
+            ).map_err(|e| e.to_string())?;
+            return Ok(conn.last_insert_rowid());
+        };
+        if CADENCE_DONE.contains(&st.as_str()) || st == "skipped" {
+            return Ok(id);
+        }
+        if st == "approved" && fone == phone {
+            // Prévia aprovada não muda: sai exatamente o texto que foi aprovado.
+            conn.execute("UPDATE ESF_LiveCadenceItem SET Situacao=?2, UpdatedAt=datetime('now') WHERE ItemId=?1", params![id, situacao]).map_err(|e| e.to_string())?;
+            return Ok(id);
+        }
+        conn.execute(
+            "UPDATE ESF_LiveCadenceItem SET Situacao=?2,Cnpj=?3,Empresa=?4,Phone=?5,TitulosJson=?6,Message=?7,Status=?8,Reason='',UpdatedAt=datetime('now') WHERE ItemId=?1",
+            params![id, situacao, cnpj, empresa, phone, titulos_json, message, status],
+        ).map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    /// O ciclo vai (re)gravar o texto deste item? Fechado, pulado ou aprovado com o mesmo telefone
+    /// mantém o texto (então não vale pedir variação à IA).
+    pub fn live_cadence_item_needs_text(&self, processo: i64, stage: &str, signature: &str, phone: &str) -> bool {
+        self.ensure_live_cadence_tables();
+        let atual: Option<(String, String)> = self.conn().query_row(
+            "SELECT Status, Phone FROM ESF_LiveCadenceItem WHERE Processo=?1 AND Stage=?2 AND Signature=?3",
+            params![processo, stage, signature], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional().unwrap_or(None);
+        match atual {
+            None => true,
+            Some((st, _)) if CADENCE_DONE.contains(&st.as_str()) || st == "skipped" => false,
+            Some((st, fone)) => !(st == "approved" && fone == phone),
+        }
+    }
+
+    /// Muda o status de um item que esteja num dos status `from`. Devolve se mudou.
+    pub fn live_cadence_set_status(&self, item_id: i64, from: &[&str], to: &str, reason: &str) -> Result<bool, String> {
+        self.ensure_live_cadence_tables();
+        let atual: Option<String> = self.conn().query_row("SELECT Status FROM ESF_LiveCadenceItem WHERE ItemId=?1", params![item_id], |r| r.get(0))
+            .optional().map_err(|e| e.to_string())?;
+        match atual {
+            Some(st) if from.contains(&st.as_str()) => {
+                let sent = if to == "sent" || to == "incerto" { ", SentAt=datetime('now')" } else { "" };
+                self.conn().execute(&format!("UPDATE ESF_LiveCadenceItem SET Status=?2, Reason=?3, UpdatedAt=datetime('now'){} WHERE ItemId=?1", sent),
+                    params![item_id, to, reason]).map_err(|e| e.to_string())?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Aprova itens de 30d pendentes. Devolve quantos foram aprovados.
+    pub fn live_cadence_approve(&self, item_ids: &[i64], user: &str) -> Result<usize, String> {
+        let mut n = 0;
+        for id in item_ids {
+            if self.live_cadence_set_status(*id, &["pending_approval"], "approved", &format!("aprovado por {}", user))? { n += 1; }
+        }
+        Ok(n)
+    }
+
+    /// Pula um item que ainda não saiu.
+    pub fn live_cadence_skip(&self, item_id: i64, user: &str) -> Result<bool, String> {
+        self.live_cadence_set_status(item_id, &["dry_run", "pending_approval", "approved", "sem_whatsapp", "failed", "bloqueado"], "skipped", &format!("pulado por {}", user))
+    }
+
+    /// Campanha de sistema da régua (credor 598, retorno ligado para todos os números), criada uma vez.
+    pub fn ensure_live_cadence_campaign(&self, company_id: i32, stage: &str) -> Result<i32, String> {
+        let nome = format!("Régua Ao Vivo {} (Tecnoponto)", stage);
+        let conn = self.conn();
+        if let Some(id) = conn.query_row("SELECT CampaignId FROM ESF_Campaign WHERE CompanyId=?1 AND CampaignName=?2 AND ExcluidoEm IS NULL",
+            params![company_id, nome], |r| r.get::<_, i32>(0)).optional().map_err(|e| e.to_string())? {
+            return Ok(id);
+        }
+        conn.execute(
+            "INSERT INTO ESF_Campaign(CampaignName,MessageBody,CompanyId,Status,SelectedDevices,ReturnNumber,KonfiansaCredor) VALUES(?1,'',?2,'system','[]','*',?3)",
+            params![nome, company_id, crate::live_cadence::MARCELA_CREDOR],
+        ).map_err(|e| e.to_string())?;
+        Ok(conn.last_insert_rowid() as i32)
+    }
+
+    /// Envio confirmado: contato enviado na campanha de sistema (para retornos e relatório) e item fechado.
+    pub fn live_cadence_mark_sent(&self, item_id: i64, campaign_id: i32) -> Result<(), String> {
+        let item = self.live_cadence_item(item_id).ok_or("item da régua não encontrado")?;
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO ESF_Contact(CampaignId,ContactName,Phone,Status,SentAt,Document,SentMessage) VALUES(?1,?2,?3,'sent',datetime('now'),?4,?5)",
+            params![campaign_id, item.empresa, item.phone, item.cnpj, item.message],
+        ).map_err(|e| e.to_string())?;
+        let contact = conn.last_insert_rowid();
+        conn.execute(
+            "UPDATE ESF_LiveCadenceItem SET Status='sent', SentAt=datetime('now'), UpdatedAt=datetime('now'), ContactId=?2 WHERE ItemId=?1",
+            params![item_id, contact],
+        ).map_err(|e| e.to_string())?;
+        conn.execute("UPDATE ESF_Campaign SET SentContacts=(SELECT COUNT(*) FROM ESF_Contact WHERE CampaignId=?1 AND Status='sent'), TotalContacts=(SELECT COUNT(*) FROM ESF_Contact WHERE CampaignId=?1), UpdatedAt=datetime('now') WHERE CampaignId=?1",
+            params![campaign_id]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Referência do histórico gravado no Konfiansa (ou o erro), no item.
+    pub fn live_cadence_set_history(&self, item_id: i64, history: &str) {
+        let _ = self.conn().execute("UPDATE ESF_LiveCadenceItem SET HistoryRef=?2, UpdatedAt=datetime('now') WHERE ItemId=?1", params![item_id, history]);
+    }
+}
+
+#[cfg(test)]
+mod live_cadence_db_tests {
+    use super::*;
+
+    fn banco(nome: &str) -> Database {
+        let path = std::env::temp_dir().join(format!("esfera_regua_db_{}_{}.db", nome, std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Database::init(path.to_string_lossy().as_ref()).unwrap()
+    }
+
+    fn item(db: &Database, stage: &str, phone: &str, status: &str) -> i64 {
+        db.live_cadence_upsert_item(1, 48, "00000000000100", "EMPRESA TESTE", stage, phone, &["DP - 1 - 01/10/2026".into()], "sig1", "texto", status).unwrap()
+    }
+
+    #[test]
+    fn live_cadence_config_padrao_seguro_e_salva() {
+        let db = banco("config");
+        let c = db.live_cadence_config();
+        assert!(!c.enabled && c.dry_run && c.mode_30d == "confirm" && c.device_ids.is_empty());
+        assert_eq!(c.template_30d, crate::live_cadence::DEFAULT_TEMPLATE_30D);
+        let mut novo = c.clone();
+        novo.enabled = true;
+        novo.mode_30d = "auto".into();
+        db.save_live_cadence_config(&novo, "gestor1").unwrap();
+        let lido = db.live_cadence_config();
+        assert!(lido.enabled && lido.mode_30d == "auto" && lido.updated_by == "gestor1");
+    }
+
+    #[test]
+    fn live_cadence_fila_simulacao_aprovacao_e_troca_de_telefone() {
+        let db = banco("fila");
+        let id = item(&db, "30d", "5575988052539", "dry_run");
+        assert_eq!(db.live_cadence_item(id).unwrap().status, "dry_run");
+        // Saiu da simulação no modo Confirmar lote: vira pendente.
+        assert_eq!(item(&db, "30d", "5575988052539", "pending_approval"), id);
+        assert_eq!(db.live_cadence_item(id).unwrap().status, "pending_approval");
+        // Novo ciclo não aprova sozinho.
+        item(&db, "30d", "5575988052539", "pending_approval");
+        assert_eq!(db.live_cadence_item(id).unwrap().status, "pending_approval");
+        assert_eq!(db.live_cadence_approve(&[id], "gestor").unwrap(), 1);
+        assert_eq!(db.live_cadence_approve(&[id], "gestor").unwrap(), 0, "aprovar duas vezes não conta");
+        // Mesmo telefone: aprovado continua aprovado e a prévia não muda.
+        db.live_cadence_upsert_item(1, 48, "00000000000100", "EMPRESA TESTE", "30d", "5575988052539", &[], "sig1", "outro texto", "pending_approval").unwrap();
+        let it = db.live_cadence_item(id).unwrap();
+        assert_eq!((it.status.as_str(), it.message.as_str()), ("approved", "texto"));
+        // sem_whatsapp no telefone 1: o novo telefone exige nova aprovação no Confirmar lote.
+        assert!(db.live_cadence_set_status(id, &["approved"], "sem_whatsapp", "SEM_WHATSAPP").unwrap());
+        item(&db, "30d", "5575988050000", "pending_approval");
+        let it = db.live_cadence_item(id).unwrap();
+        assert_eq!((it.status.as_str(), it.phone.as_str()), ("pending_approval", "5575988050000"));
+        // Aprovado e telefone trocado: volta para aprovação.
+        db.live_cadence_approve(&[id], "gestor").unwrap();
+        item(&db, "30d", "5575988051111", "pending_approval");
+        assert_eq!(db.live_cadence_item(id).unwrap().status, "pending_approval");
+        // Pulado nunca volta.
+        assert!(db.live_cadence_skip(id, "gestor").unwrap());
+        item(&db, "30d", "5575988051111", "pending_approval");
+        assert_eq!(db.live_cadence_item(id).unwrap().status, "skipped");
+    }
+
+    #[test]
+    fn live_cadence_enviado_nao_repete_e_conta_intervalo_do_cnpj() {
+        let db = banco("enviado");
+        let c = db.ensure_live_cadence_campaign(1, "30d").unwrap();
+        assert_eq!(db.ensure_live_cadence_campaign(1, "30d").unwrap(), c, "campanha de sistema única");
+        assert_eq!(db.campaign_konfiansa_credor(c), 598);
+        let id = item(&db, "30d", "5575988052539", "approved");
+        db.live_cadence_mark_sent(id, c).unwrap();
+        assert!(db.live_cadence_sent_signatures().contains(&(1, "30d".to_string(), "sig1".to_string())));
+        assert!(db.live_cadence_recent_cnpj_sends().contains_key("00000000000100"));
+        assert_eq!(db.get_contacts(c).iter().filter(|x| x.status == "sent").count(), 1);
+        item(&db, "30d", "5575988050000", "approved");
+        assert_eq!(db.live_cadence_item(id).unwrap().status, "sent", "enviado nunca reabre");
+        // Incerto também nunca repete.
+        let id2 = db.live_cadence_upsert_item(2, 48, "1", "E", "15d", "5575988052539", &[], "sig2", "t", "approved").unwrap();
+        db.live_cadence_set_status(id2, &["approved"], "incerto", "INCERTO").unwrap();
+        assert!(db.live_cadence_sent_signatures().contains(&(2, "15d".to_string(), "sig2".to_string())));
+    }
+
+    #[test]
+    fn live_cadence_telefone_excluido_por_optout_ou_sem_whatsapp_em_qualquer_empresa() {
+        let db = banco("excluido");
+        assert!(!db.live_cadence_excluded_phone("5575988052539"));
+        db.add_no_whatsapp(9, "5575988052539", "teste").unwrap();
+        assert!(db.live_cadence_excluded_phone("+55 75 98805-2539"));
+        assert!(!db.live_cadence_excluded_phone("5575988050000"));
+        db.conn().execute("INSERT INTO ESF_OptOut(CompanyId,PhoneDigits,Reason) VALUES(3,?1,'SAIR')", params![Database::opt_out_key("5575988050000")]).unwrap();
+        assert!(db.live_cadence_excluded_phone("5575988050000"));
+        assert!(db.live_cadence_excluded_phone(""), "sem número: fora");
     }
 }

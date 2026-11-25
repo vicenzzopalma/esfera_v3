@@ -2250,15 +2250,18 @@ pub fn import_campaign_contacts(
     campaign_id: i32,
     contacts: Vec<(String, String)>,
     documents: Option<Vec<String>>,
+    extra_fields: Option<Vec<std::collections::HashMap<String, String>>>,
 ) -> Result<(), String> {
     authorize_campaign(&state, &token, campaign_id)?;
     let db = &state.db;
     // CNPJ/documento por linha, na mesma ordem dos contatos (opcional).
     let documents = documents.unwrap_or_default();
-    let rows = contacts.into_iter().enumerate()
-        .map(|(i, (name, phone))| (name, phone, documents.get(i).cloned().unwrap_or_default()))
+    let rows = contacts_with_fields(contacts, extra_fields)?
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, phone, fields))| (name, phone, documents.get(i).cloned().unwrap_or_default(), fields))
         .collect();
-    db.import_contacts_with_documents(campaign_id, rows)
+    db.import_contacts_full(campaign_id, rows)
 }
 
 /// Registro de prova do histórico no Konfiansa: cada conversa, se foi gravada, onde e o erro.
@@ -3147,6 +3150,71 @@ mod central_tests {
 pub fn get_campaign_sent_report(state: State<'_, AppState>, token: String, campaign_id: i32) -> Result<Vec<crate::db::SentReportRow>, String> {
     authorize_campaign(&state, &token, campaign_id)?;
     state.db.sent_report(campaign_id)
+}
+
+/// Junta cada contato às colunas extras da mesma linha da planilha (sem colunas = mapa vazio).
+fn contacts_with_fields(
+    contacts: Vec<(String, String)>,
+    extra_fields: Option<Vec<std::collections::HashMap<String, String>>>,
+) -> Result<Vec<(String, String, std::collections::HashMap<String, String>)>, String> {
+    let mut fields = extra_fields.unwrap_or_default();
+    if !fields.is_empty() && fields.len() != contacts.len() {
+        return Err("As colunas da planilha não batem com a lista de contatos. Importe a planilha de novo.".to_string());
+    }
+    fields.resize_with(contacts.len(), Default::default);
+    Ok(contacts.into_iter().zip(fields).map(|((name, phone), f)| (name, phone, f)).collect())
+}
+
+/// Selo de um marcador do corpo na tela da campanha.
+#[derive(Debug, serde::Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectedVariable {
+    pub raw: String,
+    /// "contact_name", "sheet_column", "konfiansa" ou "unknown".
+    pub origin: String,
+    pub source_label: String,
+    /// Contatos pendentes que ficariam sem valor (e seriam bloqueados no disparo).
+    pub missing_contacts: usize,
+}
+
+/// Marcadores das 3 partes com a origem e quantos contatos pendentes ficariam sem valor.
+fn inspect_variables(text: &str, use_spintax: bool, sheet_columns: &[String], pending: &[Contact]) -> Vec<InspectedVariable> {
+    use crate::body_vars::{classify_template_vars, normalize_var_key, VarOrigin};
+    let has_value = |c: &Contact, col: &str| {
+        let key = normalize_var_key(col);
+        c.extra_fields.iter().any(|(k, v)| normalize_var_key(k) == key && !v.trim().is_empty())
+    };
+    classify_template_vars(text, use_spintax, sheet_columns, false)
+        .into_iter()
+        .map(|v| {
+            let (origin, label, missing) = match &v.origin {
+                VarOrigin::ContactName => ("contact_name", "Nome do contato".to_string(), pending.iter().filter(|c| c.contact_name.trim().is_empty()).count()),
+                VarOrigin::SheetColumn(col) => ("sheet_column", format!("Planilha: {}", col), pending.iter().filter(|c| !has_value(c, col)).count()),
+                VarOrigin::Konfiansa(_) => ("konfiansa", "Konfiansa".to_string(), 0),
+                VarOrigin::Unknown => ("unknown", "Sem origem configurada".to_string(), pending.len()),
+            };
+            InspectedVariable { raw: v.raw, origin: origin.to_string(), source_label: label, missing_contacts: missing }
+        })
+        .collect()
+}
+
+/// Identificador de corpo: lista os marcadores do texto em edição e de onde vem cada valor.
+#[tauri::command]
+pub fn inspect_campaign_variables(
+    state: State<'_, AppState>,
+    token: String,
+    campaign_id: i32,
+    greeting: String,
+    message: String,
+    closing: String,
+    use_spintax: bool,
+) -> Result<Vec<InspectedVariable>, String> {
+    authorize_campaign(&state, &token, campaign_id)?;
+    let db = &state.db;
+    let columns = db.campaign_sheet_columns(campaign_id)?;
+    let pending: Vec<Contact> = db.get_contacts(campaign_id).into_iter().filter(|c| c.status == "pending").collect();
+    let text = [greeting, message, closing].join("\n\n");
+    Ok(inspect_variables(&text, use_spintax, &columns, &pending))
 }
 
 #[tauri::command]
@@ -4245,7 +4313,14 @@ const OPT_OUT_TEXT: &str = "Para deixar de receber mensagens por este canal, res
 
 /// Regras da mensagem da tela (CampaignsTab `messageIssues`) repetidas no backend, com falha
 /// fechada: devolve o primeiro problema, com o nome do campo. `hourly`/`daily` são o teto da rede.
+#[cfg(test)]
 fn campaign_message_error(campaign: &crate::db::Campaign, hourly: i64, daily: i64) -> Option<String> {
+    campaign_message_error_with_columns(campaign, hourly, daily, &[])
+}
+
+/// Mesmas regras, com o identificador de corpo: todo marcador ([X], {X}, {{X}}, <X>) precisa
+/// vir do nome do contato ou de uma coluna da planilha importada (`sheet_columns`).
+fn campaign_message_error_with_columns(campaign: &crate::db::Campaign, hourly: i64, daily: i64, sheet_columns: &[String]) -> Option<String> {
     use crate::ai_engine::AiEngine;
     let fields = [("Saudação", &campaign.greeting), ("Mensagem", &campaign.message), ("Encerramento", &campaign.closing)];
     let mut issues: [Option<String>; 3] = [None, None, None];
@@ -4261,9 +4336,13 @@ fn campaign_message_error(campaign: &crate::db::Campaign, hourly: i64, daily: i6
         } else if !campaign.use_spintax && AiEngine::has_spin_block(text) {
             issues[i] = Some("há variações entre chaves, mas as variações automáticas estão desligadas: o contato receberia as chaves. Ative as variações ou fique com uma opção.".to_string());
         } else {
-            let unknown = AiEngine::unknown_variables(text);
+            let unknown: Vec<String> = crate::body_vars::classify_template_vars(text, campaign.use_spintax, sheet_columns, false)
+                .into_iter()
+                .filter(|v| v.origin == crate::body_vars::VarOrigin::Unknown)
+                .map(|v| v.raw)
+                .collect();
             if !unknown.is_empty() {
-                issues[i] = Some(format!("{} sairia como texto: o sistema só preenche o nome do contato ({{nome}} ou o nome da coluna, como {{NOME DEVEDOR}}).", unknown.join(", ")));
+                issues[i] = Some(format!("{} sairia como texto: não há de onde preencher. Use o nome do contato ({{nome}} ou [NOME]), importe a planilha com uma coluna de mesmo nome ou corrija o marcador.", unknown.join(", ")));
             }
         }
     }
@@ -4301,7 +4380,8 @@ pub fn start_campaign(state: State<'_, AppState>, token: String, campaign_id: i3
     }
     // As mesmas regras da tela, com falha fechada: sem conferir o teto da rede, não inicia.
     let (hourly, daily) = db.network_limits().map_err(|_| "Não foi possível conferir o teto da rede. Tente de novo.".to_string())?;
-    if let Some(problem) = campaign_message_error(&campaign, hourly, daily) {
+    let sheet_columns = db.campaign_sheet_columns(campaign_id).map_err(|_| "Não foi possível conferir as colunas da planilha. Tente de novo.".to_string())?;
+    if let Some(problem) = campaign_message_error_with_columns(&campaign, hourly, daily, &sheet_columns) {
         return Err(problem);
     }
     if campaign.delay_min < MIN_CAMPAIGN_DELAY_SECS {
@@ -4357,7 +4437,7 @@ pub fn start_campaign(state: State<'_, AppState>, token: String, campaign_id: i3
 
 #[cfg(test)]
 mod regras_do_inicio_tests {
-    use super::{campaign_message_error, OPT_OUT_TEXT};
+    use super::{campaign_message_error, campaign_message_error_with_columns, contacts_with_fields, inspect_variables, OPT_OUT_TEXT};
 
     fn campanha(greeting: &str, message: &str, closing: &str, use_spintax: bool) -> crate::db::Campaign {
         crate::db::Campaign {
@@ -4390,6 +4470,77 @@ mod regras_do_inicio_tests {
         // Mais partes que o teto da rede.
         let e = campaign_message_error(&ok, 2, 60).unwrap();
         assert!(e.starts_with("Mensagem: A mensagem tem 3 partes"), "{}", e);
+    }
+
+    fn cols(v: &[&str]) -> Vec<String> { v.iter().map(|s| s.to_string()).collect() }
+
+    #[test]
+    fn campaign_message_error_colchete_sem_coluna_bloqueia() {
+        let c = campanha("Olá {nome}", "Sua visita está marcada para [DATA CONVIDADA].", OPT_OUT_TEXT, false);
+        let e = campaign_message_error_with_columns(&c, 10, 60, &[]).unwrap();
+        assert!(e.starts_with("Mensagem: [DATA CONVIDADA] sairia como texto"), "{}", e);
+        assert!(campaign_message_error(&c, 10, 60).unwrap().contains("[DATA CONVIDADA]"));
+        // Com a coluna na planilha (caixa e acento diferentes) passa.
+        assert_eq!(campaign_message_error_with_columns(&c, 10, 60, &cols(&["Data Convidada"])), None);
+        assert_eq!(campaign_message_error_with_columns(&c, 10, 60, &cols(&["data_convidada"])), None);
+    }
+
+    #[test]
+    fn campaign_message_error_sem_falso_positivo_em_parenteses() {
+        let c = campanha("Prezado(a) cliente,", "Evite restrição (SPC/Serasa) regularizando hoje.", OPT_OUT_TEXT, false);
+        assert_eq!(campaign_message_error_with_columns(&c, 10, 60, &[]), None);
+        // [EMPRESA] vindo da planilha passa; sem a coluna, bloqueia.
+        let c = campanha("Olá [EMPRESA],", "Temos uma condição para você.", OPT_OUT_TEXT, false);
+        assert_eq!(campaign_message_error_with_columns(&c, 10, 60, &cols(&["Empresa"])), None);
+        assert!(campaign_message_error_with_columns(&c, 10, 60, &[]).unwrap().starts_with("Saudação: [EMPRESA] sairia como texto"));
+    }
+
+    #[test]
+    fn campaign_message_error_konfiansa_bloqueia_em_campanha_manual() {
+        for corpo in ["Processo {PROCESSO} em aberto.", "Títulos: [TITULOS].", "Vencimento <VENCIMENTO>.", "CNPJ {{CNPJ}}."] {
+            let c = campanha("Olá {nome}", corpo, OPT_OUT_TEXT, false);
+            assert!(campaign_message_error_with_columns(&c, 10, 60, &[]).unwrap().contains("sairia como texto"), "{}", corpo);
+        }
+    }
+
+    #[test]
+    fn campaign_message_error_spintax_convive_com_colunas() {
+        let c = campanha("{Oi|Olá} [NOME],", "sua visita em [DATA CONVIDADA] está confirmada.", OPT_OUT_TEXT, true);
+        assert_eq!(campaign_message_error_with_columns(&c, 10, 60, &cols(&["Data Convidada"])), None);
+        assert!(campaign_message_error_with_columns(&c, 10, 60, &[]).unwrap().contains("[DATA CONVIDADA]"));
+    }
+
+    fn contato(id: i32, nome: &str, campos: &[(&str, &str)]) -> crate::db::Contact {
+        crate::db::Contact {
+            id, campaign_id: 1, contact_name: nome.into(), phone: format!("55000000000{:02}", id), status: "pending".into(), sent_at: None,
+            extra_fields: campos.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        }
+    }
+
+    #[test]
+    fn inspect_variables_selos_e_contagem_de_vazios() {
+        let pend = vec![
+            contato(1, "Contato A", &[("Data Convidada", "10/12")]),
+            contato(2, "", &[("Data Convidada", "  ")]),
+            contato(3, "Contato C", &[]),
+        ];
+        let v = inspect_variables("{nome}, [data convidada] e [SEM ORIGEM]. Prezado(a)", false, &cols(&["Data Convidada"]), &pend);
+        assert_eq!(v.len(), 3);
+        assert_eq!((v[0].origin.as_str(), v[0].source_label.as_str(), v[0].missing_contacts), ("contact_name", "Nome do contato", 1));
+        assert_eq!((v[1].origin.as_str(), v[1].source_label.as_str(), v[1].missing_contacts), ("sheet_column", "Planilha: Data Convidada", 2));
+        assert_eq!((v[2].origin.as_str(), v[2].source_label.as_str(), v[2].missing_contacts), ("unknown", "Sem origem configurada", 3));
+    }
+
+    #[test]
+    fn contacts_with_fields_compatibilidade() {
+        let contatos = vec![("A".to_string(), "5500000000001".to_string()), ("B".to_string(), "5500000000002".to_string())];
+        let sem = contacts_with_fields(contatos.clone(), None).unwrap();
+        assert!(sem.iter().all(|(_, _, f)| f.is_empty()));
+        let mut f = std::collections::HashMap::new();
+        f.insert("Unidade".to_string(), "Centro".to_string());
+        let com = contacts_with_fields(contatos.clone(), Some(vec![f.clone(), Default::default()])).unwrap();
+        assert_eq!(com[0].2.get("Unidade").map(String::as_str), Some("Centro"));
+        assert!(contacts_with_fields(contatos, Some(vec![f])).is_err());
     }
 }
 
@@ -6520,3 +6671,105 @@ mod detector_tests {
     }
 }
 // ref: vpm-517e566c8c
+
+// ============================================================
+// RÉGUA AO VIVO 15d/30d (Tecnoponto — carteira da Marcela)
+// ============================================================
+
+/// Estado da régua para a tela: configuração, fila, registro, contadores e se o usuário opera.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveCadenceState {
+    pub config: crate::db::LiveCadenceConfig,
+    pub items: Vec<crate::db::LiveCadenceItem>,
+    pub logs: Vec<crate::db::LiveCadenceLog>,
+    pub status_counts: std::collections::BTreeMap<String, usize>,
+    pub last_cycle: Option<crate::live_cadence::CycleReport>,
+    pub can_manage: bool,
+}
+
+/// Sessão de quem pode operar a régua (master ou gestor).
+fn require_cadence_manager(state: &AppState, token: &str) -> Result<crate::session::UserSession, String> {
+    let session = validate_session(&state.sessions, token)?;
+    if !crate::live_cadence::can_manage_cadence(&session.role) {
+        return Err("Somente master e gestor operam a Régua Ao Vivo.".into());
+    }
+    Ok(session)
+}
+
+#[tauri::command]
+pub fn get_live_cadence_state(state: State<'_, AppState>, token: String) -> Result<LiveCadenceState, String> {
+    let session = validate_session(&state.sessions, &token)?;
+    let db = &state.db;
+    let items = db.live_cadence_items(300);
+    let mut status_counts = std::collections::BTreeMap::new();
+    for i in &items { *status_counts.entry(i.status.clone()).or_insert(0) += 1; }
+    let logs = db.live_cadence_logs(60);
+    let last_cycle = logs.iter().find(|l| l.event == "ciclo").and_then(|l| serde_json::from_str(&l.detail).ok());
+    Ok(LiveCadenceState {
+        config: db.live_cadence_config(),
+        items,
+        logs,
+        status_counts,
+        last_cycle,
+        can_manage: crate::live_cadence::can_manage_cadence(&session.role),
+    })
+}
+
+#[tauri::command]
+pub fn save_live_cadence_config(state: State<'_, AppState>, token: String, config: crate::db::LiveCadenceConfig) -> Result<crate::db::LiveCadenceConfig, String> {
+    let session = require_cadence_manager(&state, &token)?;
+    let mut config = config;
+    if let Some(company) = session.company_id.filter(|c| *c > 0) {
+        if session.role != "master" { config.company_id = company; }
+    }
+    crate::live_cadence::validate_config(&config)?;
+    state.db.save_live_cadence_config(&config, &session.username)?;
+    state.db.live_cadence_log("info", "configuracao", &format!(
+        "ao vivo={} simulacao={} modo30d={} celulares={} por {}",
+        config.enabled, config.dry_run, config.mode_30d, config.device_ids.len(), session.username));
+    Ok(state.db.live_cadence_config())
+}
+
+#[tauri::command]
+pub async fn run_live_cadence_scan_now(state: State<'_, AppState>, token: String) -> Result<crate::live_cadence::CycleReport, String> {
+    require_cadence_manager(&state, &token)?;
+    let db = state.db.clone();
+    let cfg = db.live_cadence_config();
+    // Varredura manual com a régua desligada só gera prévia (simulação).
+    crate::live_cadence::run_cycle(db, !cfg.enabled).await
+}
+
+#[tauri::command]
+pub fn approve_live_cadence_30d_items(state: State<'_, AppState>, token: String, item_ids: Vec<i64>) -> Result<usize, String> {
+    let session = require_cadence_manager(&state, &token)?;
+    let so_30d: Vec<i64> = item_ids.into_iter()
+        .filter(|id| state.db.live_cadence_item(*id).map(|i| i.stage == "30d").unwrap_or(false))
+        .collect();
+    let n = state.db.live_cadence_approve(&so_30d, &session.username)?;
+    state.db.live_cadence_log("info", "lote_aprovado", &format!("{} itens de 30d aprovados por {}", n, session.username));
+    Ok(n)
+}
+
+/// Teste sintético de 30d (dados fictícios, IA + bolha única) só para o número de teste do dono.
+/// `send=false` devolve a prévia; `send=true` envia. Nunca grava histórico no Konfiansa. Só master.
+#[tauri::command]
+pub async fn live_cadence_synthetic_30d_test(state: State<'_, AppState>, token: String, send: bool) -> Result<String, String> {
+    let session = require_cadence_manager(&state, &token)?;
+    if session.role != "master" {
+        return Err("Somente o master faz o teste sintético da régua.".into());
+    }
+    let db = state.db.clone();
+    if send {
+        crate::live_cadence::send_synthetic_30d(db).await
+    } else {
+        let (texto, com_ia) = crate::live_cadence::synthetic_30d_message(db).await?;
+        Ok(format!("{}\n\n[prévia: {}]", texto, if com_ia { "com variação da IA" } else { "texto pré-aprovado (IA indisponível ou recusada)" }))
+    }
+}
+
+#[tauri::command]
+pub fn skip_live_cadence_item(state: State<'_, AppState>, token: String, item_id: i64) -> Result<bool, String> {
+    let session = require_cadence_manager(&state, &token)?;
+    state.db.live_cadence_skip(item_id, &session.username)
+}

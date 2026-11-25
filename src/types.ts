@@ -227,7 +227,8 @@ export type ContactStatus =
   | "partial"
   | "opt_out"
   | "no_whatsapp"
-  | "already_sent";
+  | "already_sent"
+  | "blocked_missing_var";
 
 export interface Contact {
   id: number;
@@ -240,6 +241,8 @@ export interface Contact {
   retryCount?: number;
   customMessage?: string;
   sentAt?: string;
+  /** Colunas extras da planilha (nome da coluna -> valor), para os marcadores do corpo. */
+  extraFields?: Record<string, string>;
 }
 
 export type LogType = "info" | "warning" | "error" | "success" | "dispatch" | "ban" | "ai" | "system" | "device";
@@ -382,3 +385,72 @@ export const SECTOR_CONFIG: Record<string, { label: string; color: string; heade
   pa_fixa_1: { label: "PA Fixa 1", color: "text-cyan-400", headerColor: "from-cyan-600 to-cyan-500", bgLight: "bg-cyan-50", borderLight: "border-cyan-200" },
   pa_fixa_2: { label: "PA Fixa 2", color: "text-yellow-400", headerColor: "from-yellow-600 to-yellow-500", bgLight: "bg-yellow-50", borderLight: "border-yellow-200" },
 };
+
+// ---- Régua Ao Vivo 15d/30d (Tecnoponto — carteira da Marcela) ----
+
+export type LiveCadenceMode30d = "confirm" | "auto";
+
+export interface LiveCadenceConfig {
+  enabled: boolean;
+  dryRun: boolean;
+  mode30d: LiveCadenceMode30d;
+  deviceIds: string[];
+  template15d: string;
+  template30d: string;
+  companyId: number;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export type LiveCadenceItemStatus =
+  | "dry_run"
+  | "pending_approval"
+  | "approved"
+  | "sent"
+  | "skipped"
+  | "sem_whatsapp"
+  | "failed"
+  | "incerto"
+  | "bloqueado";
+
+export interface LiveCadenceItem {
+  itemId: number;
+  processo: number;
+  situacao: number;
+  cnpj: string;
+  empresa: string;
+  stage: "15d" | "30d";
+  phone: string;
+  titulos: string[];
+  signature: string;
+  message: string;
+  status: LiveCadenceItemStatus;
+  reason: string;
+  createdAt: string;
+  updatedAt: string;
+  sentAt?: string | null;
+}
+
+export interface LiveCadenceLog {
+  createdAt: string;
+  level: string;
+  event: string;
+  detail: string;
+}
+
+export interface LiveCadenceCycleReport {
+  candidatos: number;
+  elegiveis: number;
+  itens: number;
+  dryRun: boolean;
+  porMotivo: Record<string, number>;
+}
+
+export interface LiveCadenceState {
+  config: LiveCadenceConfig;
+  items: LiveCadenceItem[];
+  logs: LiveCadenceLog[];
+  statusCounts: Record<string, number>;
+  lastCycle?: LiveCadenceCycleReport | null;
+  canManage: boolean;
+}

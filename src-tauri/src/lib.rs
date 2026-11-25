@@ -7,6 +7,7 @@
 mod adb_manager;
 mod adb_tcp;
 mod ai_engine;
+mod body_vars;
 pub mod checkin_server;
 mod commands;
 pub mod contact_backup;
@@ -28,6 +29,7 @@ mod spintax;
 mod tunnel_server;
 pub mod veritas_crm;
 pub mod konfiansa_history;
+pub mod live_cadence;
 pub mod retorno_negociador;
 pub mod atendimento_celular;
 mod write_queue;
@@ -158,6 +160,7 @@ pub fn run() {
             dispatcher::Dispatcher::start_agent_update_loop(db_arc_clone.clone());
             konfiansa_history::start(db_arc_clone.clone());
             retorno_negociador::start(db_arc_clone.clone());
+            live_cadence::start_worker(db_arc_clone.clone());
             // Cópia de segurança dos contatos: ao aparecer online e a cada 6 horas, um aparelho por vez.
             contact_backup::start(db_arc_clone.clone());
             adb_manager::AdbManager::start_whatsapp_guard(db_arc_clone.clone());
@@ -233,6 +236,13 @@ pub fn run() {
             // Contatos
             get_campaign_contacts,
             import_campaign_contacts,
+            inspect_campaign_variables,
+            get_live_cadence_state,
+            save_live_cadence_config,
+            run_live_cadence_scan_now,
+            approve_live_cadence_30d_items,
+            skip_live_cadence_item,
+            live_cadence_synthetic_30d_test,
             get_campaign_sent_report,
             get_konfiansa_histories,
             // Números de disparo (Evolution + repasse, via hub)

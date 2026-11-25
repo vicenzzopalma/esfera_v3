@@ -873,8 +873,9 @@ fn base_with_name_placeholder(campaign: &crate::db::Campaign) -> String {
     if !campaign.use_spintax {
         return full;
     }
-    const MARK: &str = "\u{1}NOME\u{1}";
-    crate::spintax::resolve_spintax(&full.replace("{nome}", MARK)).replace(MARK, "{nome}")
+    // Só o modelo vai para a IA: {nome}, [COLUNA] e {COLUNA} ficam como marcador (o spintax não os
+    // engole) e o valor de cada contato entra depois, em `ai_variant_for_contact`.
+    crate::body_vars::resolve_spintax_keeping_markers(&full)
 }
 
 /// Guarda a versão nova (se veio) e escolhe uma combinação ainda não usada nesta campanha.
@@ -1087,11 +1088,11 @@ fn store_round(db: &Database, key: (i32, u64), parts: Vec<String>) {
 }
 
 /// Texto original da pré-carga (IA atrasada) vira variação se ela ficou pronta até o envio.
-fn upgrade_fallback(campaign: &crate::db::Campaign, contact_name: &str, built: BuiltMessage) -> BuiltMessage {
+fn upgrade_fallback(campaign: &crate::db::Campaign, contact: &crate::db::Contact, built: BuiltMessage) -> BuiltMessage {
     if !built.fallback {
         return built;
     }
-    match pooled_ai_message(campaign, contact_name) {
+    match pooled_ai_message(campaign, &contact.contact_name).and_then(|ai| ai_variant_for_contact(campaign, &ai, contact)) {
         Some(text) => BuiltMessage { text, fallback: false },
         None => built,
     }
@@ -1274,20 +1275,27 @@ async fn build_message_with_wait(
             full.push_str("\n\n");
             full.push_str(&campaign.closing);
         }
+        // Colunas da planilha primeiro (têm prioridade sobre os apelidos do nome), depois o nome.
+        let full = crate::body_vars::render_contact_vars(&full, &next_contact.contact_name, &next_contact.extra_fields);
         // Apelidos do nome ({NOME DEVEDOR}, {Razão Social}...) viram {nome} antes do spintax e da IA.
         let full = AiEngine::normalize_name_variables(&full);
         if campaign.use_spintax {
             // Troca {nome} antes do spintax: sem isso o motor trata "{nome}" como bloco de 1 variante e envia "nome".
             let full = AiEngine::replace_contact_name(&full, &next_contact.contact_name);
-            crate::spintax::resolve_spintax(&full)
+            // Variável sem valor continua com as chaves para a trava final barrar o contato.
+            crate::body_vars::resolve_spintax_keeping_markers(&full)
         } else {
             full
         }
     };
 
     if campaign.use_ai {
-        if let Some(text) = ai_variant_waiting(&db_arc, &campaign, &next_contact.contact_name, wait).await {
-            return BuiltMessage { text, fallback: false };
+        if let Some(ai) = ai_variant_waiting(&db_arc, &campaign, &next_contact.contact_name, wait).await {
+            // A variação só vale se manteve os marcadores da planilha e, preenchida, não sobrou nenhum.
+            if let Some(text) = ai_variant_for_contact(&campaign, &ai, &next_contact) {
+                return BuiltMessage { text, fallback: false };
+            }
+            return BuiltMessage { text: AiEngine::replace_contact_name(&campaign_text, &next_contact.contact_name), fallback: false };
         }
         // Nenhuma IA respondeu no prazo: sai o texto original (regra de sempre), marcado para ser
         // trocado pela variação se ela ficar pronta antes do envio.
@@ -1295,6 +1303,43 @@ async fn build_message_with_wait(
         return BuiltMessage { text: AiEngine::replace_contact_name(&campaign_text, &next_contact.contact_name), fallback: true };
     }
     BuiltMessage { text: AiEngine::replace_contact_name(&campaign_text, &next_contact.contact_name), fallback: false }
+}
+
+/// Versão da IA para este contato: só vale se manteve todos os marcadores de planilha do modelo
+/// e, preenchida com os dados do contato, não sobrou marcador. Senão, usa o texto original.
+/// O banco da IA só vê o modelo: os valores de cada contato entram aqui, depois da IA.
+fn ai_variant_for_contact(campaign: &crate::db::Campaign, ai_text: &str, contact: &crate::db::Contact) -> Option<String> {
+    use crate::body_vars::{classify_template_vars, find_unresolved_markers, render_contact_vars, VarOrigin};
+    let columns: Vec<String> = contact.extra_fields.keys().cloned().collect();
+    let base = base_with_name_placeholder(campaign);
+    let kept_all = classify_template_vars(&base, true, &columns, false)
+        .iter()
+        .filter(|v| matches!(v.origin, VarOrigin::SheetColumn(_)))
+        .all(|v| ai_text.contains(&v.raw));
+    if !kept_all {
+        return None;
+    }
+    let text = render_contact_vars(ai_text, &contact.contact_name, &contact.extra_fields);
+    find_unresolved_markers(&text).is_empty().then_some(text)
+}
+
+/// Trava final do corpo (barreira 2), logo antes do chip: preenche os marcadores do contato e
+/// recusa se sobrou marcador ([X], {X}, {{X}}, <X>) ou se o texto tem link.
+pub(crate) fn finalize_contact_message(template_text: &str, contact: &crate::db::Contact) -> Result<String, String> {
+    let text = crate::body_vars::render_contact_vars(template_text, &contact.contact_name, &contact.extra_fields);
+    let missing = crate::body_vars::find_unresolved_markers(&text);
+    if !missing.is_empty() {
+        return Err(format!("variável sem valor para este contato: {}", missing.join(", ")));
+    }
+    if let Some(link) = find_link(&text) {
+        return Err(format!("link na mensagem deste contato: {}", link));
+    }
+    Ok(text)
+}
+
+/// Algum valor da planilha deste contato tem link?
+fn sheet_has_link(contact: &crate::db::Contact) -> bool {
+    contact.extra_fields.values().any(|v| contains_link(v))
 }
 
 /// Pré-carrega o primeiro contato pendente livre da campanha sem abortar contatos em andamento.
@@ -1968,7 +2013,7 @@ async fn dispatch_claimed_contact(
             None => build_message(db_arc.clone(), campaign.clone(), next_contact.clone(), app_handle.clone()).await,
         };
         // A IA atrasou e a variação ficou pronta depois: troca o original por ela.
-        let built = upgrade_fallback(&campaign, &next_contact.contact_name, built);
+        let built = upgrade_fallback(&campaign, &next_contact, built);
         // O original não fica guardado para a nova tentativa: ela espera a IA de novo.
         if !built.fallback {
             if let Ok(mut m) = RETRY_MESSAGES.lock() {
@@ -1976,6 +2021,27 @@ async fn dispatch_claimed_contact(
             }
         }
         built.text
+    };
+
+    // Trava final do corpo, antes de reservar chip: marcador sem valor (ou link vindo da
+    // planilha) bloqueia só este contato, sem digitar e sem gastar cota do chip.
+    let message_to_send = match finalize_contact_message(&message_to_send, &next_contact) {
+        Ok(text) => text,
+        Err(reason) if !contains_link(&message_to_send) || sheet_has_link(&next_contact) => {
+            let db2 = db_arc.clone();
+            let (cid, camp_id, reason2) = (next_contact.id, campaign.id, reason.clone());
+            let _ = spawn_blocking(move || db2.mark_contact_blocked_missing_var(cid, camp_id, &reason2)).await;
+            if let Ok(mut m) = RETRY_MESSAGES.lock() { m.remove(&(campaign.id, next_contact.id)); }
+            let note = format!("Contato #{} bloqueado na campanha \"{}\": {}", next_contact.id, campaign.name, reason);
+            println!("[DISPATCHER] {}", note);
+            db_arc.queue_add_log(campaign.company_id, "warning", "Disparador", &note);
+            if let Some(ref handle) = app_handle {
+                let _ = handle.emit("campaign-progress", CampaignProgressEvent::of(&campaign, note, "blocked_missing_var"));
+            }
+            return DispatchStep::ResolvedWithoutDevice;
+        }
+        // Link do próprio texto da campanha (ou da IA): segue para a pausa logo abaixo.
+        Err(_) => message_to_send,
     };
 
     // Link para contato novo ou mais partes que o teto: pausa, alguém precisa mudar o texto.
@@ -2961,6 +3027,71 @@ pub async fn send_manual_message(db: Arc<Database>, device: crate::db::Device, s
     send_result
 }
 
+/// Envio da Régua Ao Vivo: mesma fila da rede, trava do aparelho, limites do chip e intervalo das
+/// campanhas, mas a carta sai numa bolha única com as quebras de linha preservadas (conta 1 no teto).
+/// A tentativa fica na campanha de sistema da régua (retornos e freio por resposta). Horário e
+/// descadastro (em qualquer empresa) são conferidos de novo com o aparelho travado.
+pub async fn send_cadence_message(db: Arc<Database>, device: crate::db::Device, serial: String, phone: String, message: String, campaign_id: i32) -> Result<(), String> {
+    let parts = AdbManager::single_bubble_part(&message);
+    if parts.len() != 1 { return Err("Mensagem da régua vazia.".into()); }
+    if let Some(reason) = db.network_send_block_reason(device.id) { return Err(format!("Rede deste aparelho pausada: {}", reason)); }
+    let gate = crate::network_manager::gate_for(&db, device.id);
+    let network_guard = timeout(Duration::from_secs(MANUAL_GATE_WAIT_SECS), gate.lock()).await
+        .map_err(|_| "A rede está ocupada com outros envios.".to_string())?;
+    let wait = db.network_limit_wait_for(1)?;
+    if wait > 0 { return Err(format!("Teto da rede atingido. Próxima tentativa em até {} min.", wait.div_ceil(60))); }
+    let Some((network_guard, device_guard)) = lock_device_after_gate(network_guard, device.id) else {
+        return Err("Aparelho ocupado.".into());
+    };
+    let chips = db.get_chips(device.id);
+    if chips.len() != 1 { return Err("Cadastre exatamente um chip no aparelho para aplicar os limites de envio.".into()); }
+    let cooldown = db.chip_cooldown_seconds(chips[0].id)?;
+    if cooldown > 0 { return Err(format!("O chip deste aparelho está em descanso por mais {} s.", cooldown)); }
+    // Intervalo da fila da rede (mesmo das campanhas e do envio manual).
+    sleep(crate::network_manager::reserve_send_start()).await;
+    spawn_blocking(move || {
+        let _network_guard = network_guard;
+        let _device_guard = device_guard;
+        AdbManager::ensure_dispatch_target(&serial).map_err(|e| format!("Aparelho indisponível: {}", e))?;
+        let company = device.company_id;
+        let check = || within_send_window()
+            && import_opt_out_from_device(&db, &serial, company)
+            && !db.is_opted_out_any_company(&phone);
+        let probe = crate::network_manager::AdbRouteProbe;
+        if !crate::network_manager::ensure_route_before_batch(&db, device.id, &serial, company, &probe) {
+            return Err("Envio bloqueado: rota de rede do aparelho pausada ou não verificada.".into());
+        }
+        if !check() { return Err("Envio bloqueado: fora do horário, descadastro ou aparelho indisponível.".into()); }
+        let chips = db.get_chips(device.id);
+        if chips.len() != 1 { return Err("Cadastre exatamente um chip no aparelho para aplicar os limites de envio.".into()); }
+        let chip = &chips[0];
+        // Teto da rede atômico, como nas campanhas: a bolha única conta 1.
+        let attempt = {
+            let _cap = crate::network_manager::network_cap_guard();
+            let wait = db.network_limit_wait_for(1)?;
+            if wait > 0 { return Err(format!("Teto da rede atingido. Próxima tentativa em até {} min.", wait.div_ceil(60))); }
+            let attempt = db.reserve_chip_attempt(chip, company, campaign_id, &phone, false)?;
+            if let Err(e) = db.reserve_network_extra(attempt, 1) {
+                let _ = db.finish_chip_attempt(attempt, false);
+                return Err(format!("Falha ao registrar a tentativa na rede: {}", e));
+            }
+            attempt
+        };
+        prepare_temp_contact_for_send(&serial, &phone);
+        let result = AdbManager::send_whatsapp_parts(&serial, &phone, &parts, None, &check);
+        record_send_source(&db, attempt, &serial);
+        if let Err(ref e) = result {
+            if e.starts_with("CONTA_RESTRITA:") {
+                let _ = db.set_chip_restriction(chip.id, "banido", "9999-12-31 23:59:59");
+            }
+        }
+        if let Err(e) = db.finish_chip_attempt(attempt, result.is_ok()) {
+            return Err(format!("INCERTO: a mensagem pode ter saído, mas a tentativa não foi registrada: {}", e));
+        }
+        result
+    }).await.map_err(|e| format!("Falha no envio da régua: {}", e))?
+}
+
 
 #[cfg(test)]
 mod dispatcher_tests {
@@ -3271,6 +3402,7 @@ mod ai_wait_tests {
             phone: "5575988052539".into(),
             status: "pending".into(),
             sent_at: None,
+            extra_fields: Default::default(),
         }
     }
 
@@ -3325,15 +3457,15 @@ mod ai_wait_tests {
         let campaign = campanha(990_004);
         let key = (campaign.id, campaign_fingerprint(&campaign));
         let original = BuiltMessage { text: "Oi Lia\n\nCorpo original".into(), fallback: true };
-        let mantido = upgrade_fallback(&campaign, "Lia", original);
+        let mantido = upgrade_fallback(&campaign, &contato("Lia"), original);
         assert_eq!(mantido.text, "Oi Lia\n\nCorpo original");
         assert!(mantido.fallback);
         guarda_versao(key, &["Olá {nome}", "Corpo reescrito"]);
-        let trocado = upgrade_fallback(&campaign, "Lia", mantido);
+        let trocado = upgrade_fallback(&campaign, &contato("Lia"), mantido);
         assert_eq!(trocado.text, "Olá Lia\n\nCorpo reescrito");
         assert!(!trocado.fallback);
         let da_ia = BuiltMessage { text: "Texto da IA".into(), fallback: false };
-        assert_eq!(upgrade_fallback(&campaign, "Lia", da_ia).text, "Texto da IA");
+        assert_eq!(upgrade_fallback(&campaign, &contato("Lia"), da_ia).text, "Texto da IA");
     }
 
     #[test]
@@ -4110,6 +4242,7 @@ mod parallel_dispatch_tests {
             phone: phone.to_string(),
             status: "pending".into(),
             sent_at: None,
+            extra_fields: Default::default(),
         }
     }
 
@@ -4284,5 +4417,91 @@ mod parallel_dispatch_tests {
         assert!(!try_complete_campaign_with(&registry, &db, &None, &campaign).await, "não conclui nem emite duas vezes");
 
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod finalize_contact_message_tests {
+    use super::*;
+    use crate::db::{Campaign, Contact};
+
+    fn contato(nome: &str, campos: &[(&str, &str)]) -> Contact {
+        Contact {
+            id: 1, campaign_id: 1, contact_name: nome.into(), phone: "5500000000001".into(), status: "pending".into(), sent_at: None,
+            extra_fields: campos.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        }
+    }
+
+    fn campanha(greeting: &str, message: &str, use_spintax: bool) -> Campaign {
+        Campaign { id: 0, return_number: String::new(), name: "Teste".into(), greeting: greeting.into(), message: message.into(), closing: "Para deixar de receber, responda SAIR.".into(), delay_min: 30, delay_max: 60, use_spintax, use_ai: false, ai_model: String::new(), ai_provider: String::new(), ai_prompt: String::new(), device_ids: vec![], status: "draft".into(), contacts_count: 0, sent_count: 0, failed_count: 0, company_id: 1, updated_at: String::new(), pause_reason: None }
+    }
+
+    #[test]
+    fn finalize_contact_message_preenche_planilha_e_nome() {
+        let c = contato("Cliente Teste", &[("Data Convidada", "10/12")]);
+        let t = finalize_contact_message("Olá {nome}, sua visita é em [DATA CONVIDADA]. Prezado(a) (SPC/Serasa)", &c).unwrap();
+        assert_eq!(t, "Olá Cliente Teste, sua visita é em 10/12. Prezado(a) (SPC/Serasa)");
+    }
+
+    #[test]
+    fn finalize_contact_message_bloqueia_celula_vazia() {
+        let c = contato("Cliente Teste", &[("Data Convidada", " ")]);
+        let e = finalize_contact_message("Sua visita é em [DATA CONVIDADA].", &c).unwrap_err();
+        assert!(e.contains("[DATA CONVIDADA]"), "{}", e);
+        let e = finalize_contact_message("Sua visita é em [DATA CONVIDADA].", &contato("Cliente Teste", &[])).unwrap_err();
+        assert!(e.contains("[DATA CONVIDADA]"), "{}", e);
+    }
+
+    #[test]
+    fn finalize_contact_message_barra_residuo_da_ia() {
+        let c = contato("", &[]);
+        for texto in ["Olá {nome}, tudo bem?", "Empresa [EMPRESA] aguarda.", "Título <TITULO> em aberto.", "CNPJ {{CNPJ}}."] {
+            assert!(finalize_contact_message(texto, &c).is_err(), "{}", texto);
+        }
+    }
+
+    #[test]
+    fn finalize_contact_message_barra_link_da_planilha() {
+        for valor in ["https://exemplo.invalid/x", "wa.me/5500000000001"] {
+            let c = contato("Cliente Teste", &[("Unidade", valor)]);
+            let e = finalize_contact_message("Atendimento na unidade [UNIDADE].", &c).unwrap_err();
+            assert!(e.starts_with("link na mensagem"), "{}", e);
+            assert!(sheet_has_link(&c));
+        }
+    }
+
+    #[test]
+    fn finalize_contact_message_ia_so_ve_o_modelo_e_preserva_marcador() {
+        let camp = campanha("{Oi|Olá} {nome},", "sua visita em [DATA CONVIDADA] e {DATA CONVIDADA} está confirmada.", true);
+        // O banco da IA recebe o modelo com os marcadores, nunca o dado do contato.
+        for _ in 0..10 {
+            let base = base_with_name_placeholder(&camp);
+            assert!(base.contains("{nome}") && base.contains("[DATA CONVIDADA]") && base.contains("{DATA CONVIDADA}"), "{}", base);
+            assert!(!base.contains("10/12"));
+        }
+        let c = contato("Cliente Teste", &[("Data Convidada", "10/12")]);
+        let ia = "Olá Cliente Teste, confirmamos sua visita em [DATA CONVIDADA] ({DATA CONVIDADA}).";
+        assert_eq!(ai_variant_for_contact(&camp, ia, &c).as_deref(), Some("Olá Cliente Teste, confirmamos sua visita em 10/12 (10/12)."));
+        // A IA perdeu o marcador da planilha: volta para o texto original.
+        assert_eq!(ai_variant_for_contact(&camp, "Olá Cliente Teste, confirmamos sua visita.", &c), None);
+        // A IA inventou marcador: também volta para o original.
+        assert_eq!(ai_variant_for_contact(&camp, "Olá, visita em [DATA CONVIDADA] para [EMPRESA] {DATA CONVIDADA}.", &c), None);
+    }
+
+    #[tokio::test]
+    async fn finalize_contact_message_build_message_por_contato() {
+        let path = std::env::temp_dir().join(format!("esfera_finalize_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Arc::new(Database::init(path.to_string_lossy().as_ref()).unwrap());
+        let camp = campanha("{Oi|Olá} [NOME],", "sua visita em {DATA CONVIDADA} está confirmada.", true);
+        for _ in 0..5 {
+            let ok = build_message(db.clone(), camp.clone(), contato("Cliente Teste", &[("data_convidada", "10/12")]), None).await.text;
+            assert!(ok.ends_with("Cliente Teste,\n\nsua visita em 10/12 está confirmada.\n\nPara deixar de receber, responda SAIR."), "{}", ok);
+            assert_eq!(finalize_contact_message(&ok, &contato("Cliente Teste", &[])).unwrap(), ok);
+            // Célula vazia: o spintax não engole as chaves e a trava final barra o contato.
+            let vazio = build_message(db.clone(), camp.clone(), contato("Cliente Teste", &[("Data Convidada", "")]), None).await.text;
+            assert!(vazio.contains("{DATA CONVIDADA}"), "{}", vazio);
+            assert!(finalize_contact_message(&vazio, &contato("Cliente Teste", &[])).is_err());
+        }
     }
 }

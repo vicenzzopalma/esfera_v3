@@ -1840,6 +1840,10 @@ impl AdbManager {
         if !field_empty {
             return Err("Há rascunho no campo e o agente de acessibilidade está indisponível para limpá-lo".to_string());
         }
+        if text.contains('\n') || text.contains('\r') {
+            // Enter no lugar da quebra de linha pode enviar a carta pela metade.
+            return Err("Digitação parada: texto com quebra de linha exige o agente de acessibilidade (o ADB aperta Enter, que pode enviar a mensagem pela metade).".to_string());
+        }
         if !text.is_ascii() {
             // Erro nomeando a causa: é ele que chega ao operador na campanha e no
             // cartão do aparelho. "Indisponível" sozinho não dizia o que fazer.
@@ -4944,6 +4948,32 @@ impl AdbManager {
     ) -> Result<(), String> {
         let parts = Self::split_human_parts(message);
         Self::send_whatsapp_parts(serial, phone, &parts, package, &|| true)
+    }
+
+    /// Régua Ao Vivo (15d/30d): a carta inteira numa bolha só, com as quebras simples e as linhas
+    /// em branco preservadas (normaliza CRLF e tira só os espaços das bordas). Conta como 1 parte
+    /// no teto da rede. As campanhas manuais continuam em `split_human_parts`.
+    pub fn single_bubble_part(message: &str) -> Vec<String> {
+        let text = message.replace("\r\n", "\n").replace('\r', "\n");
+        let text = text.trim();
+        if text.is_empty() { vec![] } else { vec![text.to_string()] }
+    }
+
+    /// Envia a mensagem numa bolha única (ver `single_bubble_part`).
+    pub fn send_whatsapp_single_bubble(
+        serial: &str,
+        phone: &str,
+        message: &str,
+        package: Option<&str>,
+        should_continue: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        Self::send_whatsapp_parts(serial, phone, &Self::single_bubble_part(message), package, should_continue)
+    }
+
+    /// O fallback por `input text` do ADB só digita ASCII e transforma quebra de linha em Enter,
+    /// que pode ser "Enviar" no WhatsApp: texto com quebra de linha exige o agente.
+    pub fn adb_fallback_allowed(text: &str) -> bool {
+        text.is_ascii() && !text.contains('\n') && !text.contains('\r')
     }
 
     /// Divide o texto em mensagens separadas (blocos separados por linha em branco), como uma
@@ -8725,5 +8755,55 @@ mod gateway_lan_ip_tests {
             AdbManager::resolve_gateway_device_ip("192.168.1.105:5555", &p).unwrap(),
             "192.168.1.105"
         );
+    }
+}
+
+#[cfg(test)]
+mod single_bubble_tests {
+    use super::AdbManager;
+
+    fn carta_30d() -> String {
+        [
+            "Aviso de Negativação e Protesto",
+            "Prezado(a) EMPRESA TESTE LTDA - 00.000.000/0001-00",
+            "Processo: 123",
+            "Informamos que, diante da inércia quanto às notificações anteriores, será iniciado o processo de inclusão do seu nome nos cadastros restritivos de crédito (SPC/Serasa) e protesto em cartório referente aos seguintes títulos:",
+            "DP - 1001 - 01/09/2026\nDP - 1002 - 01/10/2026",
+            "O prazo final para evitar as medidas será em até 48h do envio desta notificação. Após este prazo, as providências serão tomadas sem nova comunicação.",
+            "Caso o débito já esteja quitado, por gentileza desconsiderar.",
+            "Agradecemos sua compreensão.",
+        ]
+        .join("\r\n\r\n")
+    }
+
+    #[test]
+    fn single_bubble_part_preserva_paragrafos_e_lista_de_titulos() {
+        let parts = AdbManager::single_bubble_part(&carta_30d());
+        assert_eq!(parts.len(), 1, "carta inteira numa bolha só");
+        let p = &parts[0];
+        assert!(!p.contains('\r'));
+        assert_eq!(p.split("\n\n").count(), 8, "8 parágrafos preservados");
+        assert!(p.contains("DP - 1001 - 01/09/2026\nDP - 1002 - 01/10/2026"), "lista de títulos linha a linha");
+        assert!(p.starts_with("Aviso de Negativação e Protesto\n\nPrezado(a)"));
+    }
+
+    #[test]
+    fn single_bubble_part_tira_so_as_bordas_e_vazio_nao_gera_parte() {
+        assert_eq!(AdbManager::single_bubble_part("  \n\nOi\nlinha 2\n\n  "), vec!["Oi\nlinha 2".to_string()]);
+        assert!(AdbManager::single_bubble_part(" \r\n ").is_empty());
+    }
+
+    #[test]
+    fn campanhas_manuais_continuam_em_partes() {
+        let manual = "Olá Fulano\n\nCorpo da\nmensagem.\n\nPara deixar de receber, responda SAIR.";
+        assert_eq!(AdbManager::split_human_parts(manual), vec!["Olá Fulano", "Corpo da mensagem.", "Para deixar de receber, responda SAIR."]);
+        assert_eq!(AdbManager::single_bubble_part(manual).len(), 1);
+    }
+
+    #[test]
+    fn quebra_de_linha_nunca_vai_pelo_adb_que_aperta_enter() {
+        assert!(AdbManager::adb_fallback_allowed("Oi, tudo bem?"));
+        assert!(!AdbManager::adb_fallback_allowed("Linha 1\nLinha 2"), "Enter pode ser Enviar no WhatsApp");
+        assert!(!AdbManager::adb_fallback_allowed("Olá"), "ADB não digita acento");
     }
 }

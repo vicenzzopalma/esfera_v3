@@ -7,7 +7,7 @@
 
 import { type ReactNode, useEffect, useRef, useState, useMemo, useDeferredValue, useCallback, useId, useSyncExternalStore } from "react";
 import { Search, X, MoreHorizontal, Check, CheckCheck, ChevronLeft, ChevronRight, Shuffle, AlertCircle, Sparkles, ChevronDown, UserRound, Clock, AlertTriangle, Battery, RefreshCw, Smartphone, ArrowDown, Terminal, Upload, Users, FileUp, CheckCircle2, Eye, EyeOff, PlugZap, ArrowLeft, ArrowRight, Circle, LayoutDashboard, Pause, Pencil, Play, RotateCcw, Send, Settings2, Square, XCircle, Brain, Building2, Megaphone, Plus, Ban, Trash2, Download, Info } from "lucide-react";
-import type { Campaign, CampaignStatus, Contact, Device, Chip, AiConfig } from "../types";
+import type { Campaign, CampaignStatus, Contact, Device, Chip, AiConfig, LiveCadenceConfig, LiveCadenceCycleReport, LiveCadenceMode30d, LiveCadenceState } from "../types";
 import { AI_PROVIDERS, DEFAULT_WHATSAPP_SYSTEM_PROMPT, getAiProviderInfo } from "../constants/aiProviders";
 import Modal from "../components/ui/Modal";
 import Button from "../components/ui/Button";
@@ -41,6 +41,7 @@ export const STATUS_CONFIG: Record<CampaignStatus | "stopped", { variant: BadgeV
 };
 
 export function statusInfo(status: string) {
+  if (status === "system") return { variant: "info" as BadgeVariant, label: "Régua (sistema)" };
   return STATUS_CONFIG[status as CampaignStatus] || STATUS_CONFIG.draft;
 }
 
@@ -89,7 +90,7 @@ export function countsFromContacts(c: Campaign, contacts: Contact[]): CampaignCo
     const s = x.status as string;
     if (s === "sent" || s === "replied") sent++;
     else if (s === "failed") failed++;
-    else if (s === "partial") review++;
+    else if (s === "partial" || s === "blocked_missing_var") review++;
     else if (s === "opt_out" || s === "no_whatsapp" || s === "already_sent") skipped++;
     else pending++;
   }
@@ -247,6 +248,8 @@ export interface ParsedRow {
   reason?: string;
   /** Pulado por regra (outro número do devedor, repetido, fixo), não por erro na lista. */
   skipped?: boolean;
+  /** Demais colunas da linha (fora nome e telefones), para os marcadores [COLUNA] do corpo. */
+  fields?: Record<string, string>;
 }
 
 export interface ParsedColumn {
@@ -463,6 +466,8 @@ export function parseContactsText(text: string, opts: ImportOptions = { phoneMod
     .map((st, j) => ({ index: j, label: label(j), sample: st.sample }))
     .filter((c) => stats[c.index].filled > 0);
   const ignored = stats.map((st, j) => (st.filled && j !== nameCol && j !== docCol && !phoneCols.includes(j) ? label(j) : "")).filter(Boolean);
+  // Colunas extras (sem nome, CNPJ e telefones) viajam com o contato: preenchem [COLUNA] no corpo.
+  const extraCols = stats.map((st, j) => (st.filled && j !== nameCol && j !== docCol && !phoneCols.includes(j) ? j : -1)).filter((j) => j >= 0);
   const columns = [
     nameCol >= 0 ? `Nome: ${label(nameCol)}` : "Nome: nenhuma coluna (a mensagem sai sem o nome)",
     phoneCols.length ? `Telefone: ${listLabels(phoneCols.map(label))}` : "Telefone: nenhuma coluna reconhecida",
@@ -484,6 +489,7 @@ export function parseContactsText(text: string, opts: ImportOptions = { phoneMod
     const single = r.cells.length === 1;
     const name = (!single && nameCol >= 0 ? r.cells[nameCol] ?? "" : "").trim();
     const document = (!single && docCol >= 0 ? r.cells[docCol] ?? "" : "").trim();
+    const fields = single ? undefined : Object.fromEntries(extraCols.map((j) => [label(j), (r.cells[j] ?? "").trim()]));
     const values = (single ? [r.cells[0]] : phoneCols.map((j) => (r.cells[j] ?? "").trim()))
       .filter(Boolean)
       .flatMap((v) => phoneCandidates(v, ddd));
@@ -511,7 +517,7 @@ export function parseContactsText(text: string, opts: ImportOptions = { phoneMod
     const pool = usable.filter((c) => (c.kind !== "landline" || opts.includeLandlines) && !seen.has(optOutKey(c.phone)));
     const chosen = opts.phoneMode === "one" ? pool.find((c) => c.kind === "mobile") ?? pool[0] : undefined;
     for (const c of found) {
-      const base = { line: r.line, raw: r.raw, name, document, phone: c.phone || c.v };
+      const base = { line: r.line, raw: r.raw, name, document, phone: c.phone || c.v, fields };
       if (c.kind === "invalid") {
         rows.push({ ...base, valid: false, reason: "Número inválido" });
         continue;
@@ -763,6 +769,7 @@ export function spintaxCombinations(text: string): number {
 const NAME_ALIASES = new Set([
   "nome", "name", "nomedevedor", "nomedodevedor", "devedor", "razaosocial", "razao", "nomefantasia",
   "cliente", "nomecliente", "nomedocliente", "contato", "nomecontato", "nomedocontato", "nomecompleto", "destinatario",
+  "primeironome",
 ]);
 const BRACE_BLOCK = /\{([^{}|]+)\}/g;
 
@@ -781,6 +788,89 @@ export function fillSampleName(text: string, sample = "Maria") {
 // {X} sem "|" que não é variável conhecida: o spintax devolveria o texto "X" (ex.: {PROCESSO} sai "PROCESSO").
 export function unknownVariables(text: string): string[] {
   return Array.from(new Set(Array.from(text.matchAll(BRACE_BLOCK)).filter((m) => !isNameVariable(m[1])).map((m) => m[0])));
+}
+
+// ---------- Identificador de corpo ----------
+// Mesma gramática do backend (body_vars.rs): [X], {X} (fora do spintax {a|b}), {{X}} e <X>. Parênteses
+// do português — "Prezado(a)", "(SPC/Serasa)" — nunca são variável.
+const VAR_DELIMS = /[[\]{}<>]/;
+
+export function varKey(name: string) {
+  return plainText(name).replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function validVarInner(inner: string, angle: boolean) {
+  const t = inner.trim();
+  const n = Array.from(t).length;
+  if (n < 2 || n > 60 || /[\r\n]/.test(inner) || !/\p{L}/u.test(t) || VAR_DELIMS.test(inner)) return false;
+  // <X> colado e só com letras/números/espaço/_/-: "a < 5 e b > 3" não conta.
+  if (angle) return t.length === inner.length && /^[\p{L}\p{N} _-]+$/u.test(t);
+  return true;
+}
+
+export function templateVariables(text: string, useSpintax: boolean): string[] {
+  const out: string[] = [];
+  const push = (raw: string) => {
+    if (!out.includes(raw)) out.push(raw);
+  };
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "{" && text[i + 1] === "{") {
+      const end = text.indexOf("}}", i + 2);
+      if (end >= 0) {
+        const inner = text.slice(i + 2, end);
+        if (validVarInner(inner, false) && !inner.includes("|")) {
+          push(text.slice(i, end + 2));
+          i = end + 2;
+          continue;
+        }
+      }
+    }
+    const close = c === "[" ? "]" : c === "{" ? "}" : c === "<" ? ">" : "";
+    if (close) {
+      const after = text.slice(i + 1);
+      const rel = after.search(VAR_DELIMS);
+      if (rel >= 0 && after[rel] === close) {
+        const inner = after.slice(0, rel);
+        const spin = c === "{" && inner.includes("|");
+        if (validVarInner(inner, c === "<") && !(spin && useSpintax)) {
+          push(text.slice(i, i + rel + 2));
+          i = i + rel + 2;
+          continue;
+        }
+      }
+    }
+    i++;
+  }
+  return out;
+}
+
+export type VariableOriginKind = "contact_name" | "sheet_column" | "konfiansa" | "unknown";
+export interface VariableOrigin {
+  raw: string;
+  origin: VariableOriginKind;
+  sourceLabel: string;
+  /** Contatos pendentes sem valor (vem do backend, inspect_campaign_variables). */
+  missingContacts?: number;
+}
+
+// Origem de cada marcador: coluna da planilha (prioridade) ou nome do contato; o resto não tem origem.
+export function classifyVariables(text: string, useSpintax: boolean, sheetColumns: string[]): VariableOrigin[] {
+  return templateVariables(text, useSpintax).map((raw) => {
+    const key = varKey(raw.replace(/^[[{<]+|[\]}>]+$/g, ""));
+    const col = sheetColumns.find((c) => varKey(c) === key);
+    if (col) return { raw, origin: "sheet_column", sourceLabel: `Planilha: ${col}` };
+    if (isNameVariable(key)) return { raw, origin: "contact_name", sourceLabel: "Nome do contato" };
+    return { raw, origin: "unknown", sourceLabel: "Sem origem configurada" };
+  });
+}
+
+// Colunas extras da planilha presentes nos contatos da campanha.
+export function sheetColumnsOf(contacts: Contact[]): string[] {
+  const set = new Set<string>();
+  for (const c of contacts) for (const k of Object.keys(c.extraFields ?? {})) if (k.trim()) set.add(k);
+  return Array.from(set).sort((a, b) => a.localeCompare(b));
 }
 
 // ---------- Regras da mensagem ----------
@@ -905,7 +995,9 @@ export interface FieldIssue {
 export type MessageIssues = Partial<Record<MessageField, FieldIssue>>;
 
 // partLimit: teto da rede (o menor entre hora e dia). Mensagem com mais partes nunca caberia numa janela.
-export function messageIssues(v: MessageValue, partLimit?: number): MessageIssues {
+// sheetColumns: colunas da planilha já importada. Sem a lista (campanha nova, ainda sem contatos), marcador
+// sem origem não bloqueia aqui: aparece como "aguardando planilha" e o início confere de novo no backend.
+export function messageIssues(v: MessageValue, partLimit?: number, sheetColumns?: string[]): MessageIssues {
   const out: MessageIssues = {};
   const set = (f: MessageField, issue: FieldIssue) => {
     if (!out[f]) out[f] = issue;
@@ -928,11 +1020,11 @@ export function messageIssues(v: MessageValue, partLimit?: number): MessageIssue
         text: "Há variações entre chaves, mas as variações automáticas estão desligadas: o contato receberia as chaves. Ative as variações ou fique com uma opção.",
         fix: "firstOption",
       });
-    const unknown = unknownVariables(text);
+    const unknown = sheetColumns ? classifyVariables(text, v.useSpintax, sheetColumns).filter((x) => x.origin === "unknown").map((x) => x.raw) : [];
     if (unknown.length)
       set(f, {
-        text: `${unknown.join(", ")} sairia como texto: o sistema só preenche o nome do contato ({nome} ou o nome da coluna, como {NOME DEVEDOR}).`,
-        fix: "stripBraces",
+        text: `${unknown.join(", ")} sairia como texto: não há de onde preencher. Use o nome do contato ({nome} ou [NOME]), importe a planilha com uma coluna de mesmo nome ou corrija o marcador.`,
+        fix: unknown.every((u) => u.startsWith("{") && !u.startsWith("{{")) ? "stripBraces" : undefined,
       });
     if (text.replace(/\r\n/g, "\n").split("\n\n").some((p) => p.length > WHATSAPP_LIMIT))
       set(f, { text: `Uma parte passa de ${formatNumber(WHATSAPP_LIMIT)} caracteres, o limite de uma mensagem do WhatsApp.` });
@@ -950,8 +1042,8 @@ export function messageIssues(v: MessageValue, partLimit?: number): MessageIssue
 }
 
 // Primeiro problema, com o nome do campo (para avisos fora do formulário).
-export function messageError(v: MessageValue, partLimit?: number): string | undefined {
-  const issues = messageIssues(v, partLimit);
+export function messageError(v: MessageValue, partLimit?: number, sheetColumns?: string[]): string | undefined {
+  const issues = messageIssues(v, partLimit, sheetColumns);
   const f = MESSAGE_FIELDS.find((k) => issues[k]);
   return f ? `${FIELD_LABEL[f]}: ${issues[f]?.text}` : undefined;
 }
@@ -1765,6 +1857,68 @@ function Counter({ value, limit }: { value: number; limit?: number }) {
   return <span className={`tabular-nums ${over ? "text-red-500 dark:text-red-400" : ""}`}>{limit ? `${value} / ${limit}` : value}</span>;
 }
 
+// Marcadores das 3 partes com a origem; numa campanha salva, o backend soma os contatos sem valor.
+function useBodyVariables(value: MessageValue, sheetColumns: string[] | undefined, campaignId: number | undefined): VariableOrigin[] {
+  const text = buildMessageText(value.greeting, value.body, value.closing);
+  const local = useMemo(() => classifyVariables(text, value.useSpintax, sheetColumns ?? []), [text, value.useSpintax, sheetColumns]);
+  const [remote, setRemote] = useState<VariableOrigin[] | null>(null);
+  useEffect(() => {
+    setRemote(null);
+    if (campaignId === undefined || sheetColumns === undefined || local.length === 0) return;
+    let alive = true;
+    const t = setTimeout(() => {
+      api<VariableOrigin[]>("inspect_campaign_variables", {
+        campaignId,
+        greeting: value.greeting,
+        message: value.body,
+        closing: value.closing,
+        useSpintax: value.useSpintax,
+      })
+        .then((r) => alive && setRemote(r))
+        .catch(() => undefined);
+    }, 400);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+  }, [campaignId, sheetColumns, local.length, value.greeting, value.body, value.closing, value.useSpintax]);
+  if (!remote) return local;
+  return local.map((v) => {
+    const r = remote.find((x) => x.raw === v.raw);
+    return r ? { ...v, missingContacts: r.missingContacts } : v;
+  });
+}
+
+// Selos por marcador: verde (com origem), âmbar (alguns contatos sem valor ou planilha ainda não importada),
+// vermelho (sem origem: bloqueia salvar e iniciar).
+function VariableBadges({ variables, columnsKnown }: { variables: VariableOrigin[]; columnsKnown: boolean }) {
+  if (!variables.length) return null;
+  return (
+    <div className="-mt-2 space-y-1.5" aria-label="Variáveis da mensagem">
+      <p className="text-[0.75rem] text-tertiary">Variáveis da mensagem e de onde vem cada valor:</p>
+      <div className="flex flex-wrap gap-1.5">
+        {variables.map((v) => {
+          const missing = v.missingContacts ?? 0;
+          let variant: "success" | "warning" | "danger" = "success";
+          let label = v.sourceLabel;
+          if (v.origin === "unknown") {
+            variant = columnsKnown ? "danger" : "warning";
+            label = columnsKnown ? "Sem origem configurada: preencha pela planilha ou corrija o marcador" : "Aguardando planilha com esta coluna";
+          } else if (missing > 0) {
+            variant = "warning";
+            label = `${v.sourceLabel} (${missing} contato${missing === 1 ? "" : "s"} vazio${missing === 1 ? "" : "s"}: bloqueado${missing === 1 ? "" : "s"} no disparo)`;
+          }
+          return (
+            <Badge key={v.raw} variant={variant} dot title={label}>
+              <span className="font-mono">{v.raw}</span>&nbsp;· {label}
+            </Badge>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 const FIX_LABEL: Record<NonNullable<FieldIssue["fix"]>, string> = {
   firstOption: "Ficar com a 1ª opção de cada bloco",
   stripBraces: "Tirar as chaves",
@@ -1776,12 +1930,18 @@ function MessageFields({
   onChange,
   showErrors = true,
   partLimit,
+  sheetColumns,
+  campaignId,
 }: {
   value: MessageValue;
   onChange: (patch: Partial<MessageValue>) => void;
   /** false: esconde só os avisos de campo vazio (aparecem ao tentar avançar). */
   showErrors?: boolean;
   partLimit?: number;
+  /** Colunas da planilha importada (sem a lista: campanha ainda sem contatos). */
+  sheetColumns?: string[];
+  /** Campanha salva: o backend conta os contatos pendentes sem valor em cada marcador. */
+  campaignId?: number;
 }) {
   const uid = useId();
   const [helpOpen, setHelpOpen] = useState(false);
@@ -1789,8 +1949,9 @@ function MessageFields({
   const bodyRef = useRef<HTMLTextAreaElement>(null);
   const closingRef = useRef<HTMLInputElement>(null);
   const lastField = useRef<MessageField>("body");
-  const issues = messageIssues(value, partLimit);
+  const issues = messageIssues(value, partLimit, sheetColumns);
   const shown = (f: MessageField) => (showErrors || value[f].trim() ? issues[f] : undefined);
+  const variables = useBodyVariables(value, sheetColumns, campaignId);
 
   // Insere {nome} no campo em que o operador estava (a saudação é o lugar mais comum).
   const insertName = () => {
@@ -1916,6 +2077,8 @@ function MessageFields({
           aria-invalid={Boolean(shown("closing"))}
         />
       </Field>
+
+      <VariableBadges variables={variables} columnsKnown={sheetColumns !== undefined} />
 
       <div className="rounded-lg border border-border">
         <div className="flex items-center justify-between gap-3 px-3.5 py-3">
@@ -3129,6 +3292,7 @@ const contactStatus: Record<string, { variant: "success" | "danger" | "neutral" 
   partial: { variant: "warning", label: "Envio parcial (revisar)" },
   already_sent: { variant: "neutral", label: "Já recebeu" },
   no_whatsapp: { variant: "neutral", label: "Sem WhatsApp (não disparar)" },
+  blocked_missing_var: { variant: "warning", label: "Bloqueado: variável sem valor" },
 };
 
 const SKIPPED_STATUSES = new Set(["opt_out", "no_whatsapp", "already_sent"]);
@@ -3136,7 +3300,7 @@ const SKIPPED_STATUSES = new Set(["opt_out", "no_whatsapp", "already_sent"]);
 function contactBucket(status: string): Exclude<ContactFilter, "all"> {
   if (status === "sent" || status === "replied") return "sent";
   if (status === "failed") return "failed";
-  if (status === "partial") return "review";
+  if (status === "partial" || status === "blocked_missing_var") return "review";
   if (SKIPPED_STATUSES.has(status)) return "skipped";
   return "pending";
 }
@@ -3595,17 +3759,20 @@ function ContactImportModal({
     try {
       // A importação do sistema troca os pendentes pela lista enviada: para somar, a fila atual vai junto.
       let keep: [string, string][] = [];
+      let keepFields: Record<string, string>[] = [];
       if (mode === "add") {
         const current = await api<Contact[]>("get_campaign_contacts", { campaignId: campaign.id });
         const freshKeys = new Set(toImport.map((r) => optOutKey(r.phone)));
-        keep = current
-          .filter((c) => c.status === "pending" && !freshKeys.has(optOutKey(c.phone)))
-          .map((c) => [c.contactName || c.name || "", c.phone]);
+        const kept = current.filter((c) => c.status === "pending" && !freshKeys.has(optOutKey(c.phone)));
+        keep = kept.map((c) => [c.contactName || c.name || "", c.phone]);
+        // Os pendentes mantidos voltam com as colunas que já tinham.
+        keepFields = kept.map((c) => c.extraFields ?? {});
       }
       const fresh = toImport.map((r) => [showName(r.name), r.phone] as [string, string]);
       // CNPJ na mesma ordem; a fila mantida vai sem documento e o sistema conserva o que já tinha.
       const documents = [...keep.map(() => ""), ...toImport.map((r) => r.document || "")];
-      await api("import_campaign_contacts", { campaignId: campaign.id, contacts: [...keep, ...fresh], documents });
+      const extraFields = [...keepFields, ...toImport.map((r) => r.fields ?? {})];
+      await api("import_campaign_contacts", { campaignId: campaign.id, contacts: [...keep, ...fresh], documents, extraFields });
       onImported({
         imported: fresh.length,
         mode,
@@ -5235,7 +5402,9 @@ function CampaignDetail({
     draft.aiProvider !== base.aiProvider ||
     draft.aiModel !== base.aiModel ||
     draft.aiPrompt !== base.aiPrompt;
-  const msgError = messageError(draft, partLimit);
+  // Colunas da planilha importada (enquanto os contatos carregam, ainda não se sabe).
+  const sheetColumns = useMemo(() => (contactsLoading ? undefined : sheetColumnsOf(contacts)), [contactsLoading, contacts]);
+  const msgError = messageError(draft, partLimit, sheetColumns);
 
   // Ritmo real: intervalo, teto da rede por parte, limite dos chips e janela de envio.
   const parts = messagePartCount(draft);
@@ -5845,7 +6014,7 @@ function CampaignDetail({
             <div className="space-y-10">
               <ReturnNumberSelector companyId={campaign.companyId} devices={devices} selected={draft.deviceIds} value={draft.returnNumber} onChange={(returnNumber) => patch({ returnNumber })} />
               <FormSection title="Mensagem" description="Saudação, corpo e encerramento saem como mensagens seguidas, nesta ordem.">
-                <MessageFields value={draft} onChange={(p) => patch(p)} partLimit={partLimit} />
+                <MessageFields value={draft} onChange={(p) => patch(p)} partLimit={partLimit} sheetColumns={sheetColumns} campaignId={campaign.id} />
               </FormSection>
               <FormSection title="Personalização com IA" description="Opcional. Usa a configuração de IA da empresa quando o provedor fica no padrão.">
                 <AiFields value={draft} onChange={(p) => patch(p)} companyId={campaign.companyId} message={draft} />
@@ -6176,6 +6345,7 @@ function sortCampaigns(list: Campaign[]) {
 
 export default function CampaignsTab() {
   const { selectedCompanyId, user } = useAuth();
+  const [cadenceOpen, setCadenceOpen] = useState(false);
   const [campaignsList, setCampaignsList] = useState<Campaign[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
@@ -6518,6 +6688,7 @@ export default function CampaignsTab() {
 
   return (
     <div className="space-y-6 animate-fade-in">
+      <LiveCadenceModal isOpen={cadenceOpen} onClose={() => setCadenceOpen(false)} companyId={selectedCompanyId} />
       <PageHeader
         title="Campanhas"
         description="Crie, acompanhe e controle os disparos de WhatsApp da empresa."
@@ -6530,6 +6701,9 @@ export default function CampaignsTab() {
                   {reviewCount}
                 </span>
               )}
+            </Button>
+            <Button variant="secondary" icon={<Clock size={15} />} onClick={() => setCadenceOpen(true)} disabled={!selectedCompanyId}>
+              Régua Ao Vivo
             </Button>
             <Button variant="secondary" icon={<Brain size={15} />} onClick={() => setAiGlobalModalOpen(true)} disabled={!selectedCompanyId}>
               Configurar IA
@@ -6984,6 +7158,365 @@ function OptOutModal({ companyId, onClose }: { companyId: number; onClose: () =>
               ))}
             </ul>
           </div>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+// ============================================================
+// Régua Ao Vivo 15d/30d (Tecnoponto — carteira da Marcela)
+// ============================================================
+
+const CADENCE_KONFIANSA_KEYS = ["empresa", "cnpj", "processo", "titulos", "vencimento", "nome"];
+const CADENCE_LOCKED_30D = ["[EMPRESA]", "[CNPJ]", "[PROCESSO]", "[TITULOS]"];
+
+const CADENCE_STATUS: Record<string, { variant: BadgeVariant; label: string }> = {
+  dry_run: { variant: "neutral", label: "Simulação" },
+  pending_approval: { variant: "warning", label: "Aguardando aprovação" },
+  approved: { variant: "info", label: "Aprovado" },
+  sent: { variant: "success", label: "Enviado" },
+  skipped: { variant: "neutral", label: "Pulado" },
+  sem_whatsapp: { variant: "warning", label: "Sem WhatsApp" },
+  failed: { variant: "danger", label: "Falhou" },
+  incerto: { variant: "danger", label: "Incerto" },
+  bloqueado: { variant: "warning", label: "Bloqueado na revalidação" },
+};
+
+const CADENCE_REASONS: Record<string, string> = {
+  acordo_ativo: "Acordo ou cobrança no prazo",
+  ja_pago: "Já pago / em baixa",
+  conversa_ativa: "Conversa ativa (7 dias)",
+  aguardando_humano: "Aguardando atendimento humano",
+  arquivada: "Conversa arquivada",
+  optout_telefone: "Opt-out em todos os celulares",
+  sem_whatsapp: "Sem WhatsApp",
+  campo_vazio: "Campo vazio no texto",
+  ja_enviado: "Já enviado",
+  sem_telefone_valido: "Sem celular válido",
+  abaixo_15d: "Menos de 15 dias de atraso",
+  situacao_fora: "Situação fora da régua",
+  cnpj_intervalo: "Outro processo do CNPJ há menos de 7 dias",
+  cnpj_outro_processo: "Outro processo do CNPJ na frente",
+  vps_sem_resposta: "VPS sem resposta para o CNPJ",
+};
+
+/** Selos dos marcadores dos modelos da régua: Konfiansa (verde) ou sem origem (vermelho). */
+export function cadenceVariableBadges(text: string): { raw: string; ok: boolean }[] {
+  return templateVariables(text, false).map((raw) => ({
+    raw,
+    ok: CADENCE_KONFIANSA_KEYS.includes(varKey(raw.replace(/^[[{<]+|[\]}>]+$/g, ""))),
+  }));
+}
+
+/** Problemas do modelo de 30d que a tela já mostra antes de salvar (o backend confere de novo). */
+export function cadence30dProblems(text: string): string[] {
+  const out: string[] = [];
+  for (const m of CADENCE_LOCKED_30D) if (!text.includes(m)) out.push(`Falta ${m} no bloco jurídico.`);
+  if (!text.includes("48h")) out.push("Falta o prazo de 48h.");
+  if (!text.includes("(SPC/Serasa)") || !text.includes("protesto em cartório")) out.push("O aviso de SPC/Serasa e protesto em cartório não pode mudar.");
+  if (/taxa/i.test(text)) out.push("Nunca mencione taxa.");
+  return out;
+}
+
+function CadenceTemplateEditor({ label, value, onChange, disabled, problems }: { label: string; value: string; onChange: (v: string) => void; disabled: boolean; problems: string[] }) {
+  const badges = cadenceVariableBadges(value);
+  return (
+    <div className="space-y-2">
+      <div className="text-[0.8125rem] font-medium text-primary">{label}</div>
+      <textarea
+        className="h-40 w-full rounded-lg border border-border bg-secondary p-3 font-mono text-[0.75rem] text-primary disabled:opacity-60"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        disabled={disabled}
+        aria-label={label}
+      />
+      <div className="flex flex-wrap gap-1.5">
+        {badges.length === 0 && <span className="text-[0.75rem] text-tertiary">Sem marcadores.</span>}
+        {badges.map((b) => (
+          <Badge key={b.raw} variant={b.ok ? "success" : "danger"}>{b.raw} · {b.ok ? "Konfiansa" : "Sem origem configurada"}</Badge>
+        ))}
+      </div>
+      {problems.map((p) => (
+        <div key={p} className="text-[0.75rem] text-red-600 dark:text-red-400">{p}</div>
+      ))}
+    </div>
+  );
+}
+
+export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boolean; onClose: () => void; companyId: number | null | undefined }) {
+  const [state, setState] = useState<LiveCadenceState | null>(null);
+  const [draft, setDraft] = useState<LiveCadenceConfig | null>(null);
+  const [devices, setDevices] = useState<Device[]>([]);
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [expanded, setExpanded] = useState<number | null>(null);
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const { user } = useAuth();
+  const isMaster = user?.role === "master";
+  const [synthetic, setSynthetic] = useState("");
+
+  const load = useCallback(async () => {
+    try {
+      const s = await api<LiveCadenceState>("get_live_cadence_state");
+      setState(s);
+      setDraft((d) => d ?? s.config);
+      setError("");
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setDraft(null);
+    load();
+    if (companyId) api<Device[]>("get_devices", { companyId }).then(setDevices).catch(() => setDevices([]));
+    const t = window.setInterval(load, 20000);
+    return () => window.clearInterval(t);
+  }, [isOpen, companyId, load]);
+
+  const canManage = Boolean(state?.canManage);
+  const items = state?.items ?? [];
+  const pending30d = items.filter((i) => i.stage === "30d" && i.status === "pending_approval");
+  const problems30d = draft ? cadence30dProblems(draft.template30d) : [];
+  const patch = (p: Partial<LiveCadenceConfig>) => setDraft((d) => (d ? { ...d, ...p } : d));
+
+  const run = async (label: string, fn: () => Promise<void>) => {
+    setBusy(label);
+    setError("");
+    try {
+      await fn();
+      await load();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const save = () => run("save", async () => {
+    if (!draft) return;
+    const saved = await api<LiveCadenceConfig>("save_live_cadence_config", { config: draft });
+    setDraft(saved);
+    toast.success("Régua Ao Vivo salva.");
+  });
+
+  const scan = () => run("scan", async () => {
+    const r = await api<LiveCadenceCycleReport>("run_live_cadence_scan_now");
+    toast.success(`Varredura: ${formatNumber(r.candidatos)} processos, ${formatNumber(r.elegiveis)} elegíveis${r.dryRun ? " (simulação)" : ""}.`);
+  });
+
+  const approve = () => run("approve", async () => {
+    const n = await api<number>("approve_live_cadence_30d_items", { itemIds: Array.from(selected) });
+    setSelected(new Set());
+    toast.success(`${formatNumber(n)} avisos de 30d aprovados.`);
+  });
+
+  const skip = (itemId: number) => run(`skip-${itemId}`, async () => {
+    await api<boolean>("skip_live_cadence_item", { itemId });
+  });
+
+  // Teste sintético de 30d (dados fictícios) só para o número de teste do dono; sem histórico no Konfiansa.
+  const syntheticPreview = () => run("synthetic-preview", async () => {
+    setSynthetic(await api<string>("live_cadence_synthetic_30d_test", { send: false }));
+  });
+  const syntheticSend = () => run("synthetic-send", async () => {
+    await api<string>("live_cadence_synthetic_30d_test", { send: true });
+    setSynthetic("");
+    toast.success("Carta sintética de 30d enviada ao número de teste.");
+  });
+
+  const deviceKey = (d: Device) => d.esferaDeviceId || d.serial;
+  const toggleDevice = (key: string) => {
+    if (!draft) return;
+    const has = draft.deviceIds.includes(key);
+    patch({ deviceIds: has ? draft.deviceIds.filter((x) => x !== key) : [...draft.deviceIds, key] });
+  };
+
+  const reasons = Object.entries(state?.lastCycle?.porMotivo ?? {}).sort((a, b) => b[1] - a[1]);
+
+  return (
+    <Modal
+      isOpen={isOpen}
+      onClose={onClose}
+      size="2xl"
+      title="Régua Ao Vivo (Tecnoponto — Carteira Marcela)"
+      description="Lembrete de 15 dias e Aviso de Negativação e Protesto de 30 dias, lidos do Konfiansa e conferidos na VPS antes de cada envio."
+    >
+      <div className="space-y-6">
+        {error && (
+          <InlineAlert tone="danger" icon={<AlertCircle size={15} />} title="Não foi possível concluir a ação" onDismiss={() => setError("")}>
+            {error}
+          </InlineAlert>
+        )}
+        {!canManage && state && (
+          <InlineAlert tone="info" icon={<Info size={15} />} title="Somente leitura">
+            Apenas master e gestor ligam a régua, editam os textos e aprovam lotes.
+          </InlineAlert>
+        )}
+        {!state || !draft ? (
+          <div className="text-[0.8125rem] text-tertiary">Carregando…</div>
+        ) : (
+          <>
+            <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+              <StatCard label="Enviados" value={formatNumber(state.statusCounts.sent ?? 0)} icon={<Send size={14} />} tone="success" />
+              <StatCard label="Aguardando aprovação" value={formatNumber(state.statusCounts.pending_approval ?? 0)} icon={<Clock size={14} />} tone="accent" />
+              <StatCard label="Simulação" value={formatNumber(state.statusCounts.dry_run ?? 0)} icon={<Eye size={14} />} tone="info" />
+              <StatCard
+                label="Último ciclo"
+                value={state.lastCycle ? `${formatNumber(state.lastCycle.elegiveis)}/${formatNumber(state.lastCycle.candidatos)}` : "—"}
+                icon={<RefreshCw size={14} />}
+                hint={state.lastCycle ? "elegíveis / processos" : "nenhuma varredura ainda"}
+              />
+            </div>
+
+            <FormSection title="Controle" description="Começa desligada, em simulação e com o 30d exigindo confirmação do lote.">
+              <div className="space-y-4">
+                <Toggle checked={draft.enabled} onChange={(v) => patch({ enabled: v })} label="Ao vivo" disabled={!canManage} />
+                <Toggle checked={draft.dryRun} onChange={(v) => patch({ dryRun: v })} label="Simulação (Dry-run): monta a fila sem enviar" disabled={!canManage} />
+                <div className="space-y-1.5">
+                  <div className="text-[0.8125rem] text-secondary">Avisos de 30+ dias</div>
+                  {canManage ? (
+                    <SegmentedControl<LiveCadenceMode30d>
+                      items={[{ id: "confirm", label: "Confirmar lote" }, { id: "auto", label: "Automático" }]}
+                      value={draft.mode30d}
+                      onChange={(v) => patch({ mode30d: v })}
+                    />
+                  ) : (
+                    <Badge variant="neutral">{draft.mode30d === "auto" ? "Automático" : "Confirmar lote"}</Badge>
+                  )}
+                </div>
+                <div className="space-y-1.5">
+                  <div className="text-[0.8125rem] text-secondary">Celulares autorizados</div>
+                  <div className="flex flex-wrap gap-2">
+                    {devices.length === 0 && <span className="text-[0.75rem] text-tertiary">Nenhum celular da empresa.</span>}
+                    {devices.map((d) => {
+                      const key = deviceKey(d);
+                      const on = draft.deviceIds.includes(key);
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          disabled={!canManage}
+                          onClick={() => toggleDevice(key)}
+                          className={`rounded-lg border px-2.5 py-1 text-[0.75rem] ${on ? "border-[var(--color-accent)] text-primary" : "border-border text-tertiary"} disabled:opacity-60`}
+                          aria-pressed={on}
+                        >
+                          {on ? <Check size={12} className="mr-1 inline" /> : null}
+                          {d.name || d.serial} · {d.status}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            </FormSection>
+
+            <FormSection title="Textos" description="Sem SAIR e sem valores. No 30d o bloco jurídico é travado: só o fechamento pode mudar.">
+              <div className="grid gap-4 lg:grid-cols-2">
+                <CadenceTemplateEditor label="15 dias — lembrete de fatura vencida" value={draft.template15d} onChange={(v) => patch({ template15d: v })} disabled={!canManage} problems={/taxa/i.test(draft.template15d) ? ["Nunca mencione taxa."] : []} />
+                <CadenceTemplateEditor label="30+ dias — Aviso de Negativação e Protesto" value={draft.template30d} onChange={(v) => patch({ template30d: v })} disabled={!canManage} problems={problems30d} />
+              </div>
+            </FormSection>
+
+            {canManage && (
+              <div className="flex flex-wrap gap-2">
+                <Button icon={<Check size={15} />} loading={busy === "save"} disabled={!!busy || problems30d.length > 0} onClick={save}>Salvar régua</Button>
+                <Button variant="secondary" icon={<RefreshCw size={15} />} loading={busy === "scan"} disabled={!!busy} onClick={scan}>Varrer agora</Button>
+              </div>
+            )}
+
+            {isMaster && (
+              <FormSection title="Teste sintético de 30 dias" description="Carta com dados fictícios, variação leve por IA e bolha única, só para o número de teste do dono. Não grava histórico no Konfiansa.">
+                <div className="space-y-2">
+                  <div className="flex flex-wrap gap-2">
+                    <Button variant="secondary" icon={<Eye size={15} />} loading={busy === "synthetic-preview"} disabled={!!busy} onClick={syntheticPreview}>Gerar prévia</Button>
+                    <Button variant="secondary" icon={<Send size={15} />} loading={busy === "synthetic-send"} disabled={!!busy || !synthetic} onClick={syntheticSend}>Enviar ao número de teste</Button>
+                  </div>
+                  {synthetic && <pre className="whitespace-pre-wrap rounded-lg bg-secondary p-3 text-[0.75rem] text-primary">{synthetic}</pre>}
+                </div>
+              </FormSection>
+            )}
+
+            <FormSection title={`Lote de 30 dias para aprovar (${pending30d.length})`} description="Confira a prévia completa de cada aviso antes de liberar o envio.">
+              {pending30d.length === 0 ? (
+                <div className="text-[0.8125rem] text-tertiary">Nenhum aviso aguardando aprovação.</div>
+              ) : (
+                <div className="space-y-2">
+                  {pending30d.map((i) => (
+                    <div key={i.itemId} className="rounded-lg border border-border p-3">
+                      <div className="flex flex-wrap items-center gap-3">
+                        {canManage && (
+                          <input
+                            type="checkbox"
+                            aria-label={`Selecionar processo ${i.processo}`}
+                            checked={selected.has(i.itemId)}
+                            onChange={() => setSelected((s) => { const n = new Set(s); if (n.has(i.itemId)) n.delete(i.itemId); else n.add(i.itemId); return n; })}
+                          />
+                        )}
+                        <span className="text-[0.8125rem] font-medium text-primary">Processo {i.processo}</span>
+                        <span className="text-[0.75rem] text-tertiary">{i.empresa} · {formatPhoneBr(i.phone)} · {i.titulos.length} títulos</span>
+                        <Button size="sm" variant="ghost" icon={<Eye size={13} />} onClick={() => setExpanded(expanded === i.itemId ? null : i.itemId)}>Prévia</Button>
+                        {canManage && <Button size="sm" variant="ghost" icon={<XCircle size={13} />} loading={busy === `skip-${i.itemId}`} onClick={() => skip(i.itemId)}>Pular</Button>}
+                      </div>
+                      {expanded === i.itemId && <pre className="mt-2 whitespace-pre-wrap rounded-lg bg-secondary p-3 text-[0.75rem] text-primary">{i.message}</pre>}
+                    </div>
+                  ))}
+                  {canManage && (
+                    <Button icon={<CheckCheck size={15} />} loading={busy === "approve"} disabled={selected.size === 0 || !!busy} onClick={approve}>
+                      Aprovar selecionados ({selected.size})
+                    </Button>
+                  )}
+                </div>
+              )}
+            </FormSection>
+
+            <FormSection title="Bloqueios do último ciclo" description="Por que cada processo ficou fora (sem dados do devedor).">
+              {reasons.length === 0 ? (
+                <div className="text-[0.8125rem] text-tertiary">Nenhum bloqueio registrado.</div>
+              ) : (
+                <table className="w-full text-[0.8125rem]">
+                  <tbody>
+                    {reasons.map(([k, n]) => (
+                      <tr key={k} className="border-b border-border last:border-0">
+                        <td className="py-1.5 text-secondary">{CADENCE_REASONS[k] ?? k}</td>
+                        <td className="py-1.5 text-right tabular-nums text-primary">{formatNumber(n)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </FormSection>
+
+            <FormSection title="Fila recente" description="Últimos itens da régua.">
+              <div className="max-h-72 overflow-auto">
+                <table className="w-full text-[0.75rem]">
+                  <thead>
+                    <tr className="text-left text-tertiary">
+                      <th className="py-1">Processo</th><th>Estágio</th><th>Status</th><th>Motivo</th><th>Atualizado</th><th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {items.slice(0, 100).map((i) => {
+                      const st = CADENCE_STATUS[i.status] ?? { variant: "neutral" as BadgeVariant, label: i.status };
+                      const canSkip = canManage && !["sent", "skipped", "incerto"].includes(i.status);
+                      return (
+                        <tr key={i.itemId} className="border-b border-border last:border-0">
+                          <td className="py-1.5 tabular-nums">{i.processo}</td>
+                          <td>{i.stage}</td>
+                          <td><Badge variant={st.variant}>{st.label}</Badge></td>
+                          <td className="text-tertiary">{CADENCE_REASONS[i.reason] ?? i.reason}</td>
+                          <td className="text-tertiary">{formatDate(i.updatedAt)}</td>
+                          <td>{canSkip && <Button size="sm" variant="ghost" onClick={() => skip(i.itemId)}>Pular</Button>}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </FormSection>
+          </>
         )}
       </div>
     </Modal>
