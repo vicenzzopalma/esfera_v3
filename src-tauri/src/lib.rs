@@ -28,6 +28,7 @@ mod spintax;
 mod tunnel_server;
 pub mod veritas_crm;
 pub mod konfiansa_history;
+pub mod live_cadence;
 pub mod retorno_negociador;
 pub mod atendimento_celular;
 mod write_queue;
