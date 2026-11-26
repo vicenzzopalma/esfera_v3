@@ -46,3 +46,12 @@ Ver a seção de resultado no fim deste arquivo.
 
 - Build com `npm run tauri build` e backup `.antes-item67` (ver resultado no fim).
 - Prova ao vivo só com o número de teste do dono (75988052539), com a Régua em simulação desligada e um aparelho escolhido.
+
+## Resultado (26/11/2026)
+
+- Commits: `63282c9` (escolha por posse e rodízio, envio com as travas do motor, testes, este relatório) e `717b0e9` (teste sintético do dono pela mesma escolha; aviso de compilação).
+- `cargo test --lib` (alvo `E:\cargo-target-item42`, `-j 1`): **534 ok, 0 falhas, 3 ignorados**, incluindo os 11 testes novos.
+- Esfera fechado antes do build (nenhum processo `esfera_v3`). Backup `D:\Novo\Esfera v3\src-tauri\target\release\esfera_v3.antes-item67.exe` (SHA-256 `5FC2B848...F595446B`, o exe de 26/11 08:42).
+- Build: `npm run tauri build` no worktree, alvo `D:\Novo\Esfera v3\src-tauri\target`, `CARGO_BUILD_JOBS=1`, LTO off, `CODEGEN_UNITS=16` (RAM baixa, igual ao Item 36).
+- Atalhos (`%LOCALAPPDATA%\esfera_v3` e `D:\Programs Files`) não foram trocados: seguem no exe do Item 36 (`C75DE4BD...150430A`), como já estavam antes do exe de 08:42.
+- **Build ok** em 9 min 15 s (saída 0). Exe novo: `D:\Novo\Esfera v3\src-tauri\target\release\esfera_v3.exe`, 25.344.000 bytes, 26/11/2026 16:39:29, SHA-256 `1860088236FBAE5D0469584DF0712F872E2355EE27F066D0C4C7E9FC0FB646E2`. Esfera não foi aberto.
