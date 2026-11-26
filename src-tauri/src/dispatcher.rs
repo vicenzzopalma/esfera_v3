@@ -3096,15 +3096,14 @@ pub async fn send_cadence_message(db: Arc<Database>, device: crate::db::Device, 
     // Freio por respostas, como em cada envio de campanha: pausado tira o aparelho da vez.
     let chips = db.get_chips(device.id);
     if chips.len() != 1 { return Err(espera("Cadastre exatamente um chip no aparelho para aplicar os limites de envio.".into())); }
-    let mut ritmo_reduzido = false;
-    match db.apply_reply_brake(&chips[0], &device) {
+    let ritmo_reduzido = match db.apply_reply_brake(&chips[0], &device) {
         Ok(status) if status.state == "pausado" => {
             mark_device_unavailable(&serial, 30);
             return Err(espera(status.reason));
         }
-        Ok(status) => ritmo_reduzido = status.state == "reduzido",
+        Ok(status) => status.state == "reduzido",
         Err(e) => return Err(espera(format!("freio por respostas não conferido: {}", e))),
-    }
+    };
     let gate = crate::network_manager::gate_for(&db, device.id);
     let network_guard = timeout(Duration::from_secs(MANUAL_GATE_WAIT_SECS), gate.lock()).await
         .map_err(|_| espera("A rede está ocupada com outros envios.".to_string()))?;

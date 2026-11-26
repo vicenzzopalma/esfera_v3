@@ -611,9 +611,18 @@ pub async fn synthetic_30d_message(db: std::sync::Arc<Database>) -> Result<(Stri
 pub async fn send_synthetic_30d(db: std::sync::Arc<Database>) -> Result<String, String> {
     let (texto, _) = synthetic_30d_message(db.clone()).await?;
     let cfg = db.live_cadence_config();
-    let Some((device, serial)) = pick_device(&db, &cfg) else {
+    let (db_pick, cfg_pick) = (db.clone(), cfg.clone());
+    let (choice, devices) = tokio::task::spawn_blocking(move || pick_device_for(&db_pick, &cfg_pick, TESTE_SINTETICO_FONE))
+        .await.map_err(|e| e.to_string())?;
+    let device_id = match choice {
+        DeviceChoice::Posse { device_id, .. } | DeviceChoice::Rodizio { device_id } => device_id,
+        DeviceChoice::Aguardar { seconds, .. } => return Err(format!("O celular da posse do número de teste volta em {} s.", seconds)),
+        DeviceChoice::Nenhum { motivo } => return Err(format!("Nenhum celular autorizado da régua pode enviar: {}", motivo)),
+    };
+    let Some(device) = devices.into_iter().find(|d| d.id == device_id) else {
         return Err("Nenhum celular autorizado da régua está online.".into());
     };
+    let serial = device_serial_of(&device);
     let campanha = db.ensure_live_cadence_campaign(cfg.company_id, "teste")?;
     crate::dispatcher::send_cadence_message(db.clone(), device, serial, TESTE_SINTETICO_FONE.to_string(), texto.clone(), campanha).await?;
     db.live_cadence_log("info", "teste_sintetico", "carta sintética de 30d enviada ao número de teste do dono (sem histórico no Konfiansa)");
