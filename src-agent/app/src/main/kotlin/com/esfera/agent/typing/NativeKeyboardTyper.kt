@@ -75,11 +75,36 @@ class NativeKeyboardTyper(
         service.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
 
+    /**
+     * Item 73: com TYPED FAIL o campo é esvaziado antes de devolver o controle, para nunca ficar
+     * rascunho parcial ou errado na conversa. O host não toca Enviar com FAIL (adb_manager.rs
+     * wait_agent_typing devolve Err e o envio para antes do botão).
+     */
     fun typeHuman(id: String, text: String, delays: List<Long>, clear: Boolean) {
+        val ok = try {
+            typeHumanInner(id, text, delays, clear)
+        } catch (t: Throwable) {
+            clearAfterFail(id) // a exceção segue para o FAIL do serviço de acessibilidade
+            throw t
+        }
+        if (!ok) clearAfterFail(id)
+    }
+
+    private fun clearAfterFail(id: String) {
+        try {
+            val target = service.findTypingTarget()
+            val cleared = target != null && service.setNodeTextAndMoveCursorToEnd(target, "")
+            Log.w(TAG, "TYPED $id LIMPO campo=${if (cleared) "vazio" else "nao_limpo"}")
+        } catch (t: Throwable) {
+            Log.w(TAG, "TYPED $id LIMPO campo=nao_limpo ${t.javaClass.simpleName}")
+        }
+    }
+
+    private fun typeHumanInner(id: String, text: String, delays: List<Long>, clear: Boolean): Boolean {
         val first = service.findTypingTarget()
         if (first == null) {
             Log.w(TAG, "TYPED $id FAIL via=teclado_nativo sem campo editavel na tela")
-            return
+            return false
         }
         val targetId = first.viewIdResourceName
         val targetPackage = first.packageName?.toString() ?: ""
@@ -113,7 +138,7 @@ class NativeKeyboardTyper(
         val kbInitial = ensureKeyboardVisible(targetId)
         if (kbInitial == null) {
             Log.w(TAG, "TYPED $id FAIL via=teclado_nativo teclado nativo nao abriu")
-            return
+            return false
         }
 
         val imePkg = service.currentDefaultImePackage() ?: "desconhecido"
@@ -156,7 +181,7 @@ class NativeKeyboardTyper(
             val fieldCheck = readFieldText(targetId)
             if (fieldCheck == null) {
                 Log.w(TAG, "TYPED $id FAIL via=teclado_nativo campo de texto mudou na tecla ${graphemeCount + 1}")
-                return
+                return false
             }
             val (targetNode, beforeActual) = fieldCheck
             graphemeCount++
@@ -167,7 +192,7 @@ class NativeKeyboardTyper(
                     service.pasteGraphemeFallback(targetNode, grapheme)
                 if (!inserted) {
                     Log.w(TAG, "TYPED $id FAIL via=teclado_nativo falha ao inserir emoji na tecla $graphemeCount")
-                    return
+                    return false
                 }
                 expected.setLength(0)
                 expected.append(desired)
@@ -186,7 +211,7 @@ class NativeKeyboardTyper(
                 val desired = expected.toString() + "\n"
                 if (!insertPointFallback(targetId, desired) || !awaitFieldEquals(targetId, desired)) {
                     Log.w(TAG, "TYPED $id FAIL via=teclado_nativo quebra de linha nao entrou no campo na tecla $graphemeCount")
-                    return
+                    return false
                 }
                 expected.append('\n')
                 shiftExpected = autoCapSupported
@@ -207,7 +232,7 @@ class NativeKeyboardTyper(
                 val desired = expected.toString() + grapheme
                 if (!insertPointFallback(targetId, desired)) {
                     Log.w(TAG, "TYPED $id FAIL via=teclado_nativo falha ao inserir grafema complexo $graphemeCount")
-                    return
+                    return false
                 }
                 expected.append(grapheme)
                 fallbackCount++
@@ -264,7 +289,7 @@ class NativeKeyboardTyper(
                     val desired = expected.toString() + graphemeStr
                     if (!insertPointFallback(targetId, desired)) {
                         Log.w(TAG, "TYPED $id FAIL via=teclado_nativo falha ao inserir acento na tecla $graphemeCount")
-                        return
+                        return false
                     }
                     expected.append(ch)
                     fallbackCount++
@@ -290,7 +315,7 @@ class NativeKeyboardTyper(
                 val desired = expected.toString() + graphemeStr
                 if (!insertPointFallback(targetId, desired)) {
                     Log.w(TAG, "TYPED $id FAIL via=teclado_nativo falha ao inserir simbolo na tecla $graphemeCount")
-                    return
+                    return false
                 }
                 expected.append(ch)
                 fallbackCount++
@@ -328,7 +353,7 @@ class NativeKeyboardTyper(
                 val desired = expected.toString() + graphemeStr
                 if (!insertPointFallback(targetId, desired)) {
                     Log.w(TAG, "TYPED $id FAIL via=teclado_nativo falha no fallback da tecla $graphemeCount")
-                    return
+                    return false
                 }
                 expected.append(ch)
                 fallbackCount++
@@ -353,6 +378,7 @@ class NativeKeyboardTyper(
             "TYPED $id OK via=teclado_nativo ime=$imePkg grafemas=$graphemeCount " +
                 "toques=$touchCount emojis=$emojiCount correcoes=$correctionCount fallbacks=$fallbackCount"
         )
+        return true
     }
 
     private data class AccentAttemptResult(val success: Boolean)
