@@ -7231,6 +7231,138 @@ impl AdbManager {
     }
 }
 
+// ---------- Rastreio de toque (`pointer_location`) enquanto o Esfera estiver aberto ----------
+// Regra do dono (25/11): Esfera aberto = rastreio ligado em todo aparelho conectado,
+// inclusive quem conecta ou reconecta depois; Esfera fechado = rastreio desligado (`0`).
+// Só `pointer_location`: o `show_touches` continua manual no modal de ajustes de tela.
+
+pub const TOUCH_TRACE_SETTING: &str = "pointer_location";
+const TOUCH_TRACE_FIRST_DELAY: Duration = Duration::from_secs(3);
+const TOUCH_TRACE_INTERVAL: Duration = Duration::from_secs(15);
+const TOUCH_TRACE_SHELL_TIMEOUT: Duration = Duration::from_secs(4);
+
+pub fn touch_trace_read_command() -> String { format!("settings get system {}", TOUCH_TRACE_SETTING) }
+pub fn touch_trace_put_command(on: bool) -> String {
+    format!("settings put system {} {}", TOUCH_TRACE_SETTING, if on { 1 } else { 0 })
+}
+/// Só `1` conta como ligado; `0`, `null`, vazio ou lixo pedem reativação.
+pub fn touch_trace_is_on(raw: &str) -> bool { raw.trim() == "1" }
+
+/// Aparelhos que esta sessão ligou ou confirmou ligados: chave estável → endereço atual.
+#[derive(Debug, Default)]
+pub struct TouchTraceSession {
+    managed: HashMap<String, String>,
+    stopped: bool,
+}
+
+impl TouchTraceSession {
+    /// Anota (ou atualiza o endereço de) um aparelho. Depois do fechamento não anota mais.
+    pub fn register(&mut self, key: &str, address: &str) -> bool {
+        if self.stopped { return false; }
+        self.managed.insert(key.to_string(), address.to_string());
+        true
+    }
+    pub fn is_stopped(&self) -> bool { self.stopped }
+    pub fn managed_count(&self) -> usize { self.managed.len() }
+    /// Fecha a sessão e devolve quem precisa voltar a `0`.
+    pub fn take_for_shutdown(&mut self) -> Vec<(String, String)> {
+        self.stopped = true;
+        self.managed.drain().collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchTraceAction { AlreadyOn, Enabled, SessionClosed }
+
+/// Uma leitura por rodada; o `put 1` só sai quando o aparelho não está em `1`.
+/// O lock nunca fica preso durante o shell, para o fechamento não esperar aparelho lento.
+pub fn ensure_touch_trace_on<F>(session: &std::sync::Mutex<TouchTraceSession>, key: &str, address: &str, mut run: F)
+    -> Result<TouchTraceAction, String>
+where F: FnMut(&str) -> Result<String, String> {
+    if session.lock().map(|s| s.is_stopped()).unwrap_or(true) { return Ok(TouchTraceAction::SessionClosed); }
+    let atual = run(&touch_trace_read_command())?;
+    let action = if touch_trace_is_on(&atual) {
+        TouchTraceAction::AlreadyOn
+    } else {
+        run(&touch_trace_put_command(true))?;
+        TouchTraceAction::Enabled
+    };
+    let anotado = session.lock().map(|mut s| s.register(key, address)).unwrap_or(false);
+    if !anotado {
+        // O Esfera fechou enquanto este aparelho era ligado: desfaz na hora.
+        if action == TouchTraceAction::Enabled { let _ = run(&touch_trace_put_command(false)); }
+        return Ok(TouchTraceAction::SessionClosed);
+    }
+    Ok(action)
+}
+
+/// Desliga em paralelo, esperando no máximo `budget` no total. Aparelho offline ou travado
+/// só conta como não confirmado. Retorna quantos confirmaram.
+pub fn disable_touch_trace_on<F>(targets: Vec<(String, String)>, budget: Duration, run: F) -> usize
+where F: Fn(&str, &str) -> Result<String, String> + Send + Sync + 'static {
+    if targets.is_empty() { return 0; }
+    let run = std::sync::Arc::new(run);
+    let deadline = Instant::now() + budget;
+    let (tx, rx) = mpsc::channel();
+    let total = targets.len();
+    for (_, address) in targets {
+        let (tx, run) = (tx.clone(), run.clone());
+        std::thread::spawn(move || {
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&address, &touch_trace_put_command(false)).is_ok()))
+                .unwrap_or(false);
+            let _ = tx.send(ok);
+        });
+    }
+    drop(tx);
+    let mut confirmados = 0;
+    for _ in 0..total {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(true) => confirmados += 1,
+            Ok(false) => {}
+            Err(_) => break,
+        }
+    }
+    confirmados
+}
+
+static TOUCH_TRACE_SESSION: std::sync::LazyLock<std::sync::Mutex<TouchTraceSession>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(TouchTraceSession::default()));
+
+impl AdbManager {
+    /// Vigia do rastreio: 3 s depois do boot e a cada 15 s, liga em todo aparelho online,
+    /// inclusive os que conectam ou reconectam (USB ou Wi-Fi) com o Esfera já aberto.
+    pub fn start_touch_trace(db: std::sync::Arc<crate::db::Database>) {
+        std::thread::spawn(move || {
+            std::thread::sleep(TOUCH_TRACE_FIRST_DELAY);
+            loop {
+                let mut vistos = std::collections::HashSet::new();
+                for dev in db.get_devices(0).into_iter().filter(|d| d.status == "online") {
+                    if !vistos.insert(dev.serial.clone()) { continue; }
+                    let address = dev.current_adb_address.clone().filter(|a| !a.trim().is_empty()).unwrap_or_else(|| dev.serial.clone());
+                    match ensure_touch_trace_on(&TOUCH_TRACE_SESSION, &dev.serial, &address,
+                        |c| Self::execute_shell_for(&address, c, TOUCH_TRACE_SHELL_TIMEOUT)) {
+                        Ok(TouchTraceAction::Enabled) => println!("[TOQUE] rastreio de toque ligado em {}", address),
+                        Ok(TouchTraceAction::AlreadyOn) => {}
+                        Ok(TouchTraceAction::SessionClosed) => return,
+                        Err(e) => println!("[TOQUE] {} sem rastreio nesta rodada: {}", address, e),
+                    }
+                }
+                std::thread::sleep(TOUCH_TRACE_INTERVAL);
+            }
+        });
+    }
+
+    /// Ao fechar o Esfera: desliga o rastreio (`0`) em todo aparelho gerenciado na sessão.
+    pub fn disable_touch_trace_all(budget: Duration) -> usize {
+        let targets = TOUCH_TRACE_SESSION.lock().map(|mut s| s.take_for_shutdown()).unwrap_or_default();
+        let total = targets.len();
+        if total == 0 { return 0; }
+        let confirmados = disable_touch_trace_on(targets, budget, |address, cmd| Self::execute_shell_for(address, cmd, Duration::from_secs(2)));
+        println!("[TOQUE] rastreio desligado ao fechar: {}/{} aparelhos.", confirmados, total);
+        confirmados
+    }
+}
+
 // ---------- Saúde em tempo real por aparelho: versão do agente e tela ligada ----------
 // Só memória: some ao fechar o Esfera e é refeita pelos vigias (agente a cada 60 s, tela a cada 45 s).
 
@@ -9436,5 +9568,156 @@ mod identity_by_id_transport_tests {
         assert_eq!(AdbManager::listed_address_for(&lista, ADDR, "192.168.1.63").as_deref(), Some(ADDR));
         assert_eq!(AdbManager::listed_address_for(&lista, "192.168.1.63:40123", "192.168.1.63").as_deref(), Some(ADDR));
         assert_eq!(AdbManager::listed_address_for(&lista, "5A323K71N", ""), None, "offline não conta");
+    }
+}
+
+#[cfg(test)]
+mod touch_trace_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// Aparelhos simulados: valor atual de `pointer_location` e os comandos recebidos.
+    #[derive(Default)]
+    struct Fake { valor: HashMap<String, String>, offline: std::collections::HashSet<String>, log: Vec<(String, String)> }
+
+    impl Fake {
+        fn with(devs: &[(&str, &str)]) -> Arc<Mutex<Fake>> {
+            let mut f = Fake::default();
+            for (a, v) in devs { f.valor.insert(a.to_string(), v.to_string()); }
+            Arc::new(Mutex::new(f))
+        }
+    }
+
+    fn run(f: &Arc<Mutex<Fake>>, address: &str, cmd: &str) -> Result<String, String> {
+        let mut f = f.lock().unwrap();
+        f.log.push((address.to_string(), cmd.to_string()));
+        if f.offline.contains(address) { return Err("offline".into()); }
+        if cmd == touch_trace_read_command() {
+            return Ok(format!("{}\n", f.valor.get(address).cloned().unwrap_or_else(|| "null".into())));
+        }
+        if let Some(v) = cmd.strip_prefix("settings put system pointer_location ") {
+            f.valor.insert(address.to_string(), v.to_string());
+            return Ok(String::new());
+        }
+        Err(format!("comando inesperado: {}", cmd))
+    }
+
+    fn rodada(s: &Mutex<TouchTraceSession>, f: &Arc<Mutex<Fake>>, devs: &[&str]) -> Vec<TouchTraceAction> {
+        devs.iter().map(|a| ensure_touch_trace_on(s, a, a, |c| run(f, a, c)).unwrap()).collect()
+    }
+
+    fn puts(f: &Arc<Mutex<Fake>>) -> usize { f.lock().unwrap().log.iter().filter(|(_, c)| c.contains(" put ")).count() }
+
+    #[test]
+    fn comandos_usam_so_pointer_location() {
+        assert_eq!(touch_trace_read_command(), "settings get system pointer_location");
+        assert_eq!(touch_trace_put_command(true), "settings put system pointer_location 1");
+        assert_eq!(touch_trace_put_command(false), "settings put system pointer_location 0");
+        assert!(touch_trace_is_on("1\n"));
+        for v in ["0", "null", "", "  ", "2"] { assert!(!touch_trace_is_on(v)); }
+    }
+
+    /// Ao abrir: estado real de 25/11 (65, 67 e 77 já em 1; 63 em null).
+    #[test]
+    fn ao_abrir_liga_em_todos_os_ja_conectados() {
+        let devs = ["192.168.1.65:5555", "192.168.1.67:5555", "192.168.1.77:5555", "192.168.1.63:5555"];
+        let f = Fake::with(&[(devs[0], "1"), (devs[1], "1"), (devs[2], "1"), (devs[3], "null")]);
+        let s = Mutex::new(TouchTraceSession::default());
+        let r = rodada(&s, &f, &devs);
+        assert_eq!(r, vec![TouchTraceAction::AlreadyOn, TouchTraceAction::AlreadyOn, TouchTraceAction::AlreadyOn, TouchTraceAction::Enabled]);
+        assert!(f.lock().unwrap().valor.values().all(|v| v == "1"));
+        assert_eq!(s.lock().unwrap().managed_count(), 4);
+        assert_eq!(puts(&f), 1, "só o 63 precisava de put");
+    }
+
+    #[test]
+    fn aparelho_que_conecta_depois_e_ligado_sem_reiniciar() {
+        let f = Fake::with(&[("a:5555", "1"), ("b:5555", "0")]);
+        let s = Mutex::new(TouchTraceSession::default());
+        rodada(&s, &f, &["a:5555"]);
+        // "b" conecta (ou reconecta por Wi-Fi) com o Esfera já aberto.
+        assert_eq!(rodada(&s, &f, &["a:5555", "b:5555"]), vec![TouchTraceAction::AlreadyOn, TouchTraceAction::Enabled]);
+        assert_eq!(f.lock().unwrap().valor["b:5555"], "1");
+        assert_eq!(s.lock().unwrap().managed_count(), 2);
+    }
+
+    #[test]
+    fn nao_repete_put_quando_ja_ligado_mas_religa_se_voltou_para_0_ou_null() {
+        let f = Fake::with(&[("a:5555", "null")]);
+        let s = Mutex::new(TouchTraceSession::default());
+        rodada(&s, &f, &["a:5555"]);
+        for _ in 0..5 { assert_eq!(rodada(&s, &f, &["a:5555"]), vec![TouchTraceAction::AlreadyOn]); }
+        assert_eq!(puts(&f), 1, "cinco rodadas com o aparelho em 1 não mandam put");
+        f.lock().unwrap().valor.insert("a:5555".into(), "0".into());
+        assert_eq!(rodada(&s, &f, &["a:5555"]), vec![TouchTraceAction::Enabled]);
+        f.lock().unwrap().valor.remove("a:5555");
+        assert_eq!(rodada(&s, &f, &["a:5555"]), vec![TouchTraceAction::Enabled]);
+        assert_eq!(puts(&f), 3);
+        assert_eq!(s.lock().unwrap().managed_count(), 1, "sem duplicar o aparelho");
+    }
+
+    #[test]
+    fn reconexao_por_outro_endereco_atualiza_sem_duplicar() {
+        let f = Fake::with(&[("usb123", "0"), ("192.168.1.65:5555", "1")]);
+        let s = Mutex::new(TouchTraceSession::default());
+        ensure_touch_trace_on(&s, "SERIAL", "usb123", |c| run(&f, "usb123", c)).unwrap();
+        ensure_touch_trace_on(&s, "SERIAL", "192.168.1.65:5555", |c| run(&f, "192.168.1.65:5555", c)).unwrap();
+        let alvos = s.lock().unwrap().take_for_shutdown();
+        assert_eq!(alvos, vec![("SERIAL".to_string(), "192.168.1.65:5555".to_string())]);
+    }
+
+    #[test]
+    fn ao_fechar_desliga_em_todos_os_gerenciados() {
+        let f = Fake::with(&[("a:5555", "1"), ("b:5555", "null"), ("c:5555", "0")]);
+        let s = Mutex::new(TouchTraceSession::default());
+        rodada(&s, &f, &["a:5555", "b:5555", "c:5555"]);
+        let alvos = s.lock().unwrap().take_for_shutdown();
+        let f2 = f.clone();
+        let ok = disable_touch_trace_on(alvos, Duration::from_secs(2), move |a, c| run(&f2, a, c));
+        assert_eq!(ok, 3);
+        assert!(f.lock().unwrap().valor.values().all(|v| v == "0"));
+        // Depois de fechar o vigia não liga mais nada.
+        assert_eq!(rodada(&s, &f, &["a:5555"]), vec![TouchTraceAction::SessionClosed]);
+        assert_eq!(f.lock().unwrap().valor["a:5555"], "0");
+    }
+
+    #[test]
+    fn fechamento_no_meio_da_ativacao_desfaz_na_hora() {
+        let f = Fake::with(&[("a:5555", "0")]);
+        let s = Mutex::new(TouchTraceSession::default());
+        let r = ensure_touch_trace_on(&s, "a:5555", "a:5555", |c| {
+            let out = run(&f, "a:5555", c);
+            if c.ends_with(" 1") { s.lock().unwrap().take_for_shutdown(); }
+            out
+        }).unwrap();
+        assert_eq!(r, TouchTraceAction::SessionClosed);
+        assert_eq!(f.lock().unwrap().valor["a:5555"], "0");
+    }
+
+    #[test]
+    fn aparelho_offline_ou_travado_no_fechamento_nao_trava_nem_da_panic() {
+        let f = Fake::with(&[("ok:5555", "1"), ("off:5555", "1")]);
+        f.lock().unwrap().offline.insert("off:5555".into());
+        let alvos = vec![
+            ("ok".to_string(), "ok:5555".to_string()),
+            ("off".to_string(), "off:5555".to_string()),
+            ("trava".to_string(), "trava:5555".to_string()),
+            ("panico".to_string(), "panico:5555".to_string()),
+        ];
+        let f2 = f.clone();
+        let inicio = Instant::now();
+        let ok = disable_touch_trace_on(alvos, Duration::from_millis(500), move |a, c| {
+            if a == "trava:5555" { std::thread::sleep(Duration::from_secs(5)); }
+            if a == "panico:5555" { panic!("aparelho sumiu"); }
+            run(&f2, a, c)
+        });
+        assert_eq!(ok, 1);
+        assert!(inicio.elapsed() < Duration::from_secs(2), "fechamento respeita o prazo");
+        assert_eq!(f.lock().unwrap().valor["ok:5555"], "0");
+    }
+
+    #[test]
+    fn fechar_sem_aparelhos_nao_faz_nada() {
+        assert_eq!(disable_touch_trace_on(vec![], Duration::from_millis(10), |_, _| Ok(String::new())), 0);
     }
 }
