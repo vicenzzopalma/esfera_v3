@@ -20,6 +20,15 @@ class EsferaOptOutNotificationListener : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
+        // O listener nunca pode derrubar o agente (Item 70: Android 8.1 caía a cada notificação).
+        try {
+            handlePosted(sbn)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Falha ao ler notificação: ${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
+    private fun handlePosted(sbn: StatusBarNotification) {
         if (sbn.packageName !in WHATSAPP_PACKAGES) return
         val notification = sbn.notification ?: return
         if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
@@ -36,6 +45,16 @@ class EsferaOptOutNotificationListener : NotificationListenerService() {
             val self = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
                 extras.getParcelable<android.app.Person>(Notification.EXTRA_MESSAGING_PERSON) else null
             val ownerNumber = ownerOf(self)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+                // getMessagesFromBundleArray é @hide no SDK 27: ler cada Bundle direto.
+                for (item in messages) {
+                    val bundle = item as? android.os.Bundle ?: continue
+                    if (bundle.getCharSequence(KEY_SENDER) == null) continue // sem remetente = envio próprio
+                    val text = bundle.getCharSequence(KEY_TEXT)?.toString()?.trim().orEmpty()
+                    recordIfOptOut(sbn.key, title, text, bundle.getLong(KEY_TIME), pkg, user, ownerNumber)
+                }
+                return
+            }
             for (message in Notification.MessagingStyle.Message.getMessagesFromBundleArray(messages)) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     val sender = message.senderPerson ?: continue // null indica envio próprio
@@ -125,6 +144,10 @@ class EsferaOptOutNotificationListener : NotificationListenerService() {
 
     companion object {
         private const val TAG = "EsferaOptOut"
+        // Chaves do Bundle de Notification.MessagingStyle.Message no SDK 27.
+        private const val KEY_TEXT = "text"
+        private const val KEY_TIME = "time"
+        private const val KEY_SENDER = "sender"
         private val WHATSAPP_PACKAGES = setOf("com.whatsapp", "com.whatsapp.w4b")
         private val MEDIA_PREFIXES = listOf("\uD83D\uDCF7", "\uD83C\uDFA4", "\uD83C\uDFA5", "\uD83D\uDCC4", "\uD83C\uDFB5")
         private val MEDIA_LABELS = setOf("Foto", "Áudio", "Vídeo", "Documento", "Figurinha", "Mensagem de voz")
