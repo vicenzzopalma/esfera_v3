@@ -1177,6 +1177,74 @@ fn base_with_name_placeholder(campaign: &crate::db::Campaign) -> String {
     crate::body_vars::resolve_spintax_keeping_markers(&full)
 }
 
+/// Partes da mensagem como a IA as recebe (parágrafos separados por linha em branco).
+fn message_parts(s: &str) -> Vec<String> {
+    s.split("\n\n").map(|p| p.trim()).filter(|p| !p.is_empty()).map(String::from).collect()
+}
+
+/// Item 72: só o corpo da campanha vai para a IA. A saudação e o fechamento (com o rodapé SAIR)
+/// são partes fixas: saem sempre do texto aprovado (com o spintax), nunca da IA. Devolve as
+/// posições do corpo numa mensagem de `total` partes; None se a contagem não fecha.
+fn ai_body_range(campaign: &crate::db::Campaign, total: usize) -> Option<std::ops::Range<usize>> {
+    let fixas_inicio = message_parts(&campaign.greeting).len();
+    let fixas_fim = message_parts(&campaign.closing).len();
+    (fixas_inicio + fixas_fim <= total).then(|| fixas_inicio..total - fixas_fim)
+}
+
+fn is_emoji(c: char) -> bool {
+    matches!(c as u32, 0x1F000..=0x1FAFF | 0x2300..=0x23FF | 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0xFE0F | 0x200D | 0x3030 | 0x303D | 0x3297 | 0x3299)
+}
+
+/// Trava de saída de cada parte do corpo reescrita pela IA: sem emoji novo, sem número novo e sem
+/// palavra proibida que não estava no texto aprovado (SAIR, robô, IA, valores, links). Falhou =
+/// a parte sai como no texto aprovado.
+fn ai_body_part_ok(aprovado: &str, novo: &str) -> bool {
+    let novo_t = novo.trim();
+    if novo_t.is_empty() || novo_t.chars().count() > aprovado.chars().count() * 2 + 40 {
+        return false;
+    }
+    if novo_t.chars().any(|c| (is_emoji(c) || c.is_ascii_digit()) && !aprovado.contains(c)) {
+        return false;
+    }
+    let palavras = |t: &str| -> std::collections::HashSet<String> {
+        t.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '$').filter(|w| !w.is_empty()).map(String::from).collect()
+    };
+    let (antes, depois) = (palavras(aprovado), palavras(novo_t));
+    let proibidas = ["sair", "robô", "robo", "ia", "bot", "taxa", "boleto", "pix", "r$", "http", "https", "www"];
+    if proibidas.iter().any(|p| depois.contains(*p) && !antes.contains(*p)) {
+        return false;
+    }
+    let (low, aprovado_low) = (novo_t.to_lowercase(), aprovado.to_lowercase());
+    !["wa.me", ".com", "://"].iter().any(|p| low.contains(p) && !aprovado_low.contains(p))
+}
+
+/// Remonta a versão da IA com as partes fixas do texto aprovado e o corpo que passou na trava.
+/// None se a versão não tem a mesma quantidade de partes (sai o texto aprovado inteiro).
+fn lock_fixed_parts(campaign: &crate::db::Campaign, ai_text: &str, contact_name: &str) -> Option<String> {
+    let aprovado = message_parts(&AiEngine::replace_contact_name(&base_with_name_placeholder(campaign), contact_name));
+    let da_ia = message_parts(ai_text);
+    if da_ia.len() != aprovado.len() {
+        return None;
+    }
+    let corpo = ai_body_range(campaign, aprovado.len())?;
+    let partes: Vec<String> = aprovado.into_iter().zip(da_ia).enumerate()
+        .map(|(i, (ok, ia))| if corpo.contains(&i) && ai_body_part_ok(&ok, &ia) { ia } else { ok })
+        .collect();
+    Some(partes.join("\n\n"))
+}
+
+/// O banco ainda precisa de versões? Só conta o corpo: as partes fixas não vão para a IA.
+fn pool_needs_more(campaign: &crate::db::Campaign, pool: Option<&VariantPool>) -> bool {
+    let Some(p) = pool else { return true; };
+    if p.parts.is_empty() {
+        return true;
+    }
+    match ai_body_range(campaign, p.parts.len()) {
+        Some(r) => p.parts[r].iter().any(|v| v.len() < AI_VARIANTS_PER_PART),
+        None => false,
+    }
+}
+
 /// Guarda a versão nova (se veio) e escolhe uma combinação ainda não usada nesta campanha.
 fn pool_store(pool: &mut VariantPool, parts: Vec<String>) {
     if pool.parts.is_empty() { pool.parts = vec![Vec::new(); parts.len()]; }
@@ -1295,9 +1363,7 @@ impl Drop for PoolWorkerGuard {
 
 fn schedule_ai_pool(db: Arc<Database>, campaign: crate::db::Campaign) {
     let key = (campaign.id, campaign_fingerprint(&campaign));
-    let needs_more = AI_VARIANT_POOLS.lock().map(|pools| pools.get(&key).map_or(true, |p|
-        p.parts.is_empty() || p.parts.iter().any(|v| v.len() < AI_VARIANTS_PER_PART)
-    )).unwrap_or(false);
+    let needs_more = AI_VARIANT_POOLS.lock().map(|pools| pool_needs_more(&campaign, pools.get(&key))).unwrap_or(false);
     if !needs_more { return; }
     let Ok(mut workers) = AI_POOL_WORKERS.lock() else { return; };
     if !workers.start(key) { return; }
@@ -1337,14 +1403,19 @@ fn schedule_ai_pool(db: Arc<Database>, campaign: crate::db::Campaign) {
         // Numero finito de tentativas mesmo se a IA sempre devolver texto repetido.
         for _ in 0..AI_VARIANTS_PER_PART {
             let needs_more = AI_POOL_WORKERS.lock().map(|workers| {
-                workers.is_current(key) && AI_VARIANT_POOLS.lock().map(|pools| pools.get(&key).map_or(true, |p|
-                    p.parts.is_empty() || p.parts.iter().any(|v| v.len() < AI_VARIANTS_PER_PART)
-                )).unwrap_or(false)
+                workers.is_current(key) && AI_VARIANT_POOLS.lock().map(|pools| pool_needs_more(&campaign, pools.get(&key))).unwrap_or(false)
             }).unwrap_or(false);
             if !needs_more { break; }
-            let base = base_with_name_placeholder(&campaign);
-            match timeout(Duration::from_secs(total_timeout_secs), AiEngine::rewrite_parts(&chain, &base)).await {
-                Ok(Ok(parts)) => {
+            // Só o corpo vai para a IA; saudação e fechamento (rodapé SAIR) ficam como no texto aprovado.
+            let base = message_parts(&base_with_name_placeholder(&campaign));
+            let Some(corpo) = ai_body_range(&campaign, base.len()).filter(|r| !r.is_empty()) else { break; };
+            match timeout(Duration::from_secs(total_timeout_secs), AiEngine::rewrite_parts(&chain, &base[corpo.clone()].join("\n\n"))).await {
+                Ok(Ok(novo)) => {
+                    if novo.len() != corpo.len() { break; }
+                    let mut parts = base.clone();
+                    for (i, texto) in corpo.zip(novo) {
+                        if ai_body_part_ok(&base[i], &texto) { parts[i] = texto; }
+                    }
                     let Ok(workers) = AI_POOL_WORKERS.lock() else { break; };
                     if !workers.is_current(key) { break; }
                     // Ainda sob a trava: uma versão antiga do texto nunca grava por cima da atual.
@@ -1638,6 +1709,10 @@ async fn build_message_with_wait(
 /// O banco da IA só vê o modelo: os valores de cada contato entram aqui, depois da IA.
 fn ai_variant_for_contact(campaign: &crate::db::Campaign, ai_text: &str, contact: &crate::db::Contact) -> Option<String> {
     use crate::body_vars::{classify_template_vars, find_unresolved_markers, render_contact_vars, VarOrigin};
+    // Partes fixas (saudação, fechamento, SAIR) sempre do texto aprovado, inclusive nas versões
+    // antigas guardadas no banco; corpo fora da trava também volta ao aprovado.
+    let locked = lock_fixed_parts(campaign, ai_text, &contact.contact_name)?;
+    let ai_text = locked.as_str();
     let columns: Vec<String> = contact.extra_fields.keys().cloned().collect();
     let base = base_with_name_placeholder(campaign);
     let kept_all = classify_template_vars(&base, true, &columns, false)
@@ -4270,7 +4345,7 @@ mod ai_wait_tests {
         });
         let built = build_message_with_wait(temp_db("espera"), campaign, contato("Maria"), None, Duration::from_secs(5)).await;
         enche.await.unwrap();
-        assert_eq!(built.text, "Olá Maria\n\nCorpo reescrito");
+        assert_eq!(built.text, "Oi Maria\n\nCorpo reescrito");
         assert!(!built.fallback);
     }
 
@@ -4290,7 +4365,7 @@ mod ai_wait_tests {
         db.save_ai_variants(campaign.id, campaign_fingerprint(&campaign), &["Olá {nome}".to_string(), "Corpo guardado".to_string()]).unwrap();
         sem_ia_real(&campaign);
         let built = build_message_with_wait(db, campaign, contato("Rui"), None, Duration::from_millis(400)).await;
-        assert_eq!(built.text, "Olá Rui\n\nCorpo guardado");
+        assert_eq!(built.text, "Oi Rui\n\nCorpo guardado");
         assert!(!built.fallback);
     }
 
@@ -4304,7 +4379,7 @@ mod ai_wait_tests {
         assert!(mantido.fallback);
         guarda_versao(key, &["Olá {nome}", "Corpo reescrito"]);
         let trocado = upgrade_fallback(&campaign, &contato("Lia"), mantido);
-        assert_eq!(trocado.text, "Olá Lia\n\nCorpo reescrito");
+        assert_eq!(trocado.text, "Oi Lia\n\nCorpo reescrito");
         assert!(!trocado.fallback);
         let da_ia = BuiltMessage { text: "Texto da IA".into(), fallback: false };
         assert_eq!(upgrade_fallback(&campaign, &contato("Lia"), da_ia).text, "Texto da IA");
@@ -5528,12 +5603,64 @@ mod finalize_contact_message_tests {
             assert!(!base.contains("10/12"));
         }
         let c = contato("Cliente Teste", &[("Data Convidada", "10/12")]);
-        let ia = "Olá Cliente Teste, confirmamos sua visita em [DATA CONVIDADA] ({DATA CONVIDADA}).";
-        assert_eq!(ai_variant_for_contact(&camp, ia, &c).as_deref(), Some("Olá Cliente Teste, confirmamos sua visita em 10/12 (10/12)."));
+        let ia = "Olá Cliente Teste,\n\nconfirmamos sua visita em [DATA CONVIDADA] ({DATA CONVIDADA}).\n\nCaso queira sair, digite SAIR.";
+        let r = ai_variant_for_contact(&camp, ia, &c).unwrap();
+        // Corpo da IA preenchido; saudação e rodapé SAIR do texto aprovado.
+        assert!(r.contains("\n\nconfirmamos sua visita em 10/12 (10/12).\n\n"), "{}", r);
+        assert!(r.ends_with("\n\nPara deixar de receber, responda SAIR."), "{}", r);
+        assert!(r.starts_with("Oi Cliente Teste,") || r.starts_with("Olá Cliente Teste,"), "{}", r);
         // A IA perdeu o marcador da planilha: volta para o texto original.
-        assert_eq!(ai_variant_for_contact(&camp, "Olá Cliente Teste, confirmamos sua visita.", &c), None);
+        assert_eq!(ai_variant_for_contact(&camp, "Olá Cliente Teste,\n\nconfirmamos sua visita.\n\nPara deixar de receber, responda SAIR.", &c), None);
         // A IA inventou marcador: também volta para o original.
-        assert_eq!(ai_variant_for_contact(&camp, "Olá, visita em [DATA CONVIDADA] para [EMPRESA] {DATA CONVIDADA}.", &c), None);
+        assert_eq!(ai_variant_for_contact(&camp, "Olá,\n\nvisita em [DATA CONVIDADA] para [EMPRESA] {DATA CONVIDADA}.\n\nPara deixar de receber, responda SAIR.", &c), None);
+        // Quantidade de partes diferente: texto aprovado inteiro.
+        assert_eq!(ai_variant_for_contact(&camp, "Olá Cliente Teste, confirmamos sua visita em [DATA CONVIDADA] ({DATA CONVIDADA}).", &c), None);
+    }
+
+    /// Item 72: campanha como a MARCELA 26/11. Rodapé SAIR e saudação nunca vêm da IA; corpo com
+    /// emoji novo, número, SAIR ou "robô" volta ao texto aprovado.
+    #[test]
+    fn ia_nunca_mexe_no_rodape_sair_e_trava_o_corpo() {
+        let mut camp = campanha("Oi {nome}, tudo bem?", "Temos uma condição especial disponível para você hoje!", false);
+        camp.closing = "Atenciosamente, Equipe REALESS. Para deixar de receber mensagens por este canal, responda SAIR.".into();
+        let c = contato("Cliente Teste", &[]);
+        let rodape = "\n\nAtenciosamente, Equipe REALESS. Para deixar de receber mensagens por este canal, responda SAIR.";
+        // Versão antiga guardada no banco, com rodapé reescrito e com erro de grafia.
+        let velha = "Bom dia Cliente Teste, tudo bem com você?\n\nTemos uma oportunidade especial para você hoje!\n\nAtenciosamente, Setor Financeiro. Caso queira parar de receber messagens por aqui, basta responder SAIR.";
+        assert_eq!(
+            ai_variant_for_contact(&camp, velha, &c).as_deref(),
+            Some(format!("Oi Cliente Teste, tudo bem?\n\nTemos uma oportunidade especial para você hoje!{}", rodape).as_str())
+        );
+        let aprovado = format!("Oi Cliente Teste, tudo bem?\n\nTemos uma condição especial disponível para você hoje!{}", rodape);
+        for corpo in [
+            "Temos uma condição especial disponível para você hoje! 🚀",
+            "Temos 2 condições especiais para você hoje!",
+            "Temos uma condição especial; para sair, responda SAIR.",
+            "Nosso robô tem uma condição especial para você.",
+            "Veja em https://exemplo.invalid a condição especial.",
+            "",
+        ] {
+            let ia = format!("Oi Cliente Teste, tudo bem?\n\n{}{}", corpo, rodape);
+            let r = ai_variant_for_contact(&camp, &ia, &c);
+            assert!(r.is_none() || r.as_deref() == Some(aprovado.as_str()), "{} -> {:?}", corpo, r);
+        }
+        assert!(ai_body_part_ok("Temos uma oferta 😊 hoje!", "Hoje temos uma oferta 😊!"));
+        assert!(!ai_body_part_ok("Temos uma oferta hoje!", "Temos uma oferta hoje! 🙌"));
+    }
+
+    #[test]
+    fn banco_so_pede_ia_para_o_corpo() {
+        let mut camp = campanha("Oi {nome}", "Corpo", false);
+        camp.closing = "Responda SAIR.".into();
+        assert_eq!(ai_body_range(&camp, 3), Some(1..2));
+        assert_eq!(ai_body_range(&camp, 1), None);
+        let mut pool = VariantPool::default();
+        assert!(pool_needs_more(&camp, Some(&pool)));
+        pool.parts = vec![vec!["Oi {nome}".into()], (0..AI_VARIANTS_PER_PART).map(|i| format!("Corpo {}", i)).collect(), vec!["Responda SAIR.".into()]];
+        // Saudação e rodapé com uma versão só não fazem a IA ser chamada de novo.
+        assert!(!pool_needs_more(&camp, Some(&pool)));
+        pool.parts[1].pop();
+        assert!(pool_needs_more(&camp, Some(&pool)));
     }
 
     #[tokio::test]
