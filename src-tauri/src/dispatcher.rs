@@ -3046,50 +3046,106 @@ pub async fn send_manual_message(db: Arc<Database>, device: crate::db::Device, s
     send_result
 }
 
-/// Envio da Régua Ao Vivo: mesma fila da rede, trava do aparelho, limites do chip e intervalo das
-/// campanhas, mas a carta sai numa bolha única com as quebras de linha preservadas (conta 1 no teto).
-/// A tentativa fica na campanha de sistema da régua (retornos e freio por resposta). Horário e
-/// descadastro (em qualquer empresa) são conferidos de novo com o aparelho travado.
+/// Prefixo dos erros da régua em que nada foi digitado e o item pode ir por outro aparelho depois
+/// (vez na rede, teto, descanso, limite do chip, freio, aparelho ocupado ou na espera).
+pub const CADENCE_WAIT_PREFIX: &str = "ESPERA:";
+
+/// Tira o aparelho da vez por `seconds`, na mesma lista de espera das campanhas.
+pub fn cadence_bench_device(serial: &str, seconds: u64) {
+    mark_device_unavailable(serial, seconds);
+}
+
+/// Situação de um aparelho online para a régua, com as mesmas regras do motor de campanha:
+/// (trava que não passa sozinha logo, segundos de espera). Sem tocar no aparelho.
+pub fn cadence_device_readiness(db: &Database, device: &crate::db::Device) -> (Option<String>, u64) {
+    let serial = device_serial(device);
+    if let Some(reason) = db.network_send_block_reason(device.id) {
+        return (Some(format!("rede pausada: {}", reason)), 0);
+    }
+    let chips = db.get_chips(device.id);
+    if chips.len() != 1 {
+        return (Some("precisa de exatamente um chip cadastrado".into()), 0);
+    }
+    let chip = &chips[0];
+    if chip_out_of_queue(chip) {
+        return (Some(chip_block_reason(chip)), 0);
+    }
+    let mut wait = DEVICE_UNAVAILABLE_UNTIL.lock().ok()
+        .and_then(|m| m.get(serial).map(|t| t.saturating_duration_since(Instant::now()).as_secs()))
+        .unwrap_or(0);
+    if let Ok(Some(rest)) = db.chip_brake_rest(chip.id) { wait = wait.max(rest.seconds); }
+    // Falha ao ler conta como espera curta (falha fechada, tenta na próxima rodada).
+    wait = wait.max(db.chip_cooldown_seconds(chip.id).unwrap_or(30));
+    wait = wait.max(db.chip_limit_wait_seconds(chip).unwrap_or(60));
+    (None, wait)
+}
+
+/// Envio de um aviso da régua pelo motor de envio das campanhas: mesma lista de espera de
+/// aparelhos, mesmo portão da rede por aparelho, teto atômico, freio por respostas, descanso e
+/// limite do chip, freio de falhas, contato temporário, digitação tecla a tecla e registro da
+/// tentativa (origem do envio = posse para o próximo aviso). Erro com `CADENCE_WAIT_PREFIX`:
+/// nada foi digitado.
 pub async fn send_cadence_message(db: Arc<Database>, device: crate::db::Device, serial: String, phone: String, message: String, campaign_id: i32) -> Result<(), String> {
+    let espera = |m: String| format!("{} {}", CADENCE_WAIT_PREFIX, m);
     let parts = AdbManager::single_bubble_part(&message);
     if parts.len() != 1 { return Err("Mensagem da régua vazia.".into()); }
-    if let Some(reason) = db.network_send_block_reason(device.id) { return Err(format!("Rede deste aparelho pausada: {}", reason)); }
+    if let Some(reason) = db.network_send_block_reason(device.id) { return Err(espera(format!("Rede deste aparelho pausada: {}", reason))); }
+    let (blocked, wait) = cadence_device_readiness(&db, &device);
+    if let Some(b) = blocked { return Err(espera(b)); }
+    if wait > 0 { return Err(espera(format!("aparelho volta em {} s", wait))); }
+    // Freio por respostas, como em cada envio de campanha: pausado tira o aparelho da vez.
+    let chips = db.get_chips(device.id);
+    if chips.len() != 1 { return Err(espera("Cadastre exatamente um chip no aparelho para aplicar os limites de envio.".into())); }
+    let mut ritmo_reduzido = false;
+    match db.apply_reply_brake(&chips[0], &device) {
+        Ok(status) if status.state == "pausado" => {
+            mark_device_unavailable(&serial, 30);
+            return Err(espera(status.reason));
+        }
+        Ok(status) => ritmo_reduzido = status.state == "reduzido",
+        Err(e) => return Err(espera(format!("freio por respostas não conferido: {}", e))),
+    }
     let gate = crate::network_manager::gate_for(&db, device.id);
     let network_guard = timeout(Duration::from_secs(MANUAL_GATE_WAIT_SECS), gate.lock()).await
-        .map_err(|_| "A rede está ocupada com outros envios.".to_string())?;
-    let wait = db.network_limit_wait_for(1)?;
-    if wait > 0 { return Err(format!("Teto da rede atingido. Próxima tentativa em até {} min.", wait.div_ceil(60))); }
+        .map_err(|_| espera("A rede está ocupada com outros envios.".to_string()))?;
+    let wait = db.network_limit_wait_for(1).map_err(|e| espera(e))?;
+    if wait > 0 { return Err(espera(format!("Teto da rede atingido. Próxima tentativa em até {} min.", wait.div_ceil(60)))); }
     let Some((network_guard, device_guard)) = lock_device_after_gate(network_guard, device.id) else {
-        return Err("Aparelho ocupado.".into());
+        mark_device_unavailable(&serial, DEVICE_BUSY_RETRY_SECS);
+        return Err(espera("Aparelho ocupado.".into()));
     };
-    let chips = db.get_chips(device.id);
-    if chips.len() != 1 { return Err("Cadastre exatamente um chip no aparelho para aplicar os limites de envio.".into()); }
-    let cooldown = db.chip_cooldown_seconds(chips[0].id)?;
-    if cooldown > 0 { return Err(format!("O chip deste aparelho está em descanso por mais {} s.", cooldown)); }
+    let cooldown = db.chip_cooldown_seconds(chips[0].id).map_err(|e| espera(e))?;
+    if cooldown > 0 { return Err(espera(format!("O chip deste aparelho está em descanso por mais {} s.", cooldown))); }
     // Intervalo da fila da rede (mesmo das campanhas e do envio manual).
     sleep(crate::network_manager::reserve_send_start()).await;
     spawn_blocking(move || {
         let _network_guard = network_guard;
         let _device_guard = device_guard;
-        AdbManager::ensure_dispatch_target(&serial).map_err(|e| format!("Aparelho indisponível: {}", e))?;
+        if let Err(e) = AdbManager::ensure_dispatch_target(&serial) {
+            mark_device_unavailable(&serial, 60);
+            return Err(espera(format!("Aparelho indisponível: {}", e)));
+        }
         let company = device.company_id;
         let check = || within_send_window()
             && import_opt_out_from_device(&db, &serial, company)
             && !db.is_opted_out_any_company(&phone);
         let probe = crate::network_manager::AdbRouteProbe;
         if !crate::network_manager::ensure_route_before_batch(&db, device.id, &serial, company, &probe) {
-            return Err("Envio bloqueado: rota de rede do aparelho pausada ou não verificada.".into());
+            mark_device_unavailable(&serial, 60);
+            return Err(espera("Envio bloqueado: rota de rede do aparelho pausada ou não verificada.".into()));
         }
         if !check() { return Err("Envio bloqueado: fora do horário, descadastro ou aparelho indisponível.".into()); }
         let chips = db.get_chips(device.id);
-        if chips.len() != 1 { return Err("Cadastre exatamente um chip no aparelho para aplicar os limites de envio.".into()); }
+        if chips.len() != 1 { return Err(espera("Cadastre exatamente um chip no aparelho para aplicar os limites de envio.".into())); }
         let chip = &chips[0];
+        let limit_wait = db.chip_limit_wait_seconds(chip).map_err(|e| espera(e))?;
+        if limit_wait > 0 { return Err(espera(format!("limite do chip: volta em {} s", limit_wait))); }
         // Teto da rede atômico, como nas campanhas: a bolha única conta 1.
         let attempt = {
             let _cap = crate::network_manager::network_cap_guard();
-            let wait = db.network_limit_wait_for(1)?;
-            if wait > 0 { return Err(format!("Teto da rede atingido. Próxima tentativa em até {} min.", wait.div_ceil(60))); }
-            let attempt = db.reserve_chip_attempt(chip, company, campaign_id, &phone, false)?;
+            let wait = db.network_limit_wait_for(1).map_err(|e| espera(e))?;
+            if wait > 0 { return Err(espera(format!("Teto da rede atingido. Próxima tentativa em até {} min.", wait.div_ceil(60)))); }
+            let attempt = db.reserve_chip_attempt(chip, company, campaign_id, &phone, false).map_err(|e| espera(e))?;
             if let Err(e) = db.reserve_network_extra(attempt, 1) {
                 let _ = db.finish_chip_attempt(attempt, false);
                 return Err(format!("Falha ao registrar a tentativa na rede: {}", e));
@@ -3097,12 +3153,16 @@ pub async fn send_cadence_message(db: Arc<Database>, device: crate::db::Device, 
             attempt
         };
         prepare_temp_contact_for_send(&serial, &phone);
+        let _ = AdbManager::ensure_native_keyboard_restored(&serial);
         let result = AdbManager::send_whatsapp_parts(&serial, &phone, &parts, None, &check);
         record_send_source(&db, attempt, &serial);
         if let Err(ref e) = result {
             if e.starts_with("CONTA_RESTRITA:") {
                 let _ = db.set_chip_restriction(chip.id, "banido", "9999-12-31 23:59:59");
             }
+        }
+        if ritmo_reduzido {
+            let _ = db.extend_chip_cooldown(chip.id, 120);
         }
         if let Err(e) = db.finish_chip_attempt(attempt, result.is_ok()) {
             return Err(format!("INCERTO: a mensagem pode ter saído, mas a tentativa não foi registrada: {}", e));
