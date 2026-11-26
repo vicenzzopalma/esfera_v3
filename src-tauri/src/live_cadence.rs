@@ -611,9 +611,18 @@ pub async fn synthetic_30d_message(db: std::sync::Arc<Database>) -> Result<(Stri
 pub async fn send_synthetic_30d(db: std::sync::Arc<Database>) -> Result<String, String> {
     let (texto, _) = synthetic_30d_message(db.clone()).await?;
     let cfg = db.live_cadence_config();
-    let Some((device, serial)) = pick_device(&db, &cfg) else {
+    let (db_pick, cfg_pick) = (db.clone(), cfg.clone());
+    let (choice, devices) = tokio::task::spawn_blocking(move || pick_device_for(&db_pick, &cfg_pick, TESTE_SINTETICO_FONE))
+        .await.map_err(|e| e.to_string())?;
+    let device_id = match choice {
+        DeviceChoice::Posse { device_id, .. } | DeviceChoice::Rodizio { device_id } => device_id,
+        DeviceChoice::Aguardar { seconds, .. } => return Err(format!("O celular da posse do número de teste volta em {} s.", seconds)),
+        DeviceChoice::Nenhum { motivo } => return Err(format!("Nenhum celular autorizado da régua pode enviar: {}", motivo)),
+    };
+    let Some(device) = devices.into_iter().find(|d| d.id == device_id) else {
         return Err("Nenhum celular autorizado da régua está online.".into());
     };
+    let serial = device_serial_of(&device);
     let campanha = db.ensure_live_cadence_campaign(cfg.company_id, "teste")?;
     crate::dispatcher::send_cadence_message(db.clone(), device, serial, TESTE_SINTETICO_FONE.to_string(), texto.clone(), campanha).await?;
     db.live_cadence_log("info", "teste_sintetico", "carta sintética de 30d enviada ao número de teste do dono (sem histórico no Konfiansa)");
@@ -1109,12 +1118,28 @@ pub async fn send_approved_items(db: Arc<Database>) -> Result<usize, String> {
             db.live_cadence_log("info", "revalidacao", &format!("processo {}: {}", item.processo, motivo));
             continue;
         }
-        let Some((device, serial)) = pick_device(&db, &cfg) else {
-            db.live_cadence_log("aviso", "sem_aparelho", "nenhum celular autorizado online");
-            break;
+        let db_pick = db.clone();
+        let (cfg_pick, phone_pick) = (cfg.clone(), item.phone.clone());
+        let (choice, devices) = tokio::task::spawn_blocking(move || pick_device_for(&db_pick, &cfg_pick, &phone_pick))
+            .await.map_err(|e| e.to_string())?;
+        let (device_id, como) = match choice {
+            DeviceChoice::Posse { device_id, motivo } => (device_id, format!("posse ({})", motivo)),
+            DeviceChoice::Rodizio { device_id } => (device_id, "rodízio".to_string()),
+            DeviceChoice::Aguardar { device_id, seconds } => {
+                db.live_cadence_log("info", "aguarda_posse", &format!("processo {}: aparelho #{} da posse volta em {} s", item.processo, device_id, seconds));
+                continue;
+            }
+            DeviceChoice::Nenhum { motivo } => {
+                db.live_cadence_log("aviso", "sem_aparelho", &motivo);
+                break;
+            }
         };
+        let Some(device) = devices.into_iter().find(|d| d.id == device_id) else { continue };
+        let serial = device_serial_of(&device);
+        if let Ok(mut g) = LAST_CADENCE_DEVICE.lock() { *g = Some(device.id); }
+        db.live_cadence_log("info", "aparelho", &format!("processo {}: {} por {}", item.processo, device.name, como));
         let campanha = db.ensure_live_cadence_campaign(cfg.company_id, &item.stage)?;
-        let res = crate::dispatcher::send_cadence_message(db.clone(), device.clone(), serial, item.phone.clone(), item.message.clone(), campanha).await;
+        let res = crate::dispatcher::send_cadence_message(db.clone(), device.clone(), serial.clone(), item.phone.clone(), item.message.clone(), campanha).await;
         match res {
             Ok(()) => {
                 db.live_cadence_mark_sent(item.item_id, campanha)?;
@@ -1142,6 +1167,12 @@ pub async fn send_approved_items(db: Arc<Database>) -> Result<usize, String> {
                 let _ = db.live_cadence_set_status(item.item_id, &["approved"], "incerto", &e);
                 db.live_cadence_log("erro", "envio_incerto", &format!("processo {}", item.processo));
             }
+            // Nada foi digitado (vez na rede, teto, descanso, limite, freio, aparelho ocupado): o item
+            // continua aprovado e só este aparelho sai da vez; o próximo item vai por outro.
+            Err(e) if e.starts_with(crate::dispatcher::CADENCE_WAIT_PREFIX) => {
+                crate::dispatcher::cadence_bench_device(&serial, 120);
+                db.live_cadence_log("info", "aparelho_espera", &format!("processo {}: {} {}", item.processo, device.name, e));
+            }
             Err(e) => {
                 let _ = db.live_cadence_set_status(item.item_id, &["approved"], "failed", &e);
                 db.live_cadence_log("aviso", "envio_falhou", &format!("processo {}: {}", item.processo, e));
@@ -1151,15 +1182,153 @@ pub async fn send_approved_items(db: Arc<Database>) -> Result<usize, String> {
     Ok(enviados)
 }
 
-/// Primeiro celular autorizado e online (serial atual para o ADB).
-fn pick_device(db: &Database, cfg: &LiveCadenceConfig) -> Option<(crate::db::Device, String)> {
-    db.get_devices(cfg.company_id).into_iter()
-        .filter(|d| d.status == "online")
-        .find(|d| cfg.device_ids.iter().any(|id| d.esfera_device_id.as_deref() == Some(id.as_str()) || d.serial == *id))
-        .map(|d| {
-            let serial = d.current_adb_address.clone().filter(|a| !a.trim().is_empty()).unwrap_or_else(|| d.serial.clone());
-            (d, serial)
-        })
+// ------------------------------------------------------------------
+// Item 67: escolha do aparelho com hierarquia de posse e rodízio
+// ------------------------------------------------------------------
+
+/// Espera máxima pelo aparelho que tem a posse do devedor (descanso curto do chip, vez na rede):
+/// passando disso, o aviso vai pelo rodízio (o 30d tem prazo de 48 h).
+pub const POSSE_ESPERA_MAX_SEGUNDOS: u64 = 600;
+/// Janela em que uma resposta recebida num aparelho de negociador conta como conversa humana recente.
+pub const NEGOCIADOR_CONVERSA_DIAS: u32 = 7;
+
+/// Quem tem a posse do devedor no Esfera (dados locais, por telefone).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DebtorPosse {
+    /// Aparelho que recebeu a última resposta do devedor (`ESF_ReplyInbound`): conversa já aberta.
+    pub conversation_device: Option<i32>,
+    /// Aparelho do último envio confirmado ao devedor (`ESF_ChipAttempt`, `Outcome='enviado'`).
+    pub last_send_device: Option<i32>,
+}
+
+/// Situação de um celular escolhido na tela da Régua na hora do envio.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CadenceDeviceCandidate {
+    /// `ESF_Device.rowid`.
+    pub device_id: i32,
+    pub device_number: i32,
+    pub name: String,
+    pub online: bool,
+    /// Trava que não passa sozinha logo (sem chip, chip banido ou restrito, rede pausada).
+    pub blocked: Option<String>,
+    /// Segundos até caber de novo (descanso do chip, limite por hora/dia, freio, aparelho na espera).
+    pub wait_seconds: u64,
+    /// Negociador com sessão aprovada ou ativa no aparelho (`ESF_DevicePermissionRequest`).
+    pub in_use_by_negotiator: bool,
+    /// Aparelho vinculado a um colaborador (`ESF_DeviceAssignment`): é do negociador.
+    pub negotiator_owned: bool,
+    /// Aparelho do negociador recebeu resposta de devedor nos últimos `NEGOCIADOR_CONVERSA_DIAS`.
+    pub negotiator_recent_human: bool,
+    /// Avisos da régua já tentados hoje por este aparelho (para o rodízio justo).
+    pub load_today: i64,
+}
+
+impl CadenceDeviceCandidate {
+    /// Proibido pela hierarquia: negociador usando agora, ou aparelho de negociador com conversa humana recente.
+    pub fn forbidden(&self) -> Option<&'static str> {
+        if self.in_use_by_negotiator { return Some("em uso por negociador"); }
+        if self.negotiator_owned && self.negotiator_recent_human { return Some("aparelho de negociador com conversa recente"); }
+        None
+    }
+    fn ready(&self) -> bool {
+        self.online && self.blocked.is_none() && self.wait_seconds == 0 && self.forbidden().is_none()
+    }
+}
+
+/// Resultado da escolha.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeviceChoice {
+    /// Aparelho que já tem a posse da conversa ou do devedor.
+    Posse { device_id: i32, motivo: &'static str },
+    /// Rodízio entre os escolhidos prontos.
+    Rodizio { device_id: i32 },
+    /// O aparelho da posse volta em pouco tempo: o item espera a próxima rodada.
+    Aguardar { device_id: i32, seconds: u64 },
+    /// Nenhum escolhido pode enviar agora.
+    Nenhum { motivo: String },
+}
+
+/// Ordem de escolha (só entre os celulares escolhidos na tela, já filtrados em `cands`):
+/// (a) o aparelho da posse (conversa primeiro, depois o último envio), se online e permitido;
+///     com espera curta, aguarda; travado ou espera longa, segue para o rodízio;
+/// (b) rodízio justo entre os prontos: menos avisos hoje e, no empate, o seguinte ao último usado;
+/// (c) aparelho em uso por negociador (ou dele com conversa recente) nunca é usado.
+pub fn choose_cadence_device(cands: &[CadenceDeviceCandidate], posse: &DebtorPosse, last_used: Option<i32>) -> DeviceChoice {
+    let by_id = |id: i32| cands.iter().find(|c| c.device_id == id);
+    let mut posse_ids: Vec<(i32, &'static str)> = Vec::new();
+    if let Some(id) = posse.conversation_device { posse_ids.push((id, "conversa com o devedor")); }
+    if let Some(id) = posse.last_send_device {
+        if !posse_ids.iter().any(|(p, _)| *p == id) { posse_ids.push((id, "último envio ao devedor")); }
+    }
+    for (id, motivo) in posse_ids {
+        let Some(c) = by_id(id) else { continue };
+        if !c.online || c.blocked.is_some() || c.forbidden().is_some() { continue; }
+        if c.wait_seconds == 0 { return DeviceChoice::Posse { device_id: id, motivo }; }
+        if c.wait_seconds <= POSSE_ESPERA_MAX_SEGUNDOS { return DeviceChoice::Aguardar { device_id: id, seconds: c.wait_seconds }; }
+    }
+    let mut prontos: Vec<&CadenceDeviceCandidate> = cands.iter().filter(|c| c.ready()).collect();
+    if prontos.is_empty() {
+        let motivo = if cands.is_empty() {
+            "nenhum celular escolhido na régua".to_string()
+        } else {
+            cands.iter().map(|c| {
+                let porque = if !c.online { "offline".to_string() }
+                    else if let Some(f) = c.forbidden() { f.to_string() }
+                    else if let Some(b) = &c.blocked { b.clone() }
+                    else { format!("espera {} s", c.wait_seconds) };
+                format!("{}: {}", c.name, porque)
+            }).collect::<Vec<_>>().join("; ")
+        };
+        return DeviceChoice::Nenhum { motivo };
+    }
+    // Empate de carga: começa no primeiro id depois do último usado, em ciclo.
+    let after_last = |id: i32| -> (bool, i32) { match last_used { Some(l) => (id <= l, id), None => (false, id) } };
+    prontos.sort_by_key(|c| (c.load_today, after_last(c.device_id)));
+    DeviceChoice::Rodizio { device_id: prontos[0].device_id }
+}
+
+/// Celular escolhido na tela da Régua (chave salva: `esferaDeviceId` ou serial).
+fn device_selected(cfg: &LiveCadenceConfig, d: &crate::db::Device) -> bool {
+    cfg.device_ids.iter().any(|id| d.esfera_device_id.as_deref() == Some(id.as_str()) || d.serial == *id)
+}
+
+/// Último aparelho usado pela régua (desempate do rodízio).
+static LAST_CADENCE_DEVICE: std::sync::Mutex<Option<i32>> = std::sync::Mutex::new(None);
+
+/// Candidatos (só os escolhidos na tela) com posse, travas e carga.
+pub fn cadence_candidates(db: &Database, cfg: &LiveCadenceConfig) -> (Vec<CadenceDeviceCandidate>, Vec<crate::db::Device>) {
+    let devices: Vec<crate::db::Device> = db.get_devices(cfg.company_id).into_iter().filter(|d| device_selected(cfg, d)).collect();
+    let negociador = db.cadence_negotiator_devices(cfg.company_id);
+    let cands = devices.iter().map(|d| {
+        let (in_use, owned) = negociador.get(&d.id).copied().unwrap_or((false, false));
+        let online = d.status == "online";
+        let (blocked, wait_seconds) = if online { crate::dispatcher::cadence_device_readiness(db, d) } else { (None, 0) };
+        CadenceDeviceCandidate {
+            device_id: d.id,
+            device_number: d.device_number,
+            name: d.name.clone(),
+            online,
+            blocked,
+            wait_seconds,
+            in_use_by_negotiator: in_use,
+            negotiator_owned: owned,
+            negotiator_recent_human: owned && db.cadence_device_recent_reply(d.id, NEGOCIADOR_CONVERSA_DIAS),
+            load_today: db.cadence_load_today(d.id),
+        }
+    }).collect();
+    (cands, devices)
+}
+
+/// Escolhe o aparelho do item pela hierarquia de posse e pelo rodízio.
+fn pick_device_for(db: &Database, cfg: &LiveCadenceConfig, phone: &str) -> (DeviceChoice, Vec<crate::db::Device>) {
+    let (cands, devices) = cadence_candidates(db, cfg);
+    let posse = db.cadence_debtor_posse(phone);
+    let last = LAST_CADENCE_DEVICE.lock().ok().and_then(|g| *g);
+    (choose_cadence_device(&cands, &posse, last), devices)
+}
+
+fn device_serial_of(d: &crate::db::Device) -> String {
+    d.current_adb_address.clone().filter(|a| !a.trim().is_empty()).unwrap_or_else(|| d.serial.clone())
 }
 
 /// Intervalo do agendador.
@@ -1813,3 +1982,167 @@ mod ia_variacao_tests {
     }
 }
 
+
+#[cfg(test)]
+mod posse_rodizio_tests {
+    //! Item 67: escolha do aparelho da régua (posse, rodízio, offline, negociador).
+    use super::*;
+
+    fn cel(id: i32) -> CadenceDeviceCandidate {
+        CadenceDeviceCandidate {
+            device_id: id, device_number: id, name: format!("Celular {}", id), online: true, blocked: None, wait_seconds: 0,
+            in_use_by_negotiator: false, negotiator_owned: false, negotiator_recent_human: false, load_today: 0,
+        }
+    }
+
+    fn quatro() -> Vec<CadenceDeviceCandidate> {
+        vec![cel(4), cel(7), cel(10), cel(22)]
+    }
+
+    fn escolhido(c: &DeviceChoice) -> i32 {
+        match c {
+            DeviceChoice::Posse { device_id, .. } | DeviceChoice::Rodizio { device_id } | DeviceChoice::Aguardar { device_id, .. } => *device_id,
+            DeviceChoice::Nenhum { motivo } => panic!("nenhum aparelho: {}", motivo),
+        }
+    }
+
+    #[test]
+    fn regua_posse_conversa_vence_ultimo_envio_e_rodizio() {
+        let cands = quatro();
+        let posse = DebtorPosse { conversation_device: Some(10), last_send_device: Some(7) };
+        assert_eq!(choose_cadence_device(&cands, &posse, Some(4)), DeviceChoice::Posse { device_id: 10, motivo: "conversa com o devedor" });
+        let so_envio = DebtorPosse { conversation_device: None, last_send_device: Some(7) };
+        assert_eq!(choose_cadence_device(&cands, &so_envio, None), DeviceChoice::Posse { device_id: 7, motivo: "último envio ao devedor" });
+        // A posse vence mesmo com carga maior que os outros.
+        let mut carregado = quatro();
+        carregado[1].load_today = 50;
+        assert_eq!(escolhido(&choose_cadence_device(&carregado, &so_envio, None)), 7);
+    }
+
+    #[test]
+    fn regua_posse_fora_da_selecao_ou_offline_cai_no_rodizio() {
+        // Aparelho 99 tem a posse mas não foi escolhido na tela (não está em `cands`).
+        let posse = DebtorPosse { conversation_device: Some(99), last_send_device: None };
+        assert!(matches!(choose_cadence_device(&quatro(), &posse, None), DeviceChoice::Rodizio { .. }));
+        // Posse offline: rodízio entre os online, nunca o offline.
+        let mut cands = quatro();
+        cands[2].online = false;
+        let posse = DebtorPosse { conversation_device: Some(10), last_send_device: None };
+        for last in [None, Some(4), Some(7), Some(22)] {
+            assert_ne!(escolhido(&choose_cadence_device(&cands, &posse, last)), 10);
+        }
+        // Conversa offline, mas o aparelho do último envio está online: vai pelo do último envio.
+        let posse = DebtorPosse { conversation_device: Some(10), last_send_device: Some(22) };
+        assert_eq!(choose_cadence_device(&cands, &posse, None), DeviceChoice::Posse { device_id: 22, motivo: "último envio ao devedor" });
+    }
+
+    #[test]
+    fn regua_posse_com_espera_curta_aguarda_e_longa_ou_travada_segue_rodizio() {
+        let posse = DebtorPosse { conversation_device: Some(7), last_send_device: None };
+        let mut cands = quatro();
+        cands[1].wait_seconds = 240;
+        assert_eq!(choose_cadence_device(&cands, &posse, None), DeviceChoice::Aguardar { device_id: 7, seconds: 240 });
+        cands[1].wait_seconds = POSSE_ESPERA_MAX_SEGUNDOS + 1;
+        assert!(matches!(choose_cadence_device(&cands, &posse, None), DeviceChoice::Rodizio { device_id } if device_id != 7));
+        cands[1].wait_seconds = 0;
+        cands[1].blocked = Some("chip banido no cadastro".into());
+        assert!(matches!(choose_cadence_device(&cands, &posse, None), DeviceChoice::Rodizio { device_id } if device_id != 7));
+    }
+
+    #[test]
+    fn regua_rodizio_justo_entre_4_aparelhos() {
+        // 12 avisos sem posse: cada um dos 4 recebe 3, revezando em ordem.
+        let mut cands = quatro();
+        let mut last = None;
+        let mut ordem = Vec::new();
+        for _ in 0..12 {
+            let id = match choose_cadence_device(&cands, &DebtorPosse::default(), last) {
+                DeviceChoice::Rodizio { device_id } => device_id,
+                outro => panic!("esperava rodízio: {:?}", outro),
+            };
+            cands.iter_mut().find(|c| c.device_id == id).unwrap().load_today += 1;
+            last = Some(id);
+            ordem.push(id);
+        }
+        assert_eq!(&ordem[..4], &[4, 7, 10, 22]);
+        for id in [4, 7, 10, 22] {
+            assert_eq!(ordem.iter().filter(|&&x| x == id).count(), 3, "aparelho {} fora do justo: {:?}", id, ordem);
+        }
+        // Quem já mandou mais hoje (ex.: depois de reiniciar o app) fica para depois.
+        let mut cands = quatro();
+        cands[0].load_today = 5;
+        cands[1].load_today = 2;
+        cands[2].load_today = 2;
+        cands[3].load_today = 9;
+        assert_eq!(choose_cadence_device(&cands, &DebtorPosse::default(), None), DeviceChoice::Rodizio { device_id: 7 });
+        assert_eq!(choose_cadence_device(&cands, &DebtorPosse::default(), Some(7)), DeviceChoice::Rodizio { device_id: 10 });
+    }
+
+    #[test]
+    fn regua_rodizio_respeita_limite_e_antiban_de_cada_um() {
+        let mut cands = quatro();
+        cands[0].wait_seconds = 3600; // limite do chip
+        cands[1].blocked = Some("rede pausada: vazamento".into());
+        cands[2].wait_seconds = 200; // descanso do chip
+        assert_eq!(choose_cadence_device(&cands, &DebtorPosse::default(), None), DeviceChoice::Rodizio { device_id: 22 });
+        cands[3].online = false;
+        match choose_cadence_device(&cands, &DebtorPosse::default(), None) {
+            DeviceChoice::Nenhum { motivo } => {
+                assert!(motivo.contains("Celular 22: offline") && motivo.contains("rede pausada") && motivo.contains("espera 200 s"), "{}", motivo);
+            }
+            outro => panic!("esperava nenhum: {:?}", outro),
+        }
+        assert!(matches!(choose_cadence_device(&[], &DebtorPosse::default(), None), DeviceChoice::Nenhum { .. }));
+    }
+
+    #[test]
+    fn regua_aparelho_de_negociador_nunca_e_usado() {
+        // Negociador usando o aparelho agora: fora, mesmo com a posse do devedor.
+        let mut cands = quatro();
+        cands[0].in_use_by_negotiator = true;
+        let posse = DebtorPosse { conversation_device: Some(4), last_send_device: Some(4) };
+        for last in [None, Some(4), Some(7), Some(10), Some(22)] {
+            assert_ne!(escolhido(&choose_cadence_device(&cands, &posse, last)), 4);
+        }
+        // Aparelho do negociador com conversa humana recente: fora.
+        let mut cands = quatro();
+        cands[1].negotiator_owned = true;
+        cands[1].negotiator_recent_human = true;
+        let posse = DebtorPosse { conversation_device: Some(7), last_send_device: None };
+        for last in [None, Some(4), Some(10), Some(22)] {
+            assert_ne!(escolhido(&choose_cadence_device(&cands, &posse, last)), 7);
+        }
+        // Aparelho vinculado sem conversa recente e escolhido na tela: pode entrar no rodízio.
+        let mut cands = vec![cel(7)];
+        cands[0].negotiator_owned = true;
+        assert_eq!(choose_cadence_device(&cands, &DebtorPosse::default(), None), DeviceChoice::Rodizio { device_id: 7 });
+        // Só aparelhos proibidos: nenhum, com o motivo.
+        cands[0].in_use_by_negotiator = true;
+        assert!(matches!(choose_cadence_device(&cands, &DebtorPosse::default(), None), DeviceChoice::Nenhum { motivo } if motivo.contains("em uso por negociador")));
+    }
+
+    #[test]
+    fn regua_supressao_bloqueia_antes_de_qualquer_aparelho() {
+        // Conversa ativa ou opt-out na VPS (rota /internal/esfera/supressoes): a decisão sai
+        // bloqueada e nunca chega à escolha do aparelho, mesmo com aparelho da posse pronto.
+        const CNPJ: &str = "12345678000190";
+        let hoje = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let c = KonfiansaProcessCandidate {
+            processo: 77, devedor: 77, situacao: 48, empresa: "EMPRESA TESTE LTDA".into(), cnpj: CNPJ.into(),
+            titulos: vec![KonfiansaTitle { titulo: "T77".into(), especie: "DP".into(), vencimento: NaiveDate::from_ymd_opt(2026, 10, 1).unwrap(), pago: false, quitado_em_outro: false }],
+            cobrancas: vec![], telefones: vec!["75988052539".into()],
+        };
+        let mut vps: HashMap<String, VpsSuppressionResult> = HashMap::new();
+        let mut r = VpsSuppressionResult::default();
+        r.cnpj_suprimido = true;
+        r.motivos_cnpj = vec!["conversa_ativa".into()];
+        vps.insert(CNPJ.into(), r);
+        let d = evaluate_candidates(&[c.clone()], hoje, &vps, &HashSet::new(), &HashSet::new(), &HashMap::new()).remove(0);
+        assert_eq!(d.blocked.as_deref(), Some("conversa_ativa"));
+        let mut r = VpsSuppressionResult::default();
+        r.telefones.insert("5575988052539".into(), VpsPhoneFlags { optout: true, ..Default::default() });
+        vps.insert(CNPJ.into(), r);
+        let d = evaluate_candidates(&[c], hoje, &vps, &HashSet::new(), &HashSet::new(), &HashMap::new()).remove(0);
+        assert!(d.blocked.is_some(), "opt-out do único telefone bloqueia");
+    }
+}

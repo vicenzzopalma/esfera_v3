@@ -8959,6 +8959,51 @@ impl Database {
         Ok(conn.last_insert_rowid() as i32)
     }
 
+    /// Posse do devedor para a régua (Item 67): aparelho da última resposta recebida dele
+    /// (`ESF_ReplyInbound`) e aparelho do último envio confirmado a ele (`ESF_ChipAttempt`).
+    pub fn cadence_debtor_posse(&self, phone: &str) -> crate::live_cadence::DebtorPosse {
+        let key = Self::opt_out_key(phone);
+        if key.is_empty() { return Default::default(); }
+        let conn = self.conn();
+        let conversation_device = conn.query_row(
+            "SELECT DeviceId FROM ESF_ReplyInbound WHERE PhoneDigits=?1 ORDER BY ReceivedAt DESC, rowid DESC LIMIT 1",
+            params![key], |r| r.get::<_, i32>(0)).optional().ok().flatten();
+        let last_send_device = conn.query_row(
+            "SELECT SourceDeviceId FROM ESF_ChipAttempt WHERE PhoneDigits=?1 AND Outcome='enviado' AND SourceDeviceId IS NOT NULL ORDER BY AttemptId DESC LIMIT 1",
+            params![key], |r| r.get::<_, i32>(0)).optional().ok().flatten();
+        crate::live_cadence::DebtorPosse { conversation_device, last_send_device }
+    }
+
+    /// Por aparelho da empresa (`rowid`): (negociador com sessão aprovada ou ativa agora,
+    /// aparelho vinculado a um colaborador).
+    pub fn cadence_negotiator_devices(&self, company_id: i32) -> std::collections::HashMap<i32, (bool, bool)> {
+        let conn = self.conn();
+        let Ok(mut st) = conn.prepare(
+            "SELECT d.rowid,
+                    EXISTS(SELECT 1 FROM ESF_DevicePermissionRequest pr WHERE (pr.AdbDeviceId=d.AdbDeviceId OR pr.AdbDeviceId=d.EsferaDeviceId) AND pr.Status IN ('approved','active')),
+                    EXISTS(SELECT 1 FROM ESF_DeviceAssignment da WHERE da.AdbDeviceId=d.AdbDeviceId OR da.AdbDeviceId=d.EsferaDeviceId)
+             FROM ESF_Device d WHERE d.CompanyId=?1") else { return Default::default() };
+        st.query_map(params![company_id], |r| Ok((r.get::<_, i32>(0)?, (r.get::<_, bool>(1)?, r.get::<_, bool>(2)?))))
+            .map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// O aparelho recebeu resposta de algum devedor nos últimos `days` dias (conversa humana em curso).
+    /// Erro ao ler conta como conversa (falha fechada: aparelho de negociador fica fora).
+    pub fn cadence_device_recent_reply(&self, device_id: i32, days: u32) -> bool {
+        self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM ESF_ReplyInbound WHERE DeviceId=?1 AND ReceivedAt>=datetime('now',?2))",
+            params![device_id, format!("-{} days", days)], |r| r.get::<_, bool>(0)).unwrap_or(true)
+    }
+
+    /// Avisos da régua tentados hoje (dia local) pelo aparelho, para o rodízio justo.
+    pub fn cadence_load_today(&self, device_id: i32) -> i64 {
+        self.conn().query_row(
+            "SELECT count(*) FROM ESF_ChipAttempt a JOIN ESF_Campaign c ON c.CampaignId=a.CampaignId
+             WHERE a.SourceDeviceId=?1 AND c.CampaignName LIKE 'Régua Ao Vivo %' AND c.Status='system'
+               AND date(a.CreatedAt,'localtime')=date('now','localtime')",
+            params![device_id], |r| r.get(0)).unwrap_or(0)
+    }
+
     /// Envio confirmado: contato enviado na campanha de sistema (para retornos e relatório) e item fechado.
     pub fn live_cadence_mark_sent(&self, item_id: i64, campaign_id: i32) -> Result<(), String> {
         let item = self.live_cadence_item(item_id).ok_or("item da régua não encontrado")?;
@@ -9240,5 +9285,127 @@ pub(crate) mod identity_by_id_tests {
         assert!(!on.is_empty() && on.iter().all(|id| id == A2_ID), "só o Aparelho 2 em .63: {:?}", on);
         assert!(db.get_device_by_esfera_id("ESF-5A337TP0").is_some_and(|d| d.current_adb_address.is_none() && d.status == "offline"),
             "Aparelho 9 semeado sem o .63 e offline");
+    }
+}
+
+#[cfg(test)]
+mod regua_posse_db_tests {
+    //! Item 67: posse do devedor, negociador e rodízio lidos do banco real (sem aparelho).
+    use super::*;
+    use crate::live_cadence::{cadence_candidates, choose_cadence_device, DeviceChoice};
+
+    fn banco(nome: &str) -> Database {
+        let path = std::env::temp_dir().join(format!("esfera_regua_posse_{}_{}.db", nome, std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Database::init(path.to_string_lossy().as_ref()).unwrap()
+    }
+
+    /// Celular online com um chip livre; devolve (rowid, chip).
+    fn celular(db: &Database, serial: &str, numero: i32, status: &str) -> (i32, Chip) {
+        db.conn().execute(
+            "INSERT INTO ESF_Device(AdbDeviceId,DeviceName,CompanyId,Status,DeviceNumber,EsferaDeviceId) VALUES(?1,?2,1,?3,?4,?5)",
+            params![serial, format!("Celular {}", numero), status, numero, format!("ESF-{}", serial)]).unwrap();
+        let id = db.conn().query_row("SELECT rowid FROM ESF_Device WHERE AdbDeviceId=?1", params![serial], |r| r.get::<_, i32>(0)).unwrap();
+        db.add_chip(id, &format!("7599990{:04}", numero), "chip").unwrap();
+        let chip = db.get_chips(id).remove(0);
+        (id, chip)
+    }
+
+    fn config(ids: &[&str]) -> LiveCadenceConfig {
+        LiveCadenceConfig { device_ids: ids.iter().map(|s| s.to_string()).collect(), ..Default::default() }
+    }
+
+    const DEVEDOR: &str = "5575988052539";
+
+    #[test]
+    fn regua_posse_vem_da_resposta_e_do_ultimo_envio() {
+        let db = banco("posse");
+        let (a, chip_a) = celular(&db, "usbA", 4, "online");
+        let (b, _) = celular(&db, "usbB", 7, "online");
+        assert_eq!(db.cadence_debtor_posse(DEVEDOR), Default::default());
+        // Envio confirmado pelo A: posse do último envio.
+        let campanha = db.ensure_live_cadence_campaign(1, "15d").unwrap();
+        let t = db.reserve_chip_attempt(&chip_a, 1, campanha, DEVEDOR, false).unwrap();
+        db.finish_chip_attempt(t, true).unwrap();
+        let p = db.cadence_debtor_posse("75988052539");
+        assert_eq!((p.conversation_device, p.last_send_device), (None, Some(a)));
+        // Envio que falhou não dá posse.
+        let p_falha = {
+            let db2 = banco("posse_falha");
+            let (_, chip) = celular(&db2, "usbC", 10, "online");
+            let t = db2.reserve_chip_attempt(&chip, 1, campanha, DEVEDOR, false).unwrap();
+            db2.finish_chip_attempt(t, false).unwrap();
+            db2.cadence_debtor_posse(DEVEDOR)
+        };
+        assert_eq!(p_falha.last_send_device, None);
+        // O devedor respondeu no B: a conversa vence o último envio.
+        db.remember_reply("ev1", 1, "usbB", DEVEDOR, "2026-11-26 10:00:00", "oi").unwrap();
+        let p = db.cadence_debtor_posse(DEVEDOR);
+        assert_eq!((p.conversation_device, p.last_send_device), (Some(b), Some(a)));
+        let cfg = config(&["ESF-usbA", "usbB"]);
+        let (cands, _) = cadence_candidates(&db, &cfg);
+        assert_eq!(choose_cadence_device(&cands, &p, None), DeviceChoice::Posse { device_id: b, motivo: "conversa com o devedor" });
+    }
+
+    #[test]
+    fn regua_candidatos_so_os_escolhidos_offline_e_negociador() {
+        let db = banco("cands");
+        let (a, _) = celular(&db, "usbA", 4, "online");
+        let (b, _) = celular(&db, "usbB", 7, "online");
+        let (c, _) = celular(&db, "usbC", 10, "offline");
+        let (d, _) = celular(&db, "usbD", 22, "online");
+        let _fora = celular(&db, "usbE", 30, "online");
+        // Negociador com sessão aprovada no B; D vinculado a colaborador e com resposta recente.
+        db.conn().execute("INSERT INTO ESF_DevicePermissionRequest(AdbDeviceId,UserId,Status) VALUES('usbB',5,'approved')", []).unwrap();
+        db.assign_device_to_user("ESF-usbD", 6).unwrap();
+        db.conn().execute("INSERT INTO ESF_ReplyInbound(EventId,DeviceId,PhoneDigits,ReceivedAt) VALUES('r1',?1,'7588052539',datetime('now','-1 day'))", params![d]).unwrap();
+        let cfg = config(&["usbA", "usbB", "ESF-usbC", "usbD"]);
+        let (cands, devices) = cadence_candidates(&db, &cfg);
+        let mut ids: Vec<i32> = cands.iter().map(|x| x.device_id).collect();
+        ids.sort();
+        assert_eq!(ids, { let mut v = vec![a, b, c, d]; v.sort(); v }, "só os escolhidos na tela");
+        assert_eq!(devices.len(), 4);
+        let get = |id: i32| cands.iter().find(|x| x.device_id == id).unwrap();
+        assert!(get(b).in_use_by_negotiator && !get(a).in_use_by_negotiator);
+        assert!(get(d).negotiator_owned && get(d).negotiator_recent_human && get(d).forbidden().is_some());
+        assert!(!get(c).online);
+        // Só o A pode receber, qualquer que seja a posse ou o último usado.
+        for last in [None, Some(a), Some(b), Some(d)] {
+            for posse in [Default::default(), crate::live_cadence::DebtorPosse { conversation_device: Some(d), last_send_device: Some(b) }] {
+                assert!(matches!(choose_cadence_device(&cands, &posse, last), DeviceChoice::Rodizio { device_id } if device_id == a));
+            }
+        }
+        // Resposta antiga (fora da janela) no aparelho vinculado: volta a poder.
+        db.conn().execute("UPDATE ESF_ReplyInbound SET ReceivedAt=datetime('now','-30 days')", []).unwrap();
+        let (cands, _) = cadence_candidates(&db, &cfg);
+        assert!(cands.iter().find(|x| x.device_id == d).unwrap().forbidden().is_none());
+    }
+
+    #[test]
+    fn regua_carga_do_dia_conta_so_os_avisos_da_regua() {
+        let db = banco("carga");
+        let (a, chip_a) = celular(&db, "usbA", 4, "online");
+        let regua = db.ensure_live_cadence_campaign(1, "30d").unwrap();
+        db.conn().execute("INSERT INTO ESF_Campaign(CampaignName,MessageBody,CompanyId,Status,SelectedDevices) VALUES('Campanha comum','x',1,'running','[]')", []).unwrap();
+        let comum = db.conn().last_insert_rowid() as i32;
+        for (camp, fone) in [(regua, "75988000001"), (regua, "75988000002"), (comum, "75988000003")] {
+            let t = db.reserve_chip_attempt(&chip_a, 1, camp, fone, false).unwrap();
+            db.finish_chip_attempt(t, true).unwrap();
+        }
+        assert_eq!(db.cadence_load_today(a), 2);
+    }
+
+    #[test]
+    fn regua_chip_em_descanso_ou_banido_vira_espera_ou_trava() {
+        let db = banco("trava");
+        let (a, chip_a) = celular(&db, "usbA", 4, "online");
+        let (b, chip_b) = celular(&db, "usbB", 7, "online");
+        db.extend_chip_cooldown(chip_a.id, 300).unwrap();
+        db.set_chip_restriction(chip_b.id, "banido", "9999-12-31 23:59:59").unwrap();
+        let (cands, _) = cadence_candidates(&db, &config(&["usbA", "usbB"]));
+        let get = |id: i32| cands.iter().find(|x| x.device_id == id).unwrap();
+        assert!(get(a).blocked.is_none() && get(a).wait_seconds > 0, "descanso é espera: {:?}", get(a));
+        assert!(get(b).blocked.is_some(), "banido é trava: {:?}", get(b));
+        assert!(matches!(choose_cadence_device(&cands, &Default::default(), None), DeviceChoice::Nenhum { .. }));
     }
 }
