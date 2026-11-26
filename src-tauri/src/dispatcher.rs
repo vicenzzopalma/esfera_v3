@@ -223,7 +223,7 @@ pub fn device_operation_lock(serial: &str) -> Result<Arc<AsyncMutex<()>>, String
     use rusqlite::OptionalExtension;
     let conn = rusqlite::Connection::open_with_flags(crate::get_db_path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| format!("Não foi possível verificar o aparelho: {}",e))?;
     conn.busy_timeout(std::time::Duration::from_secs(2)).map_err(|e| e.to_string())?;
-    let id: Option<i32> = conn.query_row("SELECT rowid FROM ESF_Device WHERE AdbDeviceId=?1 OR CurrentAdbAddress=?1 OR EsferaDeviceId=?1 LIMIT 1", [serial], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+    let id: Option<i32> = conn.query_row("SELECT rowid FROM ESF_Device WHERE AdbDeviceId=?1 OR CurrentAdbAddress=?1 OR EsferaDeviceId=?1 ORDER BY CASE WHEN EsferaDeviceId=?1 THEN 0 WHEN CurrentAdbAddress=?1 THEN 1 ELSE 2 END LIMIT 1", [serial], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
     Ok(match id { Some(id) => device_operation_lock_for_id(id), None => device_lock_for_key(&format!("serial:{}",serial)) })
 }
 
@@ -330,7 +330,12 @@ fn sync_opt_out_from_device(db: &Database, serial: &str, company_id: i32) {
 /// Aparelho da empresa pelo serial de agora (ID do ADB, ID do Esfera ou endereço ADB atual): os
 /// mesmos campos com que o banco acha o aparelho de uma resposta.
 fn device_for_serial(db: &Database, serial: &str, company: i32) -> Option<crate::db::Device> {
-    db.get_all_devices().into_iter().find(|d| d.company_id == company && (d.serial == serial || d.current_adb_address.as_deref() == Some(serial) || d.esfera_device_id.as_deref() == Some(serial)))
+    // Item #40: endereço ADB ATUAL (só um cadastro o tem) antes do AdbDeviceId legado "ip:porta".
+    let devices: Vec<crate::db::Device> = db.get_all_devices().into_iter().filter(|d| d.company_id == company).collect();
+    devices.iter().find(|d| d.esfera_device_id.as_deref() == Some(serial))
+        .or_else(|| devices.iter().find(|d| d.current_adb_address.as_deref() == Some(serial)))
+        .or_else(|| devices.iter().find(|d| d.serial == serial))
+        .cloned()
 }
 
 fn stable_device_serial(db: &Database, serial: &str, company: i32) -> String {

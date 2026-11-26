@@ -246,6 +246,49 @@ fn brake_rest_secs(count: u32, now: chrono::DateTime<chrono::Utc>) -> u64 {
     }
 }
 
+/// IP que identifica um único aparelho na rede local (Wi-Fi). Loopback (túnel / `adb reverse`)
+/// e vazio são compartilhados por vários aparelhos e nunca servem para desvincular ninguém.
+pub(crate) fn lan_ip_of(addr_or_ip: &str) -> String {
+    let raw = addr_or_ip.trim();
+    let host = match raw.rsplit_once(':') {
+        Some((h, p)) if raw.contains('.') && p.parse::<u16>().is_ok() => h,
+        _ => raw,
+    };
+    match host.parse::<std::net::Ipv4Addr>() {
+        Ok(ip) if !ip.is_loopback() && !ip.is_unspecified() => ip.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Item #40: o endereço `ip:porta` (e o IP) passa a ser SÓ do aparelho de ID físico confirmado.
+/// Qualquer OUTRO cadastro que ainda apontava para o mesmo endereço/IP perde o vínculo velho
+/// (DHCP entregou o IP a outro celular) e fica offline sem bateria. Devolve quantos foram soltos.
+pub(crate) fn release_address_conflicts(conn: &Connection, keep_rowids: &[i64], adb_address: &str, ip: &str) -> rusqlite::Result<usize> {
+    let addr = adb_address.trim();
+    let lan_ip = { let from_ip = lan_ip_of(ip); if from_ip.is_empty() { lan_ip_of(addr) } else { from_ip } };
+    if addr.is_empty() && lan_ip.is_empty() { return Ok(0); }
+    let keep = if keep_rowids.is_empty() { "-1".to_string() } else { keep_rowids.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(",") };
+    let lan_addr_prefix = if lan_ip.is_empty() { String::new() } else { format!("{}:", lan_ip) };
+    let sql = format!(
+        "UPDATE ESF_Device SET
+            CurrentAdbAddress = CASE WHEN (?1 != '' AND CurrentAdbAddress = ?1) OR (?3 != '' AND substr(CurrentAdbAddress, 1, length(?3)) = ?3) THEN NULL ELSE CurrentAdbAddress END,
+            DeviceIp = CASE WHEN ?2 != '' AND DeviceIp = ?2 THEN '' ELSE DeviceIp END,
+            Status = 'offline',
+            BatteryLevel = 0
+         WHERE rowid NOT IN ({keep})
+           AND ((?1 != '' AND (CurrentAdbAddress = ?1 OR AdbDeviceId = ?1))
+                OR (?2 != '' AND DeviceIp = ?2)
+                OR (?3 != '' AND substr(CurrentAdbAddress, 1, length(?3)) = ?3))"
+    );
+    conn.execute(&sql, params![addr, lan_ip, lan_addr_prefix])
+}
+
+fn rowids_of_identity(conn: &Connection, esfera_id: &str) -> rusqlite::Result<Vec<i64>> {
+    let mut stmt = conn.prepare("SELECT rowid FROM ESF_Device WHERE EsferaDeviceId IS NOT NULL AND UPPER(EsferaDeviceId) = UPPER(?1)")?;
+    let rows = stmt.query_map(params![esfera_id.trim()], |r| r.get::<_, i64>(0))?;
+    rows.collect()
+}
+
 /// Descanso do freio em curso do chip em `now` (não encerrado e com o prazo no futuro).
 fn active_brake_rest(conn: &Connection, chip_id: i32, now: chrono::DateTime<chrono::Utc>) -> rusqlite::Result<Option<BrakeRest>> {
     let row: Option<(u32, String)> = conn.query_row(
@@ -954,26 +997,34 @@ impl Database {
                 )?;
             }
             DeviceCheckin { device_id, adb_address, ip, port, now } => {
+                // Item #40: casa SÓ pelo ID (nunca por IP/endereço velho) e solta o endereço dos outros.
                 let upper_id = device_id.to_uppercase();
-                conn.execute(
-                    "UPDATE ESF_Device SET
-                        CurrentAdbAddress = ?1,
-                        Status = 'online',
-                        LastSeenUTC = ?2,
-                        DeviceIp = ?3,
-                        DevicePort = ?4,
-                        EsferaDeviceId = COALESCE(EsferaDeviceId, ?5)
-                     WHERE EsferaDeviceId = ?5 OR UPPER(EsferaDeviceId) = ?6
-                        OR AdbDeviceId = ?5 OR UPPER(AdbDeviceId) = ?6
-                        OR DeviceIp = ?3 OR CurrentAdbAddress = ?1",
-                    params![adb_address, now, ip, port, device_id, upper_id],
-                )?;
+                let owners: Vec<i64> = {
+                    let mut stmt = conn.prepare("SELECT rowid FROM ESF_Device WHERE UPPER(EsferaDeviceId) = ?1 OR UPPER(AdbDeviceId) = ?1")?;
+                    let rows = stmt.query_map(params![upper_id], |r| r.get::<_, i64>(0))?;
+                    rows.collect::<rusqlite::Result<Vec<i64>>>()?
+                };
+                for rowid in &owners {
+                    conn.execute(
+                        "UPDATE ESF_Device SET
+                            CurrentAdbAddress = ?1,
+                            Status = 'online',
+                            LastSeenUTC = ?2,
+                            DeviceIp = ?3,
+                            DevicePort = ?4,
+                            EsferaDeviceId = COALESCE(EsferaDeviceId, ?5)
+                         WHERE rowid = ?6",
+                        params![adb_address, now, ip, port, device_id, rowid],
+                    )?;
+                }
+                release_address_conflicts(conn, &owners, adb_address.as_str(), ip.as_str())?;
             }
             MarkDeviceOnline { rowid, adb_addr } => {
                 conn.execute(
                     "UPDATE ESF_Device SET Status = 'online', CurrentAdbAddress = ?1 WHERE rowid = ?2",
                     params![adb_addr, rowid],
                 )?;
+                release_address_conflicts(conn, &[i64::from(*rowid)], adb_addr.as_str(), "")?;
             }
         }
         Ok(())
@@ -1822,7 +1873,10 @@ impl Database {
 
         let now = chrono::Utc::now().to_rfc3339();
 
-        for (esf_id, default_name, num, usb_serial, adb_addr, ip, model) in devices_map {
+        // Item #40: o endereço/IP da tabela é só referência histórica (6 e 9 têm o MESMO 192.168.1.63).
+        // IP é volátil (DHCP): a semente não grava endereço nem marca online; quem liga o aparelho
+        // é a sincronização que lê o ID físico.
+        for (esf_id, default_name, num, usb_serial, _adb_addr_historico, _ip_historico, model) in devices_map {
             // Garante que o ESF_DeviceIdentity exista (respeitando o CustomName caso já tenha sido personalizado pelo operador)
             let _ = conn.execute(
                 "INSERT INTO ESF_DeviceIdentity (EsferaDeviceId, CustomName, Sector, DeviceNumber, Model, UpdatedAt)
@@ -1837,15 +1891,20 @@ impl Database {
             // Garante que a linha ESF_Device esteja cadastrada com a chave primária oficial AdbDeviceId
             let _ = conn.execute(
                 "INSERT INTO ESF_Device (AdbDeviceId, DeviceName, Brand, Model, DeviceIp, DevicePort, Status, BatteryLevel, CompanyId, DeviceNumber, Sector, EsferaDeviceId, CurrentAdbAddress, LastSeenUTC)
-                 VALUES (?1, ?2, 'Android', ?3, ?4, 5555, 'online', 100, 1, ?5, 'junior', ?6, ?7, ?8)
+                 VALUES (?1, ?2, 'Android', ?3, '', 5555, 'offline', 0, 1, ?4, 'junior', ?5, NULL, ?6)
                  ON CONFLICT(AdbDeviceId) DO UPDATE SET
                     DeviceNumber = excluded.DeviceNumber,
-                    EsferaDeviceId = excluded.EsferaDeviceId,
-                    -- IP/endereço são voláteis: só preenche se vazio, nunca volta para o IP antigo da tabela
-                    CurrentAdbAddress = COALESCE(NULLIF(ESF_Device.CurrentAdbAddress, ''), excluded.CurrentAdbAddress),
-                    DeviceIp = COALESCE(NULLIF(ESF_Device.DeviceIp, ''), excluded.DeviceIp);",
-                params![usb_serial, default_name, model, ip, num, esf_id, adb_addr, now],
+                    EsferaDeviceId = excluded.EsferaDeviceId;",
+                params![usb_serial, default_name, model, num, esf_id, now],
             );
+        }
+        drop(conn);
+
+        // Item #40: dois cadastros no mesmo ip:porta/IP (ex.: Aparelho 2 e Aparelho 6 em 192.168.1.63)
+        // não ficam online sem prova do ID físico.
+        let soltos = self.sanitize_address_collisions().unwrap_or(0);
+        if soltos > 0 {
+            db_log(&format!("Item #40: {} cadastro(s) dividiam o mesmo endereço; ficaram offline até o ID físico confirmar o dono.", soltos));
         }
 
         Ok(())
@@ -2076,10 +2135,11 @@ impl Database {
                 Sector = ?3,
                 DeviceNumber = ?4,
                 EsferaDeviceId = CASE WHEN ?6 != '' THEN ?6 ELSE EsferaDeviceId END
-             WHERE ((?6 != '' AND EsferaDeviceId = ?6)
-                    OR AdbDeviceId = ?5
-                    OR CurrentAdbAddress = ?5
-                    OR (?7 != '' AND CurrentAdbAddress = ?7))
+             WHERE (CASE WHEN ?6 != ''
+                        -- Item #40: com ID físico, só o cadastro desse ID (endereço velho de outro não conta)
+                        THEN UPPER(EsferaDeviceId) = UPPER(?6)
+                        ELSE (AdbDeviceId = ?5 OR CurrentAdbAddress = ?5 OR (?7 != '' AND CurrentAdbAddress = ?7))
+                    END)
                AND CompanyId = ?8",
             params![
                 device.name,
@@ -2137,10 +2197,22 @@ impl Database {
                         device.status, device.battery, device.current_adb_address,
                         device.last_seen_utc, target_comp, esfera_id, final_sector, final_num],
                 ).map_err(|e| e.to_string())?;
-                if affected > 0 { return Ok(()); }
+                if affected > 0 {
+                    // Item #40: online por ID confirmado -> o endereço é só deste aparelho.
+                    if device.status == "online" {
+                        if let Some(addr) = device.current_adb_address.as_deref().filter(|a| !a.trim().is_empty()) {
+                            let conn = self.conn();
+                            if let Ok(owners) = rowids_of_identity(&conn, esfera_id) {
+                                let _ = Self::with_busy_retry(|| release_address_conflicts(&conn, &owners, addr, &device.ip));
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
             }
         }
-        // 1.5. Tenta por CurrentAdbAddress ou DeviceIp para prevenir duplicatas de IP
+        // 1.5. Cadastro antigo SEM ID físico no mesmo transporte exato. Item #40: nunca por DeviceIp
+        // (volátil) e nunca um cadastro que já pertence a OUTRO ID físico.
         let target_addr = device.current_adb_address.as_deref().unwrap_or(&device.serial);
         if !target_addr.is_empty() {
             let affected = self.exec_retry(
@@ -2150,7 +2222,8 @@ impl Database {
                     CurrentAdbAddress = ?3,
                     LastSeenUTC = ?4,
                     EsferaDeviceId = COALESCE(?5, EsferaDeviceId)
-                 WHERE CompanyId = ?6 AND (CurrentAdbAddress = ?3 OR (DeviceIp = ?7 AND ?7 != ''))",
+                 WHERE CompanyId = ?6 AND CurrentAdbAddress = ?3
+                   AND (EsferaDeviceId IS NULL OR EsferaDeviceId = '')",
                 params![
                     device.status,
                     device.battery,
@@ -2158,13 +2231,24 @@ impl Database {
                     device.last_seen_utc,
                     device.esfera_device_id,
                     target_comp,
-                    device.ip,
                 ],
             ).unwrap_or(0);
             if affected > 0 { return Ok(()); }
         }
 
-        // 2. Se não encontrou linha existente por EsferaDeviceId ou IP, insere ou atualiza por AdbDeviceId
+        // 2. Se não encontrou linha existente por EsferaDeviceId, insere ou atualiza por AdbDeviceId.
+        // Item #40: AdbDeviceId legado "ip:porta" de OUTRO aparelho não é sequestrado; o novo cadastro
+        // usa o próprio ID físico como chave.
+        let insert_key = match device.esfera_device_id.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+            Some(eid) => {
+                let other: Option<String> = self.conn().query_row(
+                    "SELECT EsferaDeviceId FROM ESF_Device WHERE AdbDeviceId = ?1 AND COALESCE(EsferaDeviceId, '') != '' AND UPPER(EsferaDeviceId) != UPPER(?2)",
+                    params![device.serial, eid], |r| r.get(0),
+                ).optional().ok().flatten();
+                if other.is_some() { eid.to_string() } else { device.serial.clone() }
+            }
+            None => device.serial.clone(),
+        };
         self.exec_retry(
             "INSERT INTO ESF_Device (AdbDeviceId, DeviceName, Brand, Model, DeviceIp, DevicePort, Status, BatteryLevel, CompanyId, DeviceNumber, Sector, EsferaDeviceId, CurrentAdbAddress, LastSeenUTC)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
@@ -2183,7 +2267,7 @@ impl Database {
             EsferaDeviceId=COALESCE(excluded.EsferaDeviceId, ESF_Device.EsferaDeviceId),
             CurrentAdbAddress=excluded.CurrentAdbAddress, LastSeenUTC=excluded.LastSeenUTC;",
             params![
-                device.serial,
+                insert_key,
                 final_name,
                 device.brand,
                 device.model,
@@ -2200,6 +2284,17 @@ impl Database {
             ],
         )
         .map_err(|e| e.to_string())?;
+        if device.status == "online" {
+            if let (Some(eid), Some(addr)) = (
+                device.esfera_device_id.as_deref().filter(|e| !e.trim().is_empty()),
+                device.current_adb_address.as_deref().filter(|a| !a.trim().is_empty()),
+            ) {
+                let conn = self.conn();
+                if let Ok(owners) = rowids_of_identity(&conn, eid) {
+                    let _ = Self::with_busy_retry(|| release_address_conflicts(&conn, &owners, addr, &device.ip));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2253,6 +2348,16 @@ impl Database {
             params![adb_address, ip, port, now, device_id, upper_id],
         );
 
+        // Item #40: o IP é de quem se apresentou com este ID; quem ainda apontava para ele perde o vínculo.
+        let conn = self.conn();
+        let mut owners = rowids_of_identity(&conn, device_id).map_err(|e| e.to_string())?;
+        if let Ok(mut stmt) = conn.prepare("SELECT rowid FROM ESF_Device WHERE UPPER(AdbDeviceId) = ?1") {
+            if let Ok(rows) = stmt.query_map(params![upper_id], |r| r.get::<_, i64>(0)) {
+                owners.extend(rows.flatten());
+            }
+        }
+        let _ = Self::with_busy_retry(|| release_address_conflicts(&conn, &owners, &adb_address, ip));
+
         Ok(())
     }
 
@@ -2293,83 +2398,177 @@ impl Database {
     }
     pub fn delete_device(&self, serial: &str) -> Result<(), String> {
         let conn = self.conn();
+        // Item #40: o endereço só identifica o cadastro quando nenhum casa pelo serial/ID; assim um
+        // endereço velho repetido nunca apaga outro aparelho junto.
+        let by_id: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ESF_Device WHERE AdbDeviceId = ?1 OR EsferaDeviceId = ?1)",
+            params![serial], |r| r.get(0),
+        ).unwrap_or(false);
+        let target = if by_id { "AdbDeviceId = ?1 OR EsferaDeviceId = ?1" } else { "CurrentAdbAddress = ?1" };
         let _ = conn.execute(
-            "DELETE FROM ESF_DeviceIdentity WHERE EsferaDeviceId = ?1 OR EsferaDeviceId IN (SELECT EsferaDeviceId FROM ESF_Device WHERE AdbDeviceId = ?1 OR CurrentAdbAddress = ?1);",
+            &format!("DELETE FROM ESF_DeviceIdentity WHERE EsferaDeviceId = ?1 OR EsferaDeviceId IN (SELECT EsferaDeviceId FROM ESF_Device WHERE {target});"),
             params![serial],
         );
         conn.execute(
-            "DELETE FROM ESF_Device WHERE AdbDeviceId = ?1 OR EsferaDeviceId = ?1 OR CurrentAdbAddress = ?1;",
+            &format!("DELETE FROM ESF_Device WHERE {target};"),
             params![serial],
         ).map_err(|e| e.to_string())?;
         Ok(())
     }
 
+    /// Item #40: `device_id` é o ID físico CONFIRMADO de quem está em `adb_address` (check-in do próprio
+    /// aparelho ou leitura do ID nesse endereço). Casa só por ID / serial físico, NUNCA por IP ou endereço
+    /// velho, e solta o endereço de qualquer outro cadastro que ainda apontava para ele.
     pub fn process_checkin(&self, device_id: &str, adb_address: &str, ip: &str, port: u16, now: &str, adb_serial: &str) -> Result<usize, String> {
-        let upper_id = device_id.to_uppercase();
-        let upper_serial = adb_serial.to_uppercase();
-        let affected = self.exec_retry(
-            "UPDATE ESF_Device SET
-                CurrentAdbAddress = ?1,
-                Status = 'online',
-                LastSeenUTC = ?2,
-                DeviceIp = ?3,
-                DevicePort = ?4,
-                EsferaDeviceId = COALESCE(EsferaDeviceId, ?5),
-                AdbDeviceId = COALESCE(NULLIF(?7, ''), AdbDeviceId)
-             WHERE EsferaDeviceId = ?5
-                OR UPPER(EsferaDeviceId) = ?6
-                OR AdbDeviceId = ?5
-                OR UPPER(AdbDeviceId) = ?6
-                OR (NULLIF(?7, '') IS NOT NULL AND (AdbDeviceId = ?7 OR UPPER(AdbDeviceId) = ?8))
-                OR DeviceIp = ?3
-                OR CurrentAdbAddress = ?1",
-            params![adb_address, now, ip, port, device_id, upper_id, adb_serial, upper_serial],
-        ).map_err(|e| e.to_string())?;
-
-        Ok(affected)
+        let upper_id = device_id.trim().to_uppercase();
+        let upper_serial = adb_serial.trim().to_uppercase();
+        if upper_id.is_empty() && upper_serial.is_empty() { return Ok(0); }
+        let conn = self.conn();
+        let owners: Vec<i64> = {
+            let mut stmt = conn.prepare(
+                "SELECT rowid FROM ESF_Device
+                 WHERE (?1 != '' AND (UPPER(EsferaDeviceId) = ?1 OR UPPER(AdbDeviceId) = ?1))
+                    OR (?2 != '' AND UPPER(AdbDeviceId) = ?2
+                        AND (EsferaDeviceId IS NULL OR EsferaDeviceId = '' OR UPPER(EsferaDeviceId) = ?1))"
+            ).map_err(|e| e.to_string())?;
+            let rows = stmt.query_map(params![upper_id, upper_serial], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<Vec<i64>>>().map_err(|e| e.to_string())?
+        };
+        if owners.is_empty() { return Ok(0); }
+        for rowid in &owners {
+            Self::with_busy_retry(|| conn.execute(
+                "UPDATE ESF_Device SET
+                    CurrentAdbAddress = ?1,
+                    Status = 'online',
+                    LastSeenUTC = ?2,
+                    DeviceIp = ?3,
+                    DevicePort = ?4,
+                    EsferaDeviceId = COALESCE(NULLIF(EsferaDeviceId, ''), ?5)
+                 WHERE rowid = ?6",
+                params![adb_address, now, ip, port, device_id, rowid],
+            )).map_err(|e| e.to_string())?;
+        }
+        Self::with_busy_retry(|| release_address_conflicts(&conn, &owners, adb_address, ip)).map_err(|e| e.to_string())?;
+        Ok(owners.len())
     }
 
+    /// Check-in de um ID que o banco ainda não conhece: NUNCA herda o cadastro de outro aparelho só
+    /// porque o IP/endereço bate (Item #40). Casa por ID/serial físico; senão cria pelo ID, com nome
+    /// derivado do ID (o IP é volátil e não nomeia aparelho).
     pub fn insert_unknown_device(&self, device_id: &str, adb_address: &str, ip: &str, port: u16, now: &str, adb_serial: &str) -> Result<usize, String> {
-        let upper_id = device_id.to_uppercase();
-        let upper_serial = adb_serial.to_uppercase();
-        let affected = self.exec_retry(
-            "UPDATE ESF_Device SET
-                EsferaDeviceId = COALESCE(EsferaDeviceId, ?1),
-                CurrentAdbAddress = ?2,
-                Status = 'online',
-                LastSeenUTC = ?3,
-                DeviceIp = ?4,
-                DevicePort = ?5,
-                AdbDeviceId = COALESCE(NULLIF(?7, ''), AdbDeviceId)
-             WHERE DeviceIp = ?4 OR CurrentAdbAddress = ?2 OR AdbDeviceId = ?1 OR UPPER(AdbDeviceId) = ?6
-                OR (NULLIF(?7, '') IS NOT NULL AND (AdbDeviceId = ?7 OR UPPER(AdbDeviceId) = ?8))",
-            params![device_id, adb_address, now, ip, port, upper_id, adb_serial, upper_serial],
-        ).map_err(|e| e.to_string())?;
-
+        let affected = self.process_checkin(device_id, adb_address, ip, port, now, adb_serial)?;
         if affected > 0 {
             return Ok(affected);
         }
+        if device_id.trim().is_empty() { return Ok(0); }
 
         let final_adb_id = if !adb_serial.is_empty() { adb_serial.to_string() } else { device_id.to_string() };
-        self.exec_retry(
+        let name = format!("Celular {}", device_id.trim().trim_start_matches("ESF-").chars().take(8).collect::<String>().to_uppercase());
+        let inserted = self.exec_retry(
             "INSERT INTO ESF_Device (AdbDeviceId, EsferaDeviceId, DeviceName, Brand, Model, DeviceIp, DevicePort, Status, BatteryLevel, CompanyId, DeviceNumber, Sector, CurrentAdbAddress, LastSeenUTC)
              VALUES (?1, ?2, ?3, 'Android', 'Smartphone', ?4, ?5, 'online', 100, 1, 0, 'junior', ?6, ?7)",
-            params![final_adb_id, device_id, format!("Celular {}", ip), ip, port, adb_address, now],
-        ).map_err(|e| e.to_string())
+            params![final_adb_id, device_id, name, ip, port, adb_address, now],
+        ).map_err(|e| e.to_string())?;
+        let conn = self.conn();
+        let owners = rowids_of_identity(&conn, device_id).map_err(|e| e.to_string())?;
+        let _ = Self::with_busy_retry(|| release_address_conflicts(&conn, &owners, adb_address, ip));
+        Ok(inserted)
     }
 
+    /// Marca online o cadastro `rowid` em `adb_addr`. Chamar SÓ depois de confirmar que o ID físico
+    /// lido nesse endereço é o deste cadastro (Item #40); os outros cadastros perdem o endereço.
     pub fn mark_device_online(&self, rowid: i32, adb_addr: &str) -> Result<(), String> {
-        self.exec_retry(
-            "UPDATE ESF_Device SET Status = 'online', CurrentAdbAddress = ?1 WHERE rowid = ?2",
-            params![adb_addr, rowid],
-        ).map_err(|e| e.to_string())?;
+        let ip = lan_ip_of(adb_addr);
+        let conn = self.conn();
+        Self::with_busy_retry(|| conn.execute(
+            "UPDATE ESF_Device SET Status = 'online', CurrentAdbAddress = ?1,
+                DeviceIp = CASE WHEN ?2 != '' THEN ?2 ELSE DeviceIp END
+             WHERE rowid = ?3",
+            params![adb_addr, ip, rowid],
+        )).map_err(|e| e.to_string())?;
+        let mut owners = vec![i64::from(rowid)];
+        let own_id: Option<String> = conn.query_row("SELECT EsferaDeviceId FROM ESF_Device WHERE rowid = ?1", params![rowid], |r| r.get(0)).optional().ok().flatten().flatten();
+        if let Some(eid) = own_id.filter(|e| !e.trim().is_empty()) {
+            owners.extend(rowids_of_identity(&conn, &eid).unwrap_or_default());
+        }
+        Self::with_busy_retry(|| release_address_conflicts(&conn, &owners, adb_addr, &ip)).map_err(|e| e.to_string())?;
         Ok(())
     }
 
+    /// Item #40: o aparelho de ID físico `esfera_id` foi CONFIRMADO em `adb_address` (USB ou `ip:porta`).
+    /// Só o cadastro dele recebe endereço, IP, online, bateria e visto-em; qualquer outro cadastro que
+    /// apontava para o mesmo `ip:porta`/IP fica offline e sem o vínculo velho. Devolve quantos
+    /// cadastros são do aparelho (0 = ainda não cadastrado, mas os outros já foram soltos).
+    pub fn bind_verified_address(&self, esfera_id: &str, adb_address: &str, battery: Option<i32>, now: &str) -> Result<usize, String> {
+        let id = esfera_id.trim();
+        let addr = adb_address.trim();
+        if id.is_empty() || addr.is_empty() { return Err("ID físico ausente: nada foi vinculado".into()); }
+        let ip = lan_ip_of(addr);
+        let port: Option<i32> = if ip.is_empty() { None } else { addr.rsplit_once(':').and_then(|(_, p)| p.parse::<i32>().ok()) };
+        let conn = self.conn();
+        let owners = rowids_of_identity(&conn, id).map_err(|e| e.to_string())?;
+        for rowid in &owners {
+            Self::with_busy_retry(|| conn.execute(
+                "UPDATE ESF_Device SET
+                    CurrentAdbAddress = ?1,
+                    DeviceIp = CASE WHEN ?2 != '' THEN ?2 ELSE DeviceIp END,
+                    DevicePort = COALESCE(?3, DevicePort),
+                    Status = 'online',
+                    BatteryLevel = COALESCE(?4, BatteryLevel),
+                    LastSeenUTC = ?5
+                 WHERE rowid = ?6",
+                params![addr, ip, port, battery, now, rowid],
+            )).map_err(|e| e.to_string())?;
+        }
+        Self::with_busy_retry(|| release_address_conflicts(&conn, &owners, addr, &ip)).map_err(|e| e.to_string())?;
+        Ok(owners.len())
+    }
+
+    /// Item #40: o ID físico lido em `adb_address` NÃO é o do cadastro `rowid` (DHCP deu o IP a outro
+    /// aparelho): o cadastro perde o vínculo velho e fica offline sem bateria.
+    pub fn release_stale_address(&self, rowid: i32, adb_address: &str) -> Result<usize, String> {
+        let addr = adb_address.trim();
+        let ip = lan_ip_of(addr);
+        let prefix = if ip.is_empty() { String::new() } else { format!("{}:", ip) };
+        self.exec_retry(
+            "UPDATE ESF_Device SET
+                CurrentAdbAddress = CASE WHEN CurrentAdbAddress = ?1 OR (?3 != '' AND substr(CurrentAdbAddress, 1, length(?3)) = ?3) THEN NULL ELSE CurrentAdbAddress END,
+                DeviceIp = CASE WHEN ?2 != '' AND DeviceIp = ?2 THEN '' ELSE DeviceIp END,
+                Status = 'offline',
+                BatteryLevel = 0
+             WHERE rowid = ?4",
+            params![addr, ip, prefix, rowid],
+        ).map_err(|e| e.to_string())
+    }
+
+    /// Item #40, saneamento de boot: cadastros de aparelhos DIFERENTES que dividem o mesmo
+    /// `CurrentAdbAddress` ou o mesmo IP de rede local não ficam online sem prova. Todos voltam a
+    /// offline sem bateria; a sincronização pelo ID físico religa só o dono verdadeiro e solta o
+    /// vínculo velho dos outros.
+    pub fn sanitize_address_collisions(&self) -> Result<usize, String> {
+        self.exec_retry(
+            "UPDATE ESF_Device SET Status = 'offline', BatteryLevel = 0
+             WHERE rowid IN (
+                SELECT d.rowid FROM ESF_Device d
+                WHERE EXISTS (
+                    SELECT 1 FROM ESF_Device o
+                    WHERE o.rowid != d.rowid
+                      AND COALESCE(NULLIF(UPPER(o.EsferaDeviceId), ''), '#' || o.rowid) != COALESCE(NULLIF(UPPER(d.EsferaDeviceId), ''), '#' || d.rowid)
+                      AND ((COALESCE(d.CurrentAdbAddress, '') != '' AND o.CurrentAdbAddress = d.CurrentAdbAddress)
+                        OR (COALESCE(d.DeviceIp, '') != '' AND d.DeviceIp NOT LIKE '127.%' AND d.DeviceIp != '0.0.0.0' AND o.DeviceIp = d.DeviceIp))
+                )
+             )",
+            &[],
+        ).map_err(|e| e.to_string())
+    }
+
     pub fn update_device_esfera_id(&self, serial_or_address: &str, esfera_id: &str) -> Result<(), String> {
+        // Item #40: só o cadastro deste transporte que ainda NÃO tem outro ID físico recebe o ID lido;
+        // um endereço velho de outro aparelho nunca troca a identidade dele.
         self.conn().execute(
             "UPDATE ESF_Device SET EsferaDeviceId = ?1
-             WHERE AdbDeviceId = ?2 OR CurrentAdbAddress = ?2",
+             WHERE (AdbDeviceId = ?2 OR CurrentAdbAddress = ?2)
+               AND (EsferaDeviceId IS NULL OR EsferaDeviceId = '' OR UPPER(EsferaDeviceId) = UPPER(?1))",
             params![esfera_id, serial_or_address],
         ).map_err(|e| e.to_string())?;
         Ok(())
@@ -8873,5 +9072,173 @@ mod live_cadence_db_tests {
         db.conn().execute("INSERT INTO ESF_OptOut(CompanyId,PhoneDigits,Reason) VALUES(3,?1,'SAIR')", params![Database::opt_out_key("5575988050000")]).unwrap();
         assert!(db.live_cadence_excluded_phone("5575988050000"));
         assert!(db.live_cadence_excluded_phone(""), "sem número: fora");
+    }
+}
+
+// ============================================================
+// Item #40: identidade SÓ pelo ID físico (cenário real de 25/11/2026)
+// ============================================================
+#[cfg(test)]
+pub(crate) mod identity_by_id_tests {
+    use super::*;
+
+    pub(crate) const A2_ID: &str = "ESF-52005950";
+    pub(crate) const A2_HW: &str = "52005950023225a3";
+    pub(crate) const A6_ID: &str = "ESF-5A323K71";
+    pub(crate) const ADDR: &str = "192.168.1.63:5555";
+
+    /// Banco real de 25/11: Aparelho 2 (Samsung J7 Prime, AdbDeviceId legado 192.168.1.64:5555)
+    /// pegou 192.168.1.63 por DHCP; Aparelho 6 (Positivo, desligado) ainda guardava 192.168.1.63.
+    /// Os dois já aparecem "online" no mesmo ip:porta (o estado que o bug deixou).
+    pub(crate) fn dhcp_fixture(tag: &str) -> Database {
+        let path = std::env::temp_dir().join(format!("esfera_item40_{}_{}.db", tag, std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Database::init(path.to_string_lossy().as_ref()).expect("db");
+        let conn = db.conn();
+        conn.execute("DELETE FROM ESF_Device", []).unwrap();
+        conn.execute(
+            "INSERT INTO ESF_Device (AdbDeviceId, DeviceName, Brand, Model, DeviceIp, DevicePort, Status, BatteryLevel, CompanyId, DeviceNumber, Sector, EsferaDeviceId, CurrentAdbAddress, LastSeenUTC)
+             VALUES ('192.168.1.64:5555', '2', 'Samsung', 'Galaxy J7 Prime', '192.168.1.63', 5555, 'online', 87, 1, 2, 'junior', ?1, ?2, '2026-11-25T10:00:00Z')",
+            params![A2_ID, ADDR],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO ESF_Device (AdbDeviceId, DeviceName, Brand, Model, DeviceIp, DevicePort, Status, BatteryLevel, CompanyId, DeviceNumber, Sector, EsferaDeviceId, CurrentAdbAddress, LastSeenUTC)
+             VALUES ('5A323K71N', '6', 'Positivo', 'Positivo', '192.168.1.63', 5555, 'online', 0, 1, 6, 'junior', ?1, ?2, '2026-11-25T10:00:00Z')",
+            params![A6_ID, ADDR],
+        ).unwrap();
+        drop(conn);
+        db
+    }
+
+    pub(crate) fn row(db: &Database, id: &str) -> Device {
+        db.get_device_by_esfera_id(id).expect("cadastro")
+    }
+
+    pub(crate) fn online_at(db: &Database, addr: &str) -> Vec<String> {
+        db.get_all_devices().into_iter()
+            .filter(|d| d.status == "online" && d.current_adb_address.as_deref() == Some(addr))
+            .filter_map(|d| d.esfera_device_id)
+            .collect()
+    }
+
+    #[test]
+    fn so_o_aparelho_2_fica_online_no_ip_que_o_dhcp_deu_a_ele() {
+        let db = dhcp_fixture("bind");
+        assert_eq!(db.bind_verified_address(A2_ID, ADDR, Some(91), "2026-11-25T10:05:00Z").unwrap(), 1);
+
+        let a2 = row(&db, A2_ID);
+        assert_eq!((a2.status.as_str(), a2.current_adb_address.as_deref(), a2.ip.as_str(), a2.battery), ("online", Some(ADDR), "192.168.1.63", 91));
+        assert_eq!(a2.name, "2", "nome do Aparelho 2 intacto");
+
+        let a6 = row(&db, A6_ID);
+        assert_eq!(a6.status, "offline");
+        assert_eq!(a6.battery, 0);
+        assert_eq!(a6.current_adb_address, None, "Aparelho 6 perde o vínculo velho");
+        assert_eq!(a6.ip, "", "Aparelho 6 perde o IP velho");
+        assert_eq!(a6.name, "6");
+        assert_eq!(online_at(&db, ADDR), vec![A2_ID.to_string()]);
+    }
+
+    #[test]
+    fn boot_tira_do_ar_quem_divide_o_mesmo_endereco_e_a_sincronizacao_religa_so_o_dono() {
+        let db = dhcp_fixture("boot");
+        assert_eq!(db.sanitize_address_collisions().unwrap(), 2);
+        assert!(online_at(&db, ADDR).is_empty(), "sem prova do ID ninguém fica online no endereço repetido");
+        // Sincronização lê ESF-52005950 em 192.168.1.63:5555.
+        db.process_checkin(A2_ID, ADDR, "192.168.1.63", 5555, "2026-11-25T10:06:00Z", "").unwrap();
+        assert_eq!(online_at(&db, ADDR), vec![A2_ID.to_string()]);
+        let a6 = row(&db, A6_ID);
+        assert_eq!((a6.status.as_str(), a6.current_adb_address.clone()), ("offline", None));
+        // Rodar de novo não estraga nada: endereço único, nada a sanear.
+        assert_eq!(db.sanitize_address_collisions().unwrap(), 0);
+    }
+
+    #[test]
+    fn checkin_de_id_desconhecido_nao_herda_o_cadastro_pelo_ip() {
+        let db = dhcp_fixture("unknown");
+        db.sanitize_address_collisions().unwrap();
+        // Antes: "OR DeviceIp = ?3 OR CurrentAdbAddress = ?1" religava o Aparelho 6.
+        assert_eq!(db.process_checkin("ESF-NOVO0001", ADDR, "192.168.1.63", 5555, "2026-11-25T10:07:00Z", "").unwrap(), 0);
+        assert_eq!(row(&db, A6_ID).status, "offline");
+        assert_eq!(row(&db, A2_ID).status, "offline");
+        // O novo aparelho ganha cadastro próprio, nomeado pelo ID, e os antigos soltam o endereço.
+        db.insert_unknown_device("ESF-NOVO0001", ADDR, "192.168.1.63", 5555, "2026-11-25T10:07:00Z", "").unwrap();
+        let novo = row(&db, "ESF-NOVO0001");
+        assert_eq!(novo.name, "Celular NOVO0001");
+        assert_eq!(online_at(&db, ADDR), vec!["ESF-NOVO0001".to_string()]);
+        assert_eq!(row(&db, A6_ID).current_adb_address, None);
+        assert_eq!(row(&db, A2_ID).current_adb_address, None);
+    }
+
+    #[test]
+    fn checkin_pelo_serial_de_hardware_nao_casa_por_ip() {
+        let db = dhcp_fixture("hw");
+        // ro.serialno cru do Aparelho 2 (sem cadastro por ele): nada casa, nem o Aparelho 6 pelo IP.
+        assert_eq!(db.process_checkin(A2_HW, ADDR, "192.168.1.63", 5555, "2026-11-25T10:08:00Z", "").unwrap(), 0);
+        assert_eq!(row(&db, A6_ID).esfera_device_id.as_deref(), Some(A6_ID));
+    }
+
+    #[test]
+    fn upsert_sem_id_nao_sequestra_cadastro_de_outro_aparelho_pelo_endereco() {
+        let db = dhcp_fixture("upsert");
+        db.sanitize_address_collisions().unwrap();
+        let mut sem_id = row(&db, A6_ID);
+        sem_id.esfera_device_id = None;
+        sem_id.serial = ADDR.to_string();
+        sem_id.status = "online".into();
+        sem_id.battery = 77;
+        db.upsert_device(&sem_id).unwrap();
+        assert_eq!(row(&db, A6_ID).status, "offline", "endereço igual não religa o Aparelho 6");
+        assert_eq!(row(&db, A2_ID).status, "offline");
+    }
+
+    #[test]
+    fn upsert_online_pelo_id_solta_o_endereco_dos_outros() {
+        let db = dhcp_fixture("upsert_id");
+        let mut a2 = row(&db, A2_ID);
+        a2.status = "online".into();
+        a2.battery = 64;
+        db.upsert_device(&a2).unwrap();
+        assert_eq!(online_at(&db, ADDR), vec![A2_ID.to_string()]);
+        assert_eq!(row(&db, A6_ID).current_adb_address, None);
+    }
+
+    #[test]
+    fn edicao_pelo_id_nao_renomeia_o_outro_aparelho_do_mesmo_endereco() {
+        let db = dhcp_fixture("rename");
+        let mut a2 = row(&db, A2_ID);
+        a2.name = "2 - Cobrança".into();
+        db.update_device_config(&a2).unwrap();
+        assert_eq!(row(&db, A2_ID).name, "2 - Cobrança");
+        assert_eq!(row(&db, A6_ID).name, "6", "Aparelho 6 não herda o nome por dividir o endereço velho");
+    }
+
+    #[test]
+    fn id_lido_nao_troca_a_identidade_de_quem_ja_tem_outra() {
+        let db = dhcp_fixture("eid");
+        db.update_device_esfera_id(ADDR, A2_ID).unwrap();
+        assert_eq!(row(&db, A6_ID).esfera_device_id.as_deref(), Some(A6_ID));
+    }
+
+    #[test]
+    fn endereco_de_tunel_ou_loopback_nao_desvincula_por_ip() {
+        assert_eq!(lan_ip_of("127.0.0.1:7779"), "");
+        assert_eq!(lan_ip_of("0.0.0.0"), "");
+        assert_eq!(lan_ip_of("ESF-52005950"), "");
+        assert_eq!(lan_ip_of("52005950023225a3"), "");
+        assert_eq!(lan_ip_of(ADDR), "192.168.1.63");
+        assert_eq!(lan_ip_of("192.168.1.63"), "192.168.1.63");
+    }
+
+    #[test]
+    fn semente_de_boot_nao_recria_o_ip_velho() {
+        let db = dhcp_fixture("seed");
+        db.bind_verified_address(A2_ID, ADDR, None, "2026-11-25T10:09:00Z").unwrap();
+        db.audit_and_heal_device_identities().unwrap();
+        assert_eq!(row(&db, A6_ID).current_adb_address, None, "a tabela fixa (6 e 9 em .63) não volta a gravar o IP");
+        let on = online_at(&db, ADDR);
+        assert!(!on.is_empty() && on.iter().all(|id| id == A2_ID), "só o Aparelho 2 em .63: {:?}", on);
+        assert!(db.get_device_by_esfera_id("ESF-5A337TP0").is_some_and(|d| d.current_adb_address.is_none() && d.status == "offline"),
+            "Aparelho 9 semeado sem o .63 e offline");
     }
 }

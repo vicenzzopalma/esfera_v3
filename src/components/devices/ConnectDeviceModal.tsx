@@ -17,7 +17,7 @@ import { inputCls, SECTOR_OPTIONS, deviceDisplayName } from "./deviceUi";
 interface ConnectDeviceModalProps {
   isOpen: boolean;
   onClose: () => void;
-  usbDevices: { serial: string; state: string; model: string }[];
+  usbDevices: { serial: string; state: string; model: string; esferaDeviceId?: string | null; sameDeviceAs?: string | null }[];
   loadingUsb: boolean;
   existingDevices?: Device[];
   onFetchUsb: () => void;
@@ -111,17 +111,19 @@ export function ConnectDeviceModal({
 
   // Procura o cadastro deste aparelho com comparação exata (evita confundir aparelhos
   // de serial parecido e herdar o nome de outro).
-  const findExisting = (adbSerial: string): Device | undefined => {
+  // Item #40: o ID físico lido na entrada do ADB manda. IP / ip:porta é volátil (DHCP) e nunca
+  // aponta o cadastro: o "192.168.1.63" salvo de um aparelho desligado pode estar com outro celular.
+  const findExisting = (adbSerial: string, esferaDeviceId?: string | null): Device | undefined => {
     const s = adbSerial.trim().toLowerCase();
     if (!s) return undefined;
-    const ip = s.includes(":") ? s.split(":")[0] : "";
+    const id = (esferaDeviceId || "").trim().toLowerCase();
+    if (id) return existingDevices.find((d) => (d.esferaDeviceId || "").trim().toLowerCase() === id);
+    if (s.includes(":") && s.includes(".")) return undefined;
     return existingDevices.find((d) => {
       const ds = (d.serial || "").trim().toLowerCase();
       const da = (d.currentAdbAddress || "").trim().toLowerCase();
-      const di = (d.ip || "").trim().toLowerCase();
       const de = (d.esferaDeviceId || "").trim().toLowerCase();
       if (ds === s || da === s || de === s) return true;
-      if (ip && (di === ip || ds.split(":")[0] === ip || da.split(":")[0] === ip)) return true;
       // ID antigo derivado do serial USB (ESF-<8 primeiros caracteres>).
       const rawDe = de.replace(/^esf-/, "");
       return rawDe.length >= 8 && !rawDe.includes("-") && s.startsWith(rawDe);
@@ -305,7 +307,14 @@ export function ConnectDeviceModal({
                       const safeSerial = String(dev.serial || "");
                       const safeModel = String(dev.model || "Aparelho Android");
                       const view = usbStateView(String(dev.state || ""));
-                      const existing = findExisting(safeSerial);
+                      const existing = findExisting(safeSerial, dev.esferaDeviceId);
+                      // Item #40: o mesmo aparelho físico no cabo e no Wi-Fi aparece duas vezes no ADB.
+                      const twin = dev.sameDeviceAs ? String(dev.sameDeviceAs) : "";
+                      const twinNote = twin
+                        ? safeSerial.includes(":")
+                          ? `Mesmo aparelho do cabo USB (${twin}).`
+                          : `Mesmo aparelho que já responde por Wi-Fi em ${twin}${view.ready ? "" : "; pode ignorar o cabo"}.`
+                        : "";
                       const isIp = safeSerial.includes(":");
                       const linkingThis = busy && linkingSerial === safeSerial;
 
@@ -357,7 +366,10 @@ export function ConnectDeviceModal({
                             </div>
                             <div className="shrink-0">{action}</div>
                           </div>
-                          {view.help && (
+                          {twinNote && (
+                            <p className="rounded-md bg-secondary px-2.5 py-1.5 text-[0.75rem] text-secondary">{twinNote}</p>
+                          )}
+                          {view.help && !(twin && !view.ready) && (
                             <p className="flex items-start gap-1.5 rounded-md bg-amber-500/10 px-2.5 py-1.5 text-[0.75rem] text-amber-700 dark:text-amber-400">
                               <Hand size={12} className="mt-0.5 shrink-0" />
                               <span>{view.help}</span>

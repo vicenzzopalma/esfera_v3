@@ -725,6 +725,17 @@ pub struct AdbDeviceInfo {
     pub model: String,
 }
 
+/// Item #40: de quem é um transporte ADB (`ip:porta` ou USB), decidido SÓ pelo ID físico lido nele.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportOwner {
+    /// O ID lido é o do cadastro esperado.
+    Same,
+    /// O ID lido é de OUTRO aparelho (ex.: DHCP entregou o IP a outro celular).
+    Other(String),
+    /// Não deu para ler o ID: falha fechado, nada é atribuído pelo IP.
+    Unknown,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct EsferaHardwareCaps {
@@ -3078,14 +3089,18 @@ impl AdbManager {
         Ok(None)
     }
 
-    /// O banco já conhece ESTE aparelho (mesmo endereço ou mesmo serial de hardware) por essa identidade?
-    fn db_knows_identity(serial: &str, hw_serial: &str, identity: &str) -> Result<bool, String> {
+    /// O banco já conhece essa identidade legada? Item #40: a identidade legada é DERIVADA do
+    /// `ro.serialno` lido agora no próprio aparelho, então basta o cadastro existir com ela. Exigir que
+    /// o endereço/IP salvo também batesse fazia o aparelho que trocou de IP por DHCP ficar sem ID
+    /// (e cair no casamento por IP com o cadastro de outro).
+    fn db_knows_identity(_serial: &str, _hw_serial: &str, identity: &str) -> Result<bool, String> {
         let fail = |_: rusqlite::Error| "Não foi possível conferir o vínculo atual do aparelho; tente de novo".to_string();
         let connection = rusqlite::Connection::open_with_flags(crate::get_db_path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(fail)?;
         let _ = connection.busy_timeout(Duration::from_secs(2));
         connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM ESF_Device WHERE UPPER(EsferaDeviceId)=UPPER(?1) AND (AdbDeviceId=?2 OR CurrentAdbAddress=?2 OR (?3 <> '' AND UPPER(AdbDeviceId)=UPPER(?3))))",
-            rusqlite::params![identity, serial, hw_serial.trim()], |row| row.get(0)).map_err(fail)
+            "SELECT EXISTS(SELECT 1 FROM ESF_Device WHERE UPPER(EsferaDeviceId)=UPPER(?1))
+                 OR EXISTS(SELECT 1 FROM ESF_DeviceIdentity WHERE UPPER(EsferaDeviceId)=UPPER(?1))",
+            rusqlite::params![identity], |row| row.get(0)).map_err(fail)
     }
 
     /// Algum cadastro já usa este endereço ou este serial de hardware?
@@ -3093,9 +3108,12 @@ impl AdbManager {
         let fail = |_: rusqlite::Error| "Não foi possível conferir o vínculo atual do aparelho; tente de novo".to_string();
         let connection = rusqlite::Connection::open_with_flags(crate::get_db_path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(fail)?;
         let _ = connection.busy_timeout(Duration::from_secs(2));
+        // Item #40: `ip:porta` é volátil; um cadastro velho nesse endereço não prova que é ESTE
+        // aparelho. Por rede só vale o serial de hardware; o serial USB é físico e vale direto.
+        let by_transport = !crate::db::lan_ip_of(serial).is_empty();
         connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM ESF_Device WHERE AdbDeviceId=?1 OR CurrentAdbAddress=?1 OR EsferaDeviceId=?1 OR (?2 <> '' AND UPPER(AdbDeviceId)=UPPER(?2)))",
-            rusqlite::params![serial, hw_serial.trim()], |row| row.get(0)).map_err(fail)
+            "SELECT EXISTS(SELECT 1 FROM ESF_Device WHERE (?3 = 0 AND (AdbDeviceId=?1 OR CurrentAdbAddress=?1)) OR EsferaDeviceId=?1 OR (?2 <> '' AND UPPER(AdbDeviceId)=UPPER(?2)))",
+            rusqlite::params![serial, hw_serial.trim(), by_transport as i32], |row| row.get(0)).map_err(fail)
     }
 
     /// Primeira adoção: só cria "ESF-<uuid>" quando a leitura CONFIRMA ausência e nenhum cadastro usa este
@@ -4331,6 +4349,55 @@ impl AdbManager {
         reverse.map_err(|e| format!("Agente restaurado, mas o encaminhamento de portas falhou: {}", e))
     }
 
+    /// Endereço exato listado no ADB (estado "device") para o alvo: o próprio `ip:porta` ou o mesmo
+    /// host em outra porta. Comparação de host EXATA ("192.168.1.6" não casa "192.168.1.63").
+    pub fn listed_address_for(active: &[AdbDeviceInfo], target: &str, host: &str) -> Option<String> {
+        active.iter()
+            .filter(|d| d.state == "device")
+            .find(|d| d.serial == target)
+            .or_else(|| active.iter().filter(|d| d.state == "device").find(|d| {
+                !host.is_empty() && d.serial.contains(':') && d.serial.rsplit_once(':').map(|(h, _)| h) == Some(host)
+            }))
+            .map(|d| d.serial.clone())
+    }
+
+    /// Item #40: decide de quem é o transporte a partir do ID físico lido nele.
+    /// Sem ID esperado ou sem leitura confiável: `Unknown` (falha fechado, nada é atribuído pelo IP).
+    pub fn transport_owner(expected: Option<&str>, read: Result<Option<String>, String>) -> TransportOwner {
+        match read {
+            Ok(Some(found)) if !found.trim().is_empty() => match expected.map(str::trim).filter(|e| !e.is_empty()) {
+                Some(exp) if exp.eq_ignore_ascii_case(found.trim()) => TransportOwner::Same,
+                _ => TransportOwner::Other(found.trim().to_string()),
+            },
+            _ => TransportOwner::Unknown,
+        }
+    }
+
+    /// Lê o ID físico em `addr` e só então mexe no banco: é deste cadastro -> online (e os outros perdem o
+    /// endereço); é de OUTRO aparelho -> o dono verdadeiro recebe o endereço e este perde o vínculo velho;
+    /// ilegível -> nada muda. Devolve `true` só quando confirmou que `addr` é deste cadastro.
+    pub fn bind_after_identity_check(db: &crate::db::Database, dev: &crate::db::Device, addr: &str) -> bool {
+        let read = Self::read_persistent_device_id(addr);
+        Self::apply_transport_owner(db, dev, addr, Self::transport_owner(dev.esfera_device_id.as_deref(), read))
+    }
+
+    pub fn apply_transport_owner(db: &crate::db::Database, dev: &crate::db::Device, addr: &str, owner: TransportOwner) -> bool {
+        let now = chrono::Utc::now().to_rfc3339();
+        match owner {
+            TransportOwner::Same => {
+                let id = dev.esfera_device_id.clone().unwrap_or_default();
+                db.bind_verified_address(&id, addr, None, &now).is_ok()
+            }
+            TransportOwner::Other(real) => {
+                eprintln!("[ADB] {} agora é do aparelho {} (não de {}): vínculo velho desfeito.", addr, real, dev.name);
+                let _ = db.release_stale_address(dev.id, addr);
+                let _ = db.bind_verified_address(&real, addr, None, &now);
+                false
+            }
+            TransportOwner::Unknown => false,
+        }
+    }
+
     /// Monitor de status: marca devices como offline se check-in expirou
     /// Reconecta automaticamente qualquer device offline que tenha CurrentAdbAddress
     pub fn start_status_monitor(db_conn: std::sync::Arc<crate::db::Database>) {
@@ -4421,11 +4488,12 @@ impl AdbManager {
                     continue;
                 };
 
-                let ip_part = target.split(':').next().unwrap_or(&target);
+                let ip_part = target.split(':').next().unwrap_or(&target).to_string();
 
-                // Se já estiver na lista ativa do ADB como "device", apenas atualiza status no banco
-                if active_list.iter().any(|d| (d.serial == target || d.serial.contains(ip_part)) && d.state == "device") {
-                    let _ = db_conn.mark_device_online(dev.id, &target);
+                // Item #40: estar no ADB nesse ip:porta NÃO prova que é este aparelho (DHCP pode ter
+                // dado o IP a outro). Só marca online quando o ID físico lido ali é o deste cadastro.
+                if let Some(addr) = Self::listed_address_for(&active_list, &target, &ip_part) {
+                    Self::bind_after_identity_check(&db_conn, &dev, &addr);
                     continue;
                 }
 
@@ -4435,12 +4503,14 @@ impl AdbManager {
                 let port = parts.get(1).and_then(|p| p.parse::<i32>().ok()).unwrap_or(5555);
                 let _ = Self::connect_device(ip, port);
 
-                // Se conectou, marca online
+                // Se conectou, confere o ID físico antes de marcar online
+                let mut confirmed = false;
                 if let Ok(active) = Self::list_devices() {
-                    if active.iter().any(|d| (d.serial == target || d.serial.contains(ip)) && d.state == "device") {
-                        let _ = db_conn.mark_device_online(dev.id, &target);
+                    if let Some(addr) = Self::listed_address_for(&active, &target, &ip_part) {
+                        confirmed = Self::bind_after_identity_check(&db_conn, &dev, &addr);
                     }
                 }
+                if !confirmed { continue; }
 
                 // Túneis esfera-agent se reconectam sozinhos — pulam imunidade/serial
                 if crate::adb_tcp::is_tunnel_serial(&target) {
@@ -6780,17 +6850,11 @@ impl AdbManager {
                         if let Ok(o) = run_cmd_timeout(conn_cmd, Duration::from_secs(3)) {
                             let txt = String::from_utf8_lossy(&o.stdout);
                             if txt.contains("connected to") || txt.contains("already connected") {
-                                // Lê o Hardware Serial ro.serialno e atualiza o banco
-                                let mut prop_cmd = create_cmd("adb");
-                                prop_cmd.args(["-s", &target_ip, "shell", "getprop", "ro.serialno"]);
-                                if let Ok(p) = run_cmd_timeout(prop_cmd, Duration::from_secs(3)) {
-                                    let serial_no = String::from_utf8_lossy(&p.stdout).trim().to_string();
-                                    if !serial_no.is_empty() {
-                                        let now = chrono::Utc::now().to_rfc3339();
-                                        let _ = db.process_checkin(&serial_no, &target_ip, &ip_part, 5555, &now, "");
-                                    }
+                                // Item #40: o ID físico lido neste endereço decide de quem ele é agora;
+                                // o cadastro que só tinha o IP velho não é religado às cegas.
+                                if Self::bind_after_identity_check(db, dev, &target_ip) {
+                                    reconnected.push(format!("✓ {} ({})", dev.name, target_ip));
                                 }
-                                reconnected.push(format!("✓ {} ({})", dev.name, target_ip));
                             }
                         }
                     }
@@ -6834,16 +6898,12 @@ impl AdbManager {
             if let Ok(o) = run_cmd_timeout(conn_cmd, Duration::from_secs(3)) {
                 let txt = String::from_utf8_lossy(&o.stdout);
                 if txt.contains("connected to") || txt.contains("already connected") {
-                    let mut prop_cmd = create_cmd("adb");
-                    prop_cmd.args(["-s", &target_addr, "shell", "getprop", "ro.serialno"]);
-                    if let Ok(p) = run_cmd_timeout(prop_cmd, Duration::from_secs(3)) {
-                        let serial_no = String::from_utf8_lossy(&p.stdout).trim().to_string();
-                        if !serial_no.is_empty() {
-                            let now = chrono::Utc::now().to_rfc3339();
-                            let _ = db.process_checkin(&serial_no, &target_addr, &found_ip, 5555, &now, "");
-                            if !reconnected.iter().any(|r| r.contains(&found_ip)) {
-                                reconnected.push(format!("✓ Autodetectado ({})", target_addr));
-                            }
+                    // Item #40: vincula pelo ID físico lido (nunca pelo ro.serialno cru nem pelo IP).
+                    if let Some(pid) = Self::get_persistent_device_id(&target_addr) {
+                        let now = chrono::Utc::now().to_rfc3339();
+                        let _ = db.bind_verified_address(&pid, &target_addr, None, &now);
+                        if !reconnected.iter().any(|r| r.ends_with(&format!("({})", target_addr))) {
+                            reconnected.push(format!("✓ Autodetectado {} ({})", pid, target_addr));
                         }
                     }
                 }
@@ -6975,21 +7035,26 @@ impl AdbManager {
                         ));
                         continue;
                     }
-                    let mut serial_hw = String::new();
-                    let mut prop = create_cmd("adb");
-                    prop.args(["-s", alvo, "shell", "getprop", "ro.serialno"]);
-                    if let Ok(o) = run_cmd_timeout(prop, Duration::from_secs(4)) {
-                        serial_hw = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    // Item #40: quem respondeu nesse IP pode ser OUTRO celular (DHCP). Só vincula
+                    // quando o ID físico lido ali é o deste cadastro.
+                    let owner = Self::transport_owner(dev.esfera_device_id.as_deref(), Self::read_persistent_device_id(alvo));
+                    match owner.clone() {
+                        TransportOwner::Same => {
+                            Self::apply_transport_owner(db, dev, alvo, owner);
+                            return Ok(format!("{} conectado em {}.", nome, alvo));
+                        }
+                        TransportOwner::Other(real) => {
+                            Self::apply_transport_owner(db, dev, alvo, owner);
+                            tentativas.push(format!(
+                                "{}: quem responde neste endereço é outro aparelho (ID {}); o IP de {} mudou. Conecte pelo cabo ou pelo IP novo.",
+                                alvo, real, nome
+                            ));
+                        }
+                        TransportOwner::Unknown => tentativas.push(format!(
+                            "{}: conectou, mas não deu para ler o ID físico; nada foi vinculado. Tente de novo.",
+                            alvo
+                        )),
                     }
-                    let id_checkin = dev
-                        .esfera_device_id
-                        .clone()
-                        .filter(|e| !e.trim().is_empty())
-                        .unwrap_or_else(|| if serial_hw.is_empty() { dev.serial.clone() } else { serial_hw.clone() });
-                    let agora = chrono::Utc::now().to_rfc3339();
-                    let _ = db.process_checkin(&id_checkin, alvo, &host, sock.port(), &agora, &serial_hw);
-                    let _ = db.mark_device_online(dev.id, alvo);
-                    return Ok(format!("{} conectado em {}.", nome, alvo));
                 }
                 Err(e) => tentativas.push(format!("{}: {}", alvo, e)),
             }
@@ -9311,5 +9376,65 @@ mod screen_keep_awake_tests {
         let w = screen_wake_commands().iter().map(|a| a.join(" ")).collect::<Vec<_>>();
         assert!(w.contains(&"input keyevent KEYCODE_WAKEUP".to_string()));
         assert!(w.iter().all(|c| !c.contains("tap") && !c.contains("KEYCODE_BACK")));
+    }
+}
+
+// Item #40: o transporte ADB só vira de um aparelho pelo ID físico lido nele.
+#[cfg(test)]
+mod identity_by_id_transport_tests {
+    use super::*;
+    use crate::db::identity_by_id_tests::{dhcp_fixture, row, online_at, A2_ID, A6_ID, ADDR};
+
+    fn info(serial: &str, state: &str) -> AdbDeviceInfo {
+        AdbDeviceInfo { serial: serial.into(), state: state.into(), model: String::new() }
+    }
+
+    #[test]
+    fn id_lido_decide_o_dono_e_leitura_ruim_falha_fechado() {
+        assert_eq!(AdbManager::transport_owner(Some(A6_ID), Ok(Some(A2_ID.into()))), TransportOwner::Other(A2_ID.into()));
+        assert_eq!(AdbManager::transport_owner(Some("esf-52005950"), Ok(Some(A2_ID.into()))), TransportOwner::Same);
+        assert_eq!(AdbManager::transport_owner(Some(A6_ID), Ok(None)), TransportOwner::Unknown);
+        assert_eq!(AdbManager::transport_owner(Some(A6_ID), Err("device offline".into())), TransportOwner::Unknown);
+        assert_eq!(AdbManager::transport_owner(None, Ok(Some(A2_ID.into()))), TransportOwner::Other(A2_ID.into()));
+    }
+
+    #[test]
+    fn monitor_nao_religa_o_aparelho_6_no_ip_que_agora_e_do_2() {
+        let db = dhcp_fixture("monitor");
+        db.sanitize_address_collisions().unwrap();
+        let a6 = row(&db, A6_ID);
+        // ADB mostra 192.168.1.63:5555 "device"; o ID lido ali é ESF-52005950.
+        let confirmed = AdbManager::apply_transport_owner(&db, &a6, ADDR, TransportOwner::Other(A2_ID.into()));
+        assert!(!confirmed);
+        let a6 = row(&db, A6_ID);
+        assert_eq!((a6.status.as_str(), a6.current_adb_address.clone(), a6.ip.as_str()), ("offline", None, ""));
+        assert_eq!(online_at(&db, ADDR), vec![A2_ID.to_string()], "o dono verdadeiro recebe o endereço");
+    }
+
+    #[test]
+    fn sem_ler_o_id_ninguem_e_ligado_pelo_ip() {
+        let db = dhcp_fixture("unknown_owner");
+        db.sanitize_address_collisions().unwrap();
+        let a6 = row(&db, A6_ID);
+        assert!(!AdbManager::apply_transport_owner(&db, &a6, ADDR, TransportOwner::Unknown));
+        assert!(online_at(&db, ADDR).is_empty());
+    }
+
+    #[test]
+    fn aparelho_2_confirmado_fica_online_sozinho() {
+        let db = dhcp_fixture("same");
+        let a2 = row(&db, A2_ID);
+        assert!(AdbManager::apply_transport_owner(&db, &a2, ADDR, TransportOwner::Same));
+        assert_eq!(online_at(&db, ADDR), vec![A2_ID.to_string()]);
+        assert_eq!(row(&db, A6_ID).status, "offline");
+    }
+
+    #[test]
+    fn host_do_adb_e_comparado_exato() {
+        let lista = vec![info("192.168.1.63:5555", "device"), info("5A323K71N", "offline")];
+        assert_eq!(AdbManager::listed_address_for(&lista, "192.168.1.6:5555", "192.168.1.6"), None, "192.168.1.6 não é 192.168.1.63");
+        assert_eq!(AdbManager::listed_address_for(&lista, ADDR, "192.168.1.63").as_deref(), Some(ADDR));
+        assert_eq!(AdbManager::listed_address_for(&lista, "192.168.1.63:40123", "192.168.1.63").as_deref(), Some(ADDR));
+        assert_eq!(AdbManager::listed_address_for(&lista, "5A323K71N", ""), None, "offline não conta");
     }
 }
