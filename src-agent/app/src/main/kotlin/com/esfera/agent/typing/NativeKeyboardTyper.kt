@@ -1005,6 +1005,7 @@ class NativeKeyboardTyper(
         onCorrection: () -> Unit
     ): Boolean {
         var targetLayer = neededLayer
+        var caseFixes = 0
         for (attempt in 0..2) {
             val curLayer = getLayer()
             if (curLayer != targetLayer) {
@@ -1052,8 +1053,14 @@ class NativeKeyboardTyper(
                 tapSpecialKey(SpecialKey.BACKSPACE, cal, nodeMap, onTouch)
                 onCorrection()
                 awaitFieldEquals(targetId, expected.toString())
-                tapSpecialKey(SpecialKey.SHIFT, cal, nodeMap, onTouch)
-                Thread.sleep(SHIFT_SWITCH_MS)
+                // Depois do Backspace o Gboard recalcula a maiúscula automática sozinho (depois de
+                // emoji ele não liga o Shift, mas ao apagar pode ligar): um Shift fixo a desfaria.
+                // Alterna: na 1ª correção toca Shift; na 2ª confia no estado que o teclado recalculou.
+                if (KeyboardGeometry.tapShiftOnCaseFix(caseFixes)) {
+                    tapSpecialKey(SpecialKey.SHIFT, cal, nodeMap, onTouch)
+                    Thread.sleep(SHIFT_SWITCH_MS)
+                }
+                caseFixes++
                 setShift(ch.isUpperCase())
                 continue
             }

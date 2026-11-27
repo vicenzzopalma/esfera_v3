@@ -4188,8 +4188,22 @@ impl AdbManager {
         let device_id = device.id;
         static ESTADO: LazyLock<std::sync::Mutex<HashMap<i32, (Instant, bool, bool)>>> =
             LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+        // Item 98: teclado padrão trocado refaz o ajuste (correção, linha de números e mapa).
+        static TECLADO: LazyLock<std::sync::Mutex<HashMap<i32, String>>> =
+            LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+        let ime = Self::execute_shell(&serial, INPUT_METHOD_SETTING, 5).map(|v| v.trim().to_string()).unwrap_or_default();
         {
             let mut m = ESTADO.lock().unwrap_or_else(|e| e.into_inner());
+            let mut t = TECLADO.lock().unwrap_or_else(|e| e.into_inner());
+            if keyboard_changed(t.get(&device_id).map(String::as_str), &ime) {
+                if let Some((_, feito, rodando)) = m.get(&device_id).copied() {
+                    if feito && !rodando {
+                        println!("[TECLADO] Teclado padrão mudou em {} ({}): refazendo o ajuste.", serial, ime);
+                        m.remove(&device_id);
+                    }
+                }
+            }
+            if !ime.is_empty() { t.insert(device_id, ime.clone()); }
             if let Some((quando, feito, rodando)) = m.get(&device_id) {
                 if *feito || *rodando || quando.elapsed() < Duration::from_secs(600) {
                     return;
@@ -5676,6 +5690,11 @@ impl AdbManager {
                 if !campanhas.iter().any(|c| Self::device_in_running_campaign(&c.device_ids, dev.esfera_device_id.as_deref(), &dev.serial)) {
                     continue;
                 }
+                // Item 98: aparelho descansando (freio do chip) ou pausado pela guarda de digitação não
+                // envia; puxar o WhatsApp a cada 5 s só impediria Play Store, ajustes do teclado e mapa.
+                let freio = db.get_chips(dev.id).first().map_or(false, |c| matches!(db.chip_brake_rest(c.id), Ok(Some(_))));
+                let pausado = matches!(db.typing_instability(&crate::typing_quality::device_key(&dev)), Ok(Some(_)));
+                if freio || pausado { continue; }
                 let serial = dev.current_adb_address.clone().filter(|a| !a.trim().is_empty()).unwrap_or_else(|| dev.serial.clone());
                 let Some((pkg, user_id)) = Self::last_send_target(&serial) else { continue };
                 let trava = crate::dispatcher::device_operation_lock_for_id(dev.id);
@@ -9041,6 +9060,11 @@ fn parse_rotation_fixes(out: &str) -> Vec<(u32, String)> {
     }).collect()
 }
 
+/// Teclado padrão diferente do último visto (leitura vazia nunca conta como troca).
+fn keyboard_changed(last: Option<&str>, now: &str) -> bool {
+    !now.is_empty() && last.map_or(false, |l| l != now)
+}
+
 /// Ids de `pm list users` ("UserInfo{10:Clone:...} running").
 fn parse_android_users(out: &str) -> Vec<u32> {
     out.lines().filter_map(|l| {
@@ -9323,6 +9347,15 @@ mod corretor_sempre_desligado_tests {
 #[cfg(test)]
 mod correcao_gboard_tests {
     const TELA: &str = r#"<hierarchy><node index="0" text="Correção automática" resource-id="android:id/title" checkable="false" checked="false" bounds="[20,308][251,344]" /><node index="1" text="" resource-id="x" checkable="true" checked="true" bounds="[395,311][460,371]" /><node index="2" text="Capitalização automática" resource-id="android:id/title" checkable="false" checked="false" bounds="[20,415][297,451]" /><node index="3" text="" checkable="true" checked="true" bounds="[395,431][460,491]" /><node index="4" text="Verificação ortográfica" checkable="false" checked="false" bounds="[20,747][271,783]" /><node index="5" text="" checkable="true" checked="false" bounds="[395,763][460,823]" /></hierarchy>"#;
+
+    #[test]
+    fn troca_do_teclado_padrao_refaz_o_ajuste() {
+        let g = "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME";
+        assert!(super::keyboard_changed(Some("com.sec.android.inputmethod/.SamsungKeypad"), g));
+        assert!(!super::keyboard_changed(Some(g), g));
+        assert!(!super::keyboard_changed(None, g));
+        assert!(!super::keyboard_changed(Some(g), ""));
+    }
 
     #[test]
     fn rotacao_automatica_desligada_em_todo_usuario() {

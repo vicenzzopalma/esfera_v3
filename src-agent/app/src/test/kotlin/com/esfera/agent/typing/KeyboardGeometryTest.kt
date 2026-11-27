@@ -205,4 +205,11 @@ class KeyboardGeometryTest {
         assertEquals(t.centerX, cinco.centerX)
         assertTrue(cinco.centerY < t.centerY)
     }
+
+    @Test
+    fun maiuscula_depois_de_emoji_alterna_o_shift_entre_correcoes() {
+        assertTrue(KeyboardGeometry.tapShiftOnCaseFix(0))
+        assertFalse(KeyboardGeometry.tapShiftOnCaseFix(1))
+        assertTrue(KeyboardGeometry.tapShiftOnCaseFix(2))
+    }
 }

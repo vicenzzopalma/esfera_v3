@@ -268,6 +268,9 @@ object KeyboardGeometry {
         } else null
     }
 
+    /** Correção de maiúscula/minúscula: toca Shift só nas correções de número par (0, 2, ...). */
+    fun tapShiftOnCaseFix(previousFixes: Int): Boolean = previousFixes % 2 == 0
+
     /** Como digitar um dígito no Gboard a partir do que o teclado aberto mostra agora (Item 78). */
     enum class GboardDigitStrategy { NODE, NUMBER_ROW_GEOMETRY, TOGGLE_SYMBOLS, LEGACY }
 

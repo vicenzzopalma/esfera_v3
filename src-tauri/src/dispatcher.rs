@@ -1358,7 +1358,10 @@ pub(crate) fn finalize_contact_message(template_text: &str, contact: &crate::db:
     if !missing.is_empty() {
         return Err(format!("variável sem valor para este contato: {}", missing.join(", ")));
     }
-    if let Some(link) = find_link(&text) {
+    // O nome do contato (empresa) vem da planilha e não é link escrito na mensagem.
+    let name = contact.contact_name.trim();
+    let checked = if name.is_empty() { text.clone() } else { text.replace(name, " ") };
+    if let Some(link) = find_link(&checked) {
         return Err(format!("link na mensagem deste contato: {}", link));
     }
     Ok(text)
@@ -1429,19 +1432,29 @@ pub(crate) fn find_link(message: &str) -> Option<String> {
             return Some(lower[i..].split_whitespace().next().unwrap_or(marker).to_string());
         }
     }
-    lower.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'))
-        .find(|word| {
-            if word.trim_matches('.').parse::<std::net::Ipv4Addr>().is_ok() { return true; }
-            let mut pieces = word.trim_matches('.').rsplit('.');
+    message.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+        .find(|original| {
+            let word = original.to_lowercase();
+            let word = word.trim_matches('.');
+            if word.parse::<std::net::Ipv4Addr>().is_ok() { return true; }
+            // Razão social em maiúsculas ("IND.COM", "R.SANTOS") não é endereço (27/11: pausava a campanha).
+            if !original.chars().any(|c| c.is_ascii_lowercase()) { return false; }
+            let mut pieces = word.rsplit('.');
             match (pieces.next(), pieces.next()) {
-                (Some(tld), Some(host)) => tld.len() >= 2 && tld.len() <= 24
-                    && tld.chars().all(|c| c.is_ascii_alphabetic())
+                (Some(tld), Some(host)) => KNOWN_TLDS.contains(&tld)
                     && !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
                 _ => false,
             }
         })
-        .map(|word| word.trim_matches('.').to_string())
+        .map(|word| word.trim_matches('.').to_lowercase())
 }
+
+/// Finais de endereço reconhecidos como link; "palavra.palavra" fora desta lista é texto comum
+/// (abreviação de nome, "R.Santos"). Os compostos (com.br, gov.br...) terminam em "br".
+const KNOWN_TLDS: [&str; 27] = [
+    "com", "net", "org", "br", "io", "me", "app", "info", "biz", "co", "xyz", "online", "site", "store",
+    "tech", "shop", "link", "ly", "gl", "tv", "us", "uk", "de", "pt", "es", "ar", "mx",
+];
 
 const KEEPALIVE_COOLDOWN_SECS: i64 = 90;
 
@@ -3617,6 +3630,15 @@ mod antiban_link_tests {
         assert!(super::contains_link("fale em wa.me/5511999999999"));
         assert!(super::contains_link("acesse exemplo.com.br"));
         assert!(!super::contains_link("Olá, estamos disponíveis para conversar."));
+    }
+    #[test]
+    fn razao_social_com_ponto_nao_vira_link() {
+        for texto in ["Olá R.Santos LTDA", "J.M. Comércio", "IND.COM", "Centro de Lutas R. Santos", "R.SANTOS ME"] {
+            assert!(!super::contains_link(texto), "{}", texto);
+        }
+        assert!(super::contains_link("acesse site.com.br"));
+        assert!(super::contains_link("www.x.com"));
+        assert!(super::contains_link("contato@empresa.com"));
     }
 }
 
