@@ -489,8 +489,6 @@ impl CadenceAiVariation {
     }
 }
 
-/// Itens que recebem IA por ciclo; os demais saem com a variação pré-aprovada.
-const IA_ITENS_POR_CICLO: usize = 12;
 /// Tempo máximo de cada pedido à cadeia de IA.
 const IA_TIMEOUT_SECS: u64 = 120;
 /// Instrução da régua (subordinada às regras fixas do motor de IA).
@@ -570,31 +568,6 @@ pub async fn generate_ai_variation(chain: &[crate::db::AiConfig], cfg: &LiveCade
             ..Default::default()
         },
         _ => CadenceAiVariation::default(),
-    }
-}
-
-/// Variação guardada por item (processo, estágio, assinatura, modelos): o texto de um item
-/// pendente não muda a cada ciclo e a IA não é chamada de novo para ele.
-type AiCacheKey = (i64, String, String, u64);
-static AI_CACHE: std::sync::Mutex<Option<HashMap<AiCacheKey, CadenceAiVariation>>> = std::sync::Mutex::new(None);
-
-fn ai_cache_key(cfg: &LiveCadenceConfig, d: &CadenceDecision) -> AiCacheKey {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    cfg.template_15d.hash(&mut h);
-    cfg.template_30d.hash(&mut h);
-    (d.processo, d.stage.clone().unwrap_or_default(), d.signature.clone(), h.finish())
-}
-
-fn cached_ai_variation(cfg: &LiveCadenceConfig, d: &CadenceDecision) -> Option<CadenceAiVariation> {
-    AI_CACHE.lock().ok()?.as_ref()?.get(&ai_cache_key(cfg, d)).cloned()
-}
-
-fn store_ai_variation(cfg: &LiveCadenceConfig, d: &CadenceDecision, v: CadenceAiVariation) {
-    if let Ok(mut g) = AI_CACHE.lock() {
-        let mapa = g.get_or_insert_with(HashMap::new);
-        if mapa.len() > 5000 { mapa.clear(); }
-        mapa.insert(ai_cache_key(cfg, d), v);
     }
 }
 
@@ -1000,18 +973,6 @@ pub fn plan_cycle(
     cfg: &LiveCadenceConfig,
     dry_run: bool,
 ) -> Result<CycleReport, String> {
-    plan_cycle_with(db, portfolio, vps, cfg, dry_run, &|_| CadenceAiVariation::default())
-}
-
-/// `plan_cycle` com a variação por IA de cada item elegível (`vary`).
-pub fn plan_cycle_with(
-    db: &Database,
-    portfolio: Result<(NaiveDate, Vec<KonfiansaProcessCandidate>), String>,
-    vps: Result<HashMap<String, VpsSuppressionResult>, String>,
-    cfg: &LiveCadenceConfig,
-    dry_run: bool,
-    vary: &dyn Fn(&CadenceDecision) -> CadenceAiVariation,
-) -> Result<CycleReport, String> {
     let (today, cands) = match portfolio {
         Ok(p) => p,
         Err(e) => {
@@ -1044,7 +1005,7 @@ pub fn plan_cycle_with(
         rel.elegiveis += 1;
         *rel.por_estagio.entry(stage.to_string()).or_default() += 1;
         vistos.insert((d.processo, stage.to_string(), d.signature.clone()));
-        let texto = match message_for_with_ai(cfg, d, &vary(d)) {
+        let texto = match message_for(cfg, d) {
             Ok(t) => t,
             Err(e) => {
                 *rel.por_motivo.entry("campo_vazio".into()).or_default() += 1;
@@ -1097,32 +1058,14 @@ pub async fn run_cycle(db: Arc<Database>, force_dry_run: bool) -> Result<CycleRe
         Ok((_, cands)) => fetch_vps_for(cands).await,
         Err(_) => Err("não consultada (Konfiansa falhou)".into()),
     };
-    let db2 = db.clone();
-    let runtime = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        let chain = cadence_ai_chain(&db2, cfg.company_id);
-        let pedidos = std::sync::atomic::AtomicUsize::new(0);
-        let vary = |d: &CadenceDecision| -> CadenceAiVariation {
-            if let Some(v) = cached_ai_variation(&cfg, d) { return v; }
-            // Item já fechado ou aprovado com o mesmo telefone: o texto não muda, sem IA.
-            if !db2.live_cadence_item_needs_text(d.processo, d.stage.as_deref().unwrap_or(""), &d.signature, d.phone.as_deref().unwrap_or("")) {
-                return CadenceAiVariation::default();
-            }
-            if pedidos.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= IA_ITENS_POR_CICLO {
-                return CadenceAiVariation::default();
-            }
-            let v = runtime.block_on(generate_ai_variation(&chain, &cfg, d));
-            store_ai_variation(&cfg, d, v.clone());
-            v
-        };
-        plan_cycle_with(&db2, portfolio, vps, &cfg, dry_run, &vary)
-    }).await.map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || plan_cycle(&db, portfolio, vps, &cfg, dry_run))
+        .await.map_err(|e| e.to_string())?
 }
 
 /// Revalidação na hora do envio: o processo continua elegível no mesmo estágio, com a mesma
 /// assinatura e o mesmo telefone. Telefone diferente volta o item para a fila (30d em Confirmar
 /// lote pede nova aprovação).
-async fn revalidate(db: &Arc<Database>, cfg: &LiveCadenceConfig, item: &LiveCadenceItem) -> Result<(), String> {
+async fn revalidate(db: &Arc<Database>, cfg: &LiveCadenceConfig, item: &LiveCadenceItem) -> Result<CadenceDecision, String> {
     let (today, cands) = fetch_portfolio_for(Some(item.processo)).await.map_err(|e| format!("konfiansa_indisponivel: {}", e))?;
     let vps = fetch_vps_for(&cands).await.map_err(|e| format!("vps_indisponivel: {}", e))?;
     let db2 = db.clone();
@@ -1142,12 +1085,12 @@ async fn revalidate(db: &Arc<Database>, cfg: &LiveCadenceConfig, item: &LiveCade
     }
     let phone = d.phone.clone().unwrap_or_default();
     if phone != item.phone {
-        let texto = message_for_with_ai(cfg, &d, &cached_ai_variation(cfg, &d).unwrap_or_default())?;
+        let texto = message_for(cfg, &d)?;
         let status = initial_item_status(&item.stage, false, &cfg.mode_30d);
         db.live_cadence_upsert_item(d.processo, d.situacao, &d.cnpj, &d.empresa, &item.stage, &phone, &d.titulos_lines, &d.signature, &texto, status)?;
         return Err("telefone_trocado".into());
     }
-    Ok(())
+    Ok(d)
 }
 
 /// Até quantos envios uma rodada do agendador faz (o intervalo entre eles vem da fila da rede).
@@ -1175,26 +1118,66 @@ pub fn interleave_by_stage(items: Vec<LiveCadenceItem>, last_sent_stage: Option<
     out
 }
 
+// Serializa as rodadas de envio (a variação por IA é gerada dentro da rodada).
+static RODADA_ENVIO: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn approved_message_with_variation(item: &LiveCadenceItem, ai: &CadenceAiVariation) -> Result<String, String> {
+    let aprovado = &item.message;
+    match item.stage.as_str() {
+        "30d" => {
+            let cnpj = fmt_document(&item.cnpj);
+            let conferir = |texto: &str| verify_30d_invariants(texto, &item.empresa, &cnpj, item.processo, &item.titulos);
+            conferir(aprovado)?;
+            if let Some(fechamento) = ai.closing.as_deref() {
+                let core = render_30d_core(&item.empresa, &cnpj, item.processo, &item.titulos);
+                let variado = format!("{core}\n\n{fechamento}");
+                if conferir(&variado).is_ok() {
+                    return Ok(variado);
+                }
+            }
+        }
+        "15d" => {
+            if let Some(variado) = ai.text_15d.as_ref() {
+                let empresa = item.empresa.trim();
+                let tem_sair = aprovado.split(|c: char| !c.is_alphanumeric())
+                    .any(|palavra| palavra.eq_ignore_ascii_case("sair"));
+                if !tem_sair && valid_15d_variant(variado)
+                    && (empresa.is_empty() || aprovado.contains(empresa) == variado.contains(empresa))
+                {
+                    return Ok(variado.clone());
+                }
+            }
+        }
+        _ => return Err("estágio inválido".into()),
+    }
+    Ok(aprovado.clone())
+}
+
 /// Envia os itens aprovados (régua ligada, fora da simulação, dentro da janela comercial).
 pub async fn send_approved_items(db: Arc<Database>) -> Result<usize, String> {
+    let _rodada = RODADA_ENVIO.lock().await;
     let cfg = db.live_cadence_config();
     if !cfg.enabled || cfg.dry_run || !crate::dispatcher::within_send_window() {
         return Ok(0);
     }
+    let chain = cadence_ai_chain(&db, cfg.company_id);
     let mut enviados = 0;
     let fila = interleave_by_stage(db.live_cadence_items_with_status("approved"), db.live_cadence_last_sent_stage().as_deref());
     for item in fila.into_iter().take(ENVIOS_POR_RODADA) {
-        if let Err(motivo) = revalidate(&db, &cfg, &item).await {
-            if motivo.starts_with("konfiansa_indisponivel") || motivo.starts_with("vps_indisponivel") {
-                db.live_cadence_log("erro", "revalidacao_falhou", &motivo);
-                return Err(motivo);
+        let decisao = match revalidate(&db, &cfg, &item).await {
+            Ok(decisao) => decisao,
+            Err(motivo) => {
+                if motivo.starts_with("konfiansa_indisponivel") || motivo.starts_with("vps_indisponivel") {
+                    db.live_cadence_log("erro", "revalidacao_falhou", &motivo);
+                    return Err(motivo);
+                }
+                if motivo != "telefone_trocado" {
+                    let _ = db.live_cadence_set_status(item.item_id, &["approved"], "bloqueado", &motivo);
+                }
+                db.live_cadence_log("info", "revalidacao", &format!("processo {}: {}", item.processo, motivo));
+                continue;
             }
-            if motivo != "telefone_trocado" {
-                let _ = db.live_cadence_set_status(item.item_id, &["approved"], "bloqueado", &motivo);
-            }
-            db.live_cadence_log("info", "revalidacao", &format!("processo {}: {}", item.processo, motivo));
-            continue;
-        }
+        };
         let db_pick = db.clone();
         let (cfg_pick, phone_pick) = (cfg.clone(), item.phone.clone());
         let (choice, devices) = tokio::task::spawn_blocking(move || pick_device_for(&db_pick, &cfg_pick, &phone_pick))
@@ -1212,14 +1195,33 @@ pub async fn send_approved_items(db: Arc<Database>) -> Result<usize, String> {
             }
         };
         let Some(device) = devices.into_iter().find(|d| d.id == device_id) else { continue };
+        let ai = generate_ai_variation(&chain, &cfg, &decisao).await;
+        if db.live_cadence_config() != cfg || !crate::dispatcher::within_send_window() {
+            break;
+        }
+        if !db.live_cadence_item(item.item_id).is_some_and(|atual|
+            atual.status == "approved" && atual.phone == item.phone && atual.message == item.message
+        ) || db.live_cadence_excluded_phone(&item.phone) {
+            continue;
+        }
+        let texto = match approved_message_with_variation(&item, &ai) {
+            Ok(texto) => texto,
+            Err(motivo) => {
+                db.live_cadence_set_status(item.item_id, &["approved"], "bloqueado", &motivo)?;
+                continue;
+            }
+        };
         let serial = device_serial_of(&device);
         if let Ok(mut g) = LAST_CADENCE_DEVICE.lock() { *g = Some(device.id); }
         db.live_cadence_log("info", "aparelho", &format!("processo {}: {} por {}", item.processo, device.name, como));
         let campanha = db.ensure_live_cadence_campaign(cfg.company_id, &item.stage)?;
-        let res = crate::dispatcher::send_cadence_message(db.clone(), device.clone(), serial.clone(), item.phone.clone(), item.message.clone(), campanha).await;
+        let res = crate::dispatcher::send_cadence_message(db.clone(), device.clone(), serial.clone(), item.phone.clone(), texto.clone(), campanha).await;
         match res {
             Ok(()) => {
-                db.live_cadence_mark_sent(item.item_id, campanha)?;
+                if let Err(e) = db.live_cadence_mark_sent(item.item_id, campanha, &texto) {
+                    let _ = db.live_cadence_set_status(item.item_id, &["approved"], "incerto", "falha ao registrar envio confirmado");
+                    return Err(e);
+                }
                 enviados += 1;
                 let logon = crate::config::load_config().konfiansa_logon;
                 let it = item.clone();
@@ -2135,7 +2137,7 @@ mod ia_variacao_tests {
     }
 
     #[test]
-    fn ia_plan_cycle_usa_a_variacao_e_o_item_guarda_o_texto() {
+    fn regua_guarda_a_base_e_varia_so_o_fechamento_no_envio() {
         let path = std::env::temp_dir().join(format!("esfera_regua_ia_{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
@@ -2147,12 +2149,24 @@ mod ia_variacao_tests {
             cobrancas: vec![], telefones: vec!["75988052539".into()],
         };
         let vps: HashMap<String, VpsSuppressionResult> = [("00000000000100".to_string(), VpsSuppressionResult::default())].into_iter().collect();
-        let vary = |_: &CadenceDecision| CadenceAiVariation { closing: Some("Agradecemos pela atenção.".into()), text_15d: None };
-        let rel = plan_cycle_with(&db, Ok((hoje, vec![cand])), Ok(vps), &cfg, true, &vary).unwrap();
+        let rel = plan_cycle(&db, Ok((hoje, vec![cand])), Ok(vps), &cfg, true).unwrap();
         assert_eq!(rel.itens, 1);
         let item = db.live_cadence_items(10).into_iter().next().unwrap();
-        assert!(item.message.starts_with("Aviso de Negativação e Protesto\n\nPrezado(a) ") && item.message.ends_with("desconsiderar.\n\nAgradecemos pela atenção."), "{}", item.message);
-        assert!(db.live_cadence_item_needs_text(77, "30d", &item.signature, &item.phone), "simulação ainda pode mudar");
+        assert_eq!(approved_message_with_variation(&item, &CadenceAiVariation::default()).unwrap(), item.message);
+        let ai = CadenceAiVariation { closing: Some("Agradecemos pela atenção.".into()), text_15d: None };
+        let variado = approved_message_with_variation(&item, &ai).unwrap();
+        let (bloco, _) = item.message.rsplit_once("\n\n").unwrap();
+        assert_eq!(variado, format!("{bloco}\n\nAgradecemos pela atenção."));
+        let invalido = CadenceAiVariation { closing: Some("Pague R$ 50.".into()), text_15d: None };
+        assert_eq!(approved_message_with_variation(&item, &invalido).unwrap(), item.message);
+        let mut lembrete = item;
+        lembrete.stage = "15d".into();
+        lembrete.message = DEFAULT_TEMPLATE_15D.into();
+        let variado = "Sua fatura está vencida. Após a quitação, o sistema da TECNOPONTO será liberado. Se já pagou, envie o comprovante.";
+        let ai = CadenceAiVariation { text_15d: Some(variado.into()), ..Default::default() };
+        assert_eq!(approved_message_with_variation(&lembrete, &ai).unwrap(), variado);
+        lembrete.message.push_str("\n\nResponda SAIR para cancelar.");
+        assert_eq!(approved_message_with_variation(&lembrete, &ai).unwrap(), lembrete.message);
         drop(db);
         let _ = std::fs::remove_file(path);
     }

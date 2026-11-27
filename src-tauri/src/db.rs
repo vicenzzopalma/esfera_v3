@@ -9738,7 +9738,7 @@ impl Database {
             return Ok(id);
         }
         if st == "approved" && fone == phone {
-            // Prévia aprovada não muda: sai exatamente o texto que foi aprovado.
+            // Preserva a base aprovada para o fallback na hora do envio.
             conn.execute("UPDATE ESF_LiveCadenceItem SET Situacao=?2, UpdatedAt=datetime('now') WHERE ItemId=?1", params![id, situacao]).map_err(|e| e.to_string())?;
             return Ok(id);
         }
@@ -9747,21 +9747,6 @@ impl Database {
             params![id, situacao, cnpj, empresa, phone, titulos_json, message, status],
         ).map_err(|e| e.to_string())?;
         Ok(id)
-    }
-
-    /// O ciclo vai (re)gravar o texto deste item? Fechado, pulado ou aprovado com o mesmo telefone
-    /// mantém o texto (então não vale pedir variação à IA).
-    pub fn live_cadence_item_needs_text(&self, processo: i64, stage: &str, signature: &str, phone: &str) -> bool {
-        self.ensure_live_cadence_tables();
-        let atual: Option<(String, String)> = self.conn().query_row(
-            "SELECT Status, Phone FROM ESF_LiveCadenceItem WHERE Processo=?1 AND Stage=?2 AND Signature=?3",
-            params![processo, stage, signature], |r| Ok((r.get(0)?, r.get(1)?)),
-        ).optional().unwrap_or(None);
-        match atual {
-            None => true,
-            Some((st, _)) if CADENCE_DONE.contains(&st.as_str()) || st == "skipped" => false,
-            Some((st, fone)) => !(st == "approved" && fone == phone),
-        }
     }
 
     /// Muda o status de um item que esteja num dos status `from`. Devolve se mudou.
@@ -9920,21 +9905,22 @@ impl Database {
     }
 
     /// Envio confirmado: contato enviado na campanha de sistema (para retornos e relatório) e item fechado.
-    pub fn live_cadence_mark_sent(&self, item_id: i64, campaign_id: i32) -> Result<(), String> {
+    pub fn live_cadence_mark_sent(&self, item_id: i64, campaign_id: i32, message: &str) -> Result<(), String> {
         let item = self.live_cadence_item(item_id).ok_or("item da régua não encontrado")?;
         let conn = self.conn();
-        conn.execute(
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute(
             "INSERT INTO ESF_Contact(CampaignId,ContactName,Phone,Status,SentAt,Document,SentMessage) VALUES(?1,?2,?3,'sent',datetime('now'),?4,?5)",
-            params![campaign_id, item.empresa, item.phone, item.cnpj, item.message],
+            params![campaign_id, item.empresa, item.phone, item.cnpj, message],
         ).map_err(|e| e.to_string())?;
-        let contact = conn.last_insert_rowid();
-        conn.execute(
-            "UPDATE ESF_LiveCadenceItem SET Status='sent', SentAt=datetime('now'), UpdatedAt=datetime('now'), ContactId=?2 WHERE ItemId=?1",
-            params![item_id, contact],
+        let contact = tx.last_insert_rowid();
+        tx.execute(
+            "UPDATE ESF_LiveCadenceItem SET Status='sent', SentAt=datetime('now'), UpdatedAt=datetime('now'), ContactId=?2, Message=?3 WHERE ItemId=?1",
+            params![item_id, contact, message],
         ).map_err(|e| e.to_string())?;
-        conn.execute("UPDATE ESF_Campaign SET SentContacts=(SELECT COUNT(*) FROM ESF_Contact WHERE CampaignId=?1 AND Status='sent'), TotalContacts=(SELECT COUNT(*) FROM ESF_Contact WHERE CampaignId=?1), UpdatedAt=datetime('now') WHERE CampaignId=?1",
+        tx.execute("UPDATE ESF_Campaign SET SentContacts=(SELECT COUNT(*) FROM ESF_Contact WHERE CampaignId=?1 AND Status='sent'), TotalContacts=(SELECT COUNT(*) FROM ESF_Contact WHERE CampaignId=?1), UpdatedAt=datetime('now') WHERE CampaignId=?1",
             params![campaign_id]).map_err(|e| e.to_string())?;
-        Ok(())
+        tx.commit().map_err(|e| e.to_string())
     }
 
     /// Referência do histórico gravado no Konfiansa (ou o erro), no item.
@@ -10010,7 +9996,13 @@ mod live_cadence_db_tests {
         assert_eq!(db.ensure_live_cadence_campaign(1, "30d").unwrap(), c, "campanha de sistema única");
         assert_eq!(db.campaign_konfiansa_credor(c), 598);
         let id = item(&db, "30d", "5575988052539", "approved");
-        db.live_cadence_mark_sent(id, c).unwrap();
+        db.live_cadence_mark_sent(id, c, "texto efetivamente enviado").unwrap();
+        assert_eq!(db.live_cadence_item(id).unwrap().message, "texto efetivamente enviado");
+        let registrado: String = db.conn().query_row(
+            "SELECT SentMessage FROM ESF_Contact WHERE CampaignId=?1 AND Status='sent'",
+            params![c], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(registrado, "texto efetivamente enviado");
         assert!(db.live_cadence_sent_signatures().contains(&(1, "30d".to_string(), "sig1".to_string())));
         assert!(db.live_cadence_recent_cnpj_sends().contains_key("00000000000100"));
         assert_eq!(db.get_contacts(c).iter().filter(|x| x.status == "sent").count(), 1);
@@ -10052,7 +10044,7 @@ mod live_cadence_db_tests {
         assert_eq!(db.live_cadence_campaign_id(1, "15d"), Some(c));
         assert!(db.campaign_device_last_sent(c).is_empty());
         let id = db.live_cadence_upsert_item(1, 48, "1", "E", "15d", "5575988052539", &[], "x", "t", "approved").unwrap();
-        db.live_cadence_mark_sent(id, c).unwrap();
+        db.live_cadence_mark_sent(id, c, "t").unwrap();
         assert_eq!(db.live_cadence_last_sent_stage().as_deref(), Some("15d"));
     }
 }
