@@ -72,6 +72,7 @@ const LOCAL_ONLY_COMMANDS = new Set([
   "force_adb_connect_device",
   "get_crm_chips",
   "pair_and_connect_adb_device",
+  "pair_whatsapp_by_code",
   "link_usb_to_wireless",
   "get_devices",
   "restart_adb_server",

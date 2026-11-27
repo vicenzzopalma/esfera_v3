@@ -302,6 +302,7 @@ pub fn run() {
             launch_virtual_display_stream,
             send_intent_to_display,
             open_whatsapp_app,
+            pair_whatsapp_by_code,
             launch_camera_stream,
             inject_virtual_camera,
             inject_virtual_camera_region,
