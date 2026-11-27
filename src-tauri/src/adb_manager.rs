@@ -5500,11 +5500,18 @@ impl AdbManager {
             None => Some("pausado: teclado não identificado"),
         };
         let (_, access, _) = Self::parse_agent_capabilities(&probe);
-        let accessibility_issue = match access.as_str() {
-            "ok" => None,
-            "missing" => Some("falta a permissão de acessibilidade do Esfera Agent"),
-            "caido" | "ligando" => Some("serviço de acessibilidade do Esfera Agent indisponível"),
-            _ => Some("acessibilidade do Esfera Agent sem confirmação"),
+        let accessibility_issue = match accessibility_pause_reason(&access) {
+            Ok(reason) => reason,
+            Err(alerta) => {
+                // 27/11: no Android 8 (Samsung .28, .78, .63) a confirmação não vem e a guarda pausava
+                // aparelhos que digitam bem. Sem confirmação vira só alerta; a pausa fica para falha real.
+                static AVISADOS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+                    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+                if AVISADOS.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
+                    eprintln!("[DIGITACAO] Alerta em {}: {} (o aparelho segue no disparo).", serial, alerta);
+                }
+                None
+            }
         };
         let issue = match (ime_issue, accessibility_issue) {
             (Some(ime), Some(access)) => Some(format!("{}; {}", ime, access)),
@@ -9060,6 +9067,17 @@ fn parse_rotation_fixes(out: &str) -> Vec<(u32, String)> {
     }).collect()
 }
 
+/// Estado da acessibilidade do agente: `Ok(Some)` pausa, `Ok(None)` segue e `Err` é só alerta
+/// (sem confirmação, como no Android 8).
+fn accessibility_pause_reason(access: &str) -> Result<Option<&'static str>, &'static str> {
+    match access {
+        "ok" => Ok(None),
+        "missing" => Ok(Some("falta a permissão de acessibilidade do Esfera Agent")),
+        "caido" | "ligando" => Ok(Some("serviço de acessibilidade do Esfera Agent indisponível")),
+        _ => Err("acessibilidade do Esfera Agent sem confirmação"),
+    }
+}
+
 /// Teclado padrão diferente do último visto (leitura vazia nunca conta como troca).
 fn keyboard_changed(last: Option<&str>, now: &str) -> bool {
     !now.is_empty() && last.map_or(false, |l| l != now)
@@ -9347,6 +9365,15 @@ mod corretor_sempre_desligado_tests {
 #[cfg(test)]
 mod correcao_gboard_tests {
     const TELA: &str = r#"<hierarchy><node index="0" text="Correção automática" resource-id="android:id/title" checkable="false" checked="false" bounds="[20,308][251,344]" /><node index="1" text="" resource-id="x" checkable="true" checked="true" bounds="[395,311][460,371]" /><node index="2" text="Capitalização automática" resource-id="android:id/title" checkable="false" checked="false" bounds="[20,415][297,451]" /><node index="3" text="" checkable="true" checked="true" bounds="[395,431][460,491]" /><node index="4" text="Verificação ortográfica" checkable="false" checked="false" bounds="[20,747][271,783]" /><node index="5" text="" checkable="true" checked="false" bounds="[395,763][460,823]" /></hierarchy>"#;
+
+    #[test]
+    fn acessibilidade_sem_confirmacao_nao_pausa() {
+        assert_eq!(super::accessibility_pause_reason("ok"), Ok(None));
+        assert!(matches!(super::accessibility_pause_reason("missing"), Ok(Some(_))));
+        assert!(matches!(super::accessibility_pause_reason("caido"), Ok(Some(_))));
+        assert!(super::accessibility_pause_reason("").is_err());
+        assert!(super::accessibility_pause_reason("desconhecido").is_err());
+    }
 
     #[test]
     fn troca_do_teclado_padrao_refaz_o_ajuste() {
