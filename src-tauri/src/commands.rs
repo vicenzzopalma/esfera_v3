@@ -4792,6 +4792,19 @@ pub async fn open_whatsapp_app(state: State<'_, AppState>, token: String, serial
 }
 
 #[tauri::command]
+pub async fn pair_whatsapp_by_code(
+    state: State<'_, AppState>,
+    token: String,
+    serial: String,
+    code: String,
+) -> Result<(), String> {
+    authorize_device_serial(&state, &token, &serial)?;
+    tauri::async_runtime::spawn_blocking(move || AdbManager::pair_whatsapp_by_code(&serial, &code))
+        .await
+        .map_err(|_| "A operação de pareamento foi interrompida.".to_string())?
+}
+
+#[tauri::command]
 pub async fn send_intent_to_display(
     state: State<'_, AppState>, token: String,
     serial: String,

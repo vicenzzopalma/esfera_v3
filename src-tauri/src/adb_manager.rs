@@ -2053,6 +2053,10 @@ impl AdbManager {
         url.contains("whatsapp") || url.contains("wa.me")
     }
 
+    pub fn pair_whatsapp_by_code(serial: &str, code: &str) -> Result<(), String> {
+        whatsapp_pairing::pair(serial, code)
+    }
+
     /// Abre o WhatsApp pelo inicializador, na tela em que ele estiver, sem link e sem número.
     pub fn open_whatsapp_app(serial: &str) -> Result<String, String> {
         let target_serial = Self::resolve_target_serial(serial).unwrap_or_else(|_| serial.to_string());
@@ -6182,6 +6186,7 @@ impl AdbManager {
                     parent: parents.last().copied(),
                     enabled: attr(seg, "enabled") != "false",
                     visible: attr(seg, "visible-to-user") != "false",
+                    focused: attr(seg, "focused") == "true",
                     cx: (bounds[0] + bounds[2]) / 2,
                     cy: (bounds[1] + bounds[3]) / 2,
                 });
@@ -9072,6 +9077,8 @@ mod correcao_gboard_tests {
     }
 }
 
+mod whatsapp_pairing;
+
 /// Nó da árvore de UI (uiautomator) usado para conferir telas do WhatsApp.
 struct UiNode {
     rid: String,
@@ -9082,6 +9089,7 @@ struct UiNode {
     parent: Option<usize>,
     enabled: bool,
     visible: bool,
+    focused: bool,
     cx: i32,
     cy: i32,
 }
