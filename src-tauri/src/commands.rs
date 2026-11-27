@@ -4888,8 +4888,42 @@ pub async fn get_devices_runtime_health(state: State<'_, AppState>, token: Strin
     if session.role != "master" && session.company_id != Some(company_id) {
         return Err("Acesso negado aos aparelhos de outra empresa.".into());
     }
-    let serials: Vec<String> = state.db.get_devices(company_id).into_iter().map(|d| d.serial).collect();
-    Ok(AdbManager::runtime_health_for(&serials))
+    let devices = state.db.get_devices(company_id);
+    let serials: Vec<String> = devices.iter().map(|d| d.serial.clone()).collect();
+    let mut health = AdbManager::runtime_health_for(&serials);
+    for (row, device) in health.iter_mut().zip(&devices) {
+        row.typing_pause_reason = state.db.typing_block_reason(&crate::typing_quality::device_key(device))
+            .unwrap_or_else(|_| Some("pausado: guarda da digitação indisponível".into()));
+    }
+    Ok(health)
+}
+
+#[tauri::command]
+pub async fn recalibrate_device_typing(state: State<'_, AppState>, token: String, device_id: i32) -> Result<(), String> {
+    let session = validate_session(&state.sessions, &token)?;
+    if !matches!(session.role.as_str(), "master" | "gestor") {
+        return Err("Apenas o gestor pode recalibrar a digitação.".into());
+    }
+    let device = authorize_device_access(&state, &token, device_id)?;
+    if device.status != "online" {
+        return Err("O aparelho precisa estar online para recalibrar.".into());
+    }
+    let db = state.db.clone();
+    let guard = crate::dispatcher::device_operation_lock_for_id(device.id).try_lock_owned()
+        .map_err(|_| "O aparelho está ocupado. Tente novamente.".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        let serial = device_serial(&device);
+        let key = crate::typing_quality::device_key(&device);
+        if let Some(reason) = AdbManager::refresh_typing_capability(&db, &device, &serial)? {
+            return Err(reason);
+        }
+        let details = AdbManager::map_native_keyboard(&db, &device, &serial)?;
+        if !crate::typing_quality::verified_calibration(&details) {
+            return Err("A calibração não confirmou os dígitos. Atualize o Esfera Agent.".into());
+        }
+        db.mark_typing_calibrated(&key).map_err(|e| e.to_string())
+    }).await.map_err(|e| e.to_string())?
 }
 
 /// Instala o APK do agente empacotado em um aparelho, com a trava dele livre (nunca no meio de um envio).

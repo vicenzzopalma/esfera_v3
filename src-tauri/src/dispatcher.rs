@@ -1613,6 +1613,11 @@ fn device_serial(d: &crate::db::Device) -> &str {
     d.current_adb_address.as_deref().filter(|a| !a.trim().is_empty()).unwrap_or(&d.serial)
 }
 
+fn typing_block_reason(db: &Database, device: &crate::db::Device) -> Option<String> {
+    db.typing_block_reason(&crate::typing_quality::device_key(device))
+        .unwrap_or_else(|_| Some("pausado: guarda da digitação indisponível".into()))
+}
+
 fn device_ready_for_campaign(d: &crate::db::Device, campaign: &crate::db::Campaign) -> bool {
     if d.status != "online" || d.company_id != campaign.company_id {
         return false;
@@ -2085,6 +2090,9 @@ async fn dispatch_claimed_contact(
         send_serial = serial.clone();
         // Gerenciador central de rede: aparelho com rota pausada (vazamento ou pausa
         // manual) sai desta rodada; os demais aparelhos seguem normalmente.
+        if typing_block_reason(&db_arc, &target_device).is_some() {
+            return DispatchStep::Blocked;
+        }
         if let Some(reason) = db_arc.network_send_block_reason(device_id) {
             mark_device_unavailable(&serial, 30);
             emit_network_warning(&db_arc, &campaign, &app_handle, WaitNotice::new(
@@ -2226,6 +2234,7 @@ async fn dispatch_claimed_contact(
             });
         }
         reached_send = true;
+        let typing_device = target_device.clone();
         let send_res = spawn_blocking(move || {
             // As duas travas vivem até o fim do envio, mesmo se a tarefa de cima for cancelada.
             let _network_guard = network_guard;
@@ -2289,8 +2298,7 @@ async fn dispatch_claimed_contact(
                     && within_send_window()
                     && !db_last.is_opted_out(company_last, &phone2),
             );
-            let _ = AdbManager::ensure_native_keyboard_restored(&serial);
-            let result = AdbManager::send_whatsapp_parts(&serial, &phone2, &parts, None, &check);
+            let result = AdbManager::send_guarded_whatsapp_parts(&db_last, &typing_device, &serial, &phone2, &parts, &check);
             record_send_source(&db_last, attempt, &serial);
             if let Err(ref e) = result {
                 if e.starts_with("CONTA_RESTRITA:") {
@@ -2637,7 +2645,10 @@ impl Dispatcher {
                     Err(_) => continue,
                 };
 
-                let plan = device_work_plan(&active_campaigns, &all_devices);
+                let eligible_devices: Vec<_> = all_devices.into_iter()
+                    .filter(|device| typing_block_reason(&db_arc, device).is_none())
+                    .collect();
+                let plan = device_work_plan(&active_campaigns, &eligible_devices);
                 let campaigns_with_ready: std::collections::HashSet<i32> = plan
                     .iter()
                     .flat_map(|(_, cs)| cs.iter().map(|c| c.id))
@@ -2706,7 +2717,7 @@ impl Dispatcher {
             let busy_before = db.get_running_campaigns().map(|cs| cs.iter().any(|c| c.company_id == company && c.device_ids.iter().any(|id| id == &device.serial || device.esfera_device_id.as_deref() == Some(id.as_str())))).unwrap_or(true);
             if !confirmation_allowed(within_send_window(), busy_before) || db.chip_cooldown_seconds(chips[0].id).unwrap_or(u64::MAX) > 0 { continue; }
             // Aparelho com rede pausada (vazamento/manual) também não envia confirmação agora.
-            if db.network_send_block_reason(device.id).is_some() { continue; }
+            if db.network_send_block_reason(device.id).is_some() || typing_block_reason(&db, &device).is_some() { continue; }
             let network_guard = crate::network_manager::gate_for(&db, device.id).lock().await;
             if db.network_limit_wait().unwrap_or(30) > 0 { continue; }
             // Portão da rede → aparelho; aparelho ocupado solta o portão e a confirmação fica para a próxima rodada.
@@ -2740,9 +2751,10 @@ impl Dispatcher {
             let device2 = device.clone();
             let result = spawn_blocking(move || {
                 let _network_guard = network_guard;
+                let _device_guard = _guard;
                 prepare_temp_contact_for_send(&serial, &phone);
                 let check = || confirmation_allowed(within_send_window(), db2.get_running_campaigns().map(|cs| cs.iter().any(|c| c.company_id == company && c.device_ids.iter().any(|id| id == &device2.serial || device2.esfera_device_id.as_deref() == Some(id.as_str())))).unwrap_or(true));
-                let outcome = AdbManager::send_whatsapp_parts(&serial, &phone, &[text], None, &check);
+                let outcome = AdbManager::send_guarded_whatsapp_parts(&db2, &device2, &serial, &phone, &[text], &check);
                 record_send_source(&db2, attempt, &serial);
                 outcome
             }).await;
@@ -3034,7 +3046,7 @@ pub async fn send_manual_message(db: Arc<Database>, device: crate::db::Device, s
             attempt
         };
         prepare_temp_contact_for_send(&serial, &phone);
-        let result = AdbManager::send_whatsapp_parts(&serial, &phone, &parts, None, &check);
+        let result = AdbManager::send_guarded_whatsapp_parts(&db, &device, &serial, &phone, &parts, &check);
         record_send_source(&db, attempt, &serial);
         if let Err(ref e) = result {
             if e.starts_with("CONTA_RESTRITA:") {
@@ -3065,6 +3077,7 @@ pub fn cadence_bench_device(serial: &str, seconds: u64) {
 /// (trava que não passa sozinha logo, segundos de espera). Sem tocar no aparelho.
 pub fn cadence_device_readiness(db: &Database, device: &crate::db::Device) -> (Option<String>, u64) {
     let serial = device_serial(device);
+    if let Some(reason) = typing_block_reason(db, device) { return (Some(reason), 0); }
     if let Some(reason) = db.network_send_block_reason(device.id) {
         return (Some(format!("rede pausada: {}", reason)), 0);
     }
@@ -3158,8 +3171,7 @@ pub async fn send_cadence_message(db: Arc<Database>, device: crate::db::Device, 
             attempt
         };
         prepare_temp_contact_for_send(&serial, &phone);
-        let _ = AdbManager::ensure_native_keyboard_restored(&serial);
-        let result = AdbManager::send_whatsapp_parts(&serial, &phone, &parts, None, &check);
+        let result = AdbManager::send_guarded_whatsapp_parts(&db, &device, &serial, &phone, &parts, &check);
         record_send_source(&db, attempt, &serial);
         if let Err(ref e) = result {
             if e.starts_with("CONTA_RESTRITA:") {

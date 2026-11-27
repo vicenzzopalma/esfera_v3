@@ -25,3 +25,10 @@ Em campo sintético do agente, registrar os retângulos e rótulos do alternador
 1. Verificar migração, métricas idempotentes, janelas, pausa, recalibração e seleção de outro aparelho com dados sintéticos. Verificar a falha de troca de camada e a digitação com e sem fileira numérica, incluindo uma falha após parte confirmada.
 2. Pedir a janela para cada build pesado. Compilar o executável com o Esfera fechado e gerar um único APK incluindo os Itens 70, 73 e 78.
 3. Confirmar o mesmo certificado do agente instalado e preparar backup e rollback antes da janela de publicação. Com a liberação do coordenador, instalar com `install -r`, um aparelho por vez. Validar primeiro a busca e a composição em campo sintético e limitar qualquer envio ao número de teste autorizado.
+
+## Implementação para validação
+
+- O histórico usa a identidade de hardware da empresa quando disponível e o cadastro como alternativa. A composição cujo texto terminou de ser conferido entra na razão de qualidade. O resultado da rede não altera essa amostra. As duas falhas consecutivas são verificadas por etapa, para que uma busca correta entre duas falhas de composição preserve a sequência.
+- Os cartões e a seleção de celulares da Régua exibem o motivo persistido. O dono e o gestor recebem um aviso no Esfera na transição. Após uma pausa por instabilidade, o comando de recalibração do cartão testa os dez dígitos no campo do agente e reinicia a avaliação somente após sucesso.
+- A correção numérica usa o alternador observado e confirma a camada e a tecla a cada dígito. Se o Realme não expuser esses nós, o agente retorna FAIL e tenta apagar o rascunho. A validação no aparelho precisa confirmar que o Gboard expõe os nós e que a digitação passou.
+- A entrega mantém a versão atual do agente nesta etapa. A instalação controlada no aparelho usa o APK único explicitamente autorizado na janela de publicação.

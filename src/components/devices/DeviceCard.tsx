@@ -25,6 +25,9 @@ import {
   type CrmChip,
 } from "./deviceUi";
 import type { ConfigTab } from "./DeviceConfigModal";
+import { useAuth } from "../../context/AuthContext";
+import { api } from "../../tauri";
+import { toast } from "../ui/ToastContainer";
 
 export interface AgentUpdateStatus {
   deviceId: string;
@@ -398,6 +401,35 @@ function ChipBadge({ chips, onOpen, compact = false }: { chips?: DeviceChip[]; o
   );
 }
 
+function TypingPause({ device, reason }: { device: Device; reason?: string | null }) {
+  const { user } = useAuth();
+  const [busy, setBusy] = useState(false);
+  if (!reason) return null;
+  const canCalibrate = device.status === "online" && reason.startsWith("pausado: digitação instável")
+    && (user?.role === "master" || user?.role === "gestor");
+  async function recalibrate() {
+    setBusy(true);
+    try {
+      await api<void>("recalibrate_device_typing", { deviceId: device.id });
+      toast.success("Digitação recalibrada", device.name);
+    } catch (error) {
+      toast.error("A calibração falhou", String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <span className="text-xs text-amber-700 dark:text-amber-400">{reason}</span>
+      {canCalibrate && (
+        <button type="button" disabled={busy} onClick={() => void recalibrate()} className="text-xs font-medium underline disabled:opacity-50">
+          {busy ? "Calibrando…" : "Recalibrar digitação"}
+        </button>
+      )}
+    </div>
+  );
+}
+
 export const DeviceCard = memo(function DeviceCard(props: DeviceItemProps) {
   const { device, activeUserDisplayName, pendingRequest, onApproveRequest, onRejectRequest, isSelected, onToggleSelect, onOpenMirror, linking } = props;
   const { isUsbOnly, isOffline, origin, displayName, model, address } = useDeviceInfo(device);
@@ -432,6 +464,7 @@ export const DeviceCard = memo(function DeviceCard(props: DeviceItemProps) {
         <AgentVersionBadge device={device} health={props.runtimeHealth} updating={props.updatingAgent} onUpdate={props.onForceUpdateAgent} />
         <ScreenAwakeBadge device={device} health={props.runtimeHealth} />
       </div>
+      <TypingPause device={device} reason={props.runtimeHealth?.typingPauseReason} />
 
       {device.status === "connecting" && (
         <p className="flex items-start gap-1.5 rounded-lg bg-amber-500/10 px-2.5 py-1.5 text-[0.75rem] text-amber-700 dark:text-amber-400">
@@ -576,6 +609,7 @@ export const DeviceRow = memo(function DeviceRow(props: DeviceItemProps) {
             <AgentVersionBadge device={device} health={props.runtimeHealth} updating={props.updatingAgent} onUpdate={props.onForceUpdateAgent} />
             <ScreenAwakeBadge device={device} health={props.runtimeHealth} />
           </div>
+          <TypingPause device={device} reason={props.runtimeHealth?.typingPauseReason} />
           <AgentStatus status={props.agentStatus} />
 
       {props.networkSummary && (

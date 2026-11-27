@@ -17,7 +17,8 @@ import DispatchNumbersTab from "./pages/DispatchNumbersTab";
 import AtendimentoCelularTab from "./pages/AtendimentoCelularTab";
 import LogsTab from "./pages/LogsTab";
 import SettingsTab from "./pages/SettingsTab";
-import ToastContainer from "./components/ui/ToastContainer";
+import ToastContainer, { toast } from "./components/ui/ToastContainer";
+import { listen } from "@tauri-apps/api/event";
 import { ConfirmHost } from "./components/ui/Modal";
 import { useEffect, type ReactNode } from "react";
 
@@ -221,6 +222,18 @@ function AppRoutes() {
 }
 
 export default function App() {
+  const { user } = useAuth();
+  const role = user?.role;
+  const companyId = user?.companyId;
+  useEffect(() => {
+    if (role !== "master" && role !== "gestor") return;
+    const unlisten = listen<{ companyId: number; deviceName: string; reason: string }>("typing-quality-alert", ({ payload }) => {
+      if (role === "master" || companyId === payload.companyId) {
+        toast.warning("Disparo pausado no aparelho", `${payload.deviceName}: ${payload.reason}`);
+      }
+    });
+    return () => { void unlisten.then((dispose) => dispose()).catch(() => {}); };
+  }, [role, companyId]);
   return (
     <BrowserRouter>
       {/* Último recurso: erro fora das telas (ex.: no cabeçalho) não deixa a janela em branco */}

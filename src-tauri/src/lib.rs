@@ -27,6 +27,7 @@ mod session;
 pub mod session_manager;
 mod spintax;
 mod tunnel_server;
+mod typing_quality;
 pub mod veritas_crm;
 pub mod konfiansa_history;
 pub mod live_cadence;
@@ -155,6 +156,7 @@ pub fn run() {
                 presence_server::start(7779, Some(ws_handle)).await;
             });
 
+            typing_quality::set_app_handle(app.handle().clone());
             dispatcher::Dispatcher::start_worker(db_arc_clone.clone(), Some(app.handle().clone()));
             dispatcher::Dispatcher::start_persistent_adb_keepalive_loop(db_arc_clone.clone());
             dispatcher::Dispatcher::start_opt_out_import_loop(db_arc_clone.clone());
@@ -308,6 +310,7 @@ pub fn run() {
             install_agent_apk,
             get_agent_update_status,
             get_devices_runtime_health,
+            recalibrate_device_typing,
             force_update_agent_apk,
             force_update_all_agents,
             provision_device,

@@ -7283,6 +7283,7 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
   const [state, setState] = useState<LiveCadenceState | null>(null);
   const [draft, setDraft] = useState<LiveCadenceConfig | null>(null);
   const [devices, setDevices] = useState<Device[]>([]);
+  const [typingPauses, setTypingPauses] = useState<Record<string, string | null | undefined>>({});
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [expanded, setExpanded] = useState<number | null>(null);
   const [showOffline, setShowOffline] = useState(false);
@@ -7307,15 +7308,22 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
   useEffect(() => {
     if (!isOpen) return;
     setDraft(null);
+    setTypingPauses({});
     setTab("operacao");
     load();
     // Status dos aparelhos ao vivo: recarrega junto com o estado da régua (antes congelava na abertura).
+    let active = true;
     const loadDevices = () => {
-      if (companyId) api<Device[]>("get_devices", { companyId }).then(setDevices).catch(() => setDevices([]));
+      if (!companyId) return;
+      api<Device[]>("get_devices", { companyId }).then((rows) => { if (active) setDevices(rows); })
+        .catch(() => { if (active) setDevices([]); });
+      api<{ serial: string; typingPauseReason?: string | null }[]>("get_devices_runtime_health", { companyId })
+        .then((rows) => { if (active) setTypingPauses(Object.fromEntries(rows.map((row) => [row.serial, row.typingPauseReason]))); })
+        .catch(() => {});
     };
     loadDevices();
     const t = window.setInterval(() => { load(); loadDevices(); }, 20000);
-    return () => window.clearInterval(t);
+    return () => { active = false; window.clearInterval(t); };
   }, [isOpen, companyId, load]);
 
   const canManage = Boolean(state?.canManage);
@@ -7548,7 +7556,10 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
                         const key = deviceKey(d);
                         const on = draft.deviceIds.includes(key);
                         const isOnline = d.status === "online";
-                        const tone = on
+                        const typingPause = typingPauses[d.serial];
+                        const tone = typingPause
+                          ? "border-amber-500 bg-amber-50 text-amber-900 dark:bg-amber-500/10 dark:text-amber-300"
+                          : on
                           ? isOnline
                             ? "border-emerald-700 bg-emerald-600 text-white shadow-md ring-2 ring-emerald-300 dark:ring-emerald-500/50"
                             : "border-[var(--color-accent)] bg-[var(--color-accent)] text-white opacity-80"
@@ -7571,7 +7582,9 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
                               <span className={`inline-block h-2.5 w-2.5 rounded-full ${isOnline ? "bg-emerald-500" : d.status === "degraded" ? "bg-amber-400" : "bg-gray-400"}`} aria-hidden />
                             )}
                             {d.name || d.serial}
-                            <span className={`text-[0.6875rem] font-normal ${on ? "text-white/80" : "text-tertiary"}`}>{isOnline ? "online" : d.status}</span>
+                            <span className={`text-[0.6875rem] font-normal ${typingPause ? "" : on ? "text-white/80" : "text-tertiary"}`}>
+                              {typingPause || (isOnline ? "online" : d.status)}
+                            </span>
                           </button>
                         );
                       };

@@ -470,6 +470,7 @@ export interface DeviceRuntimeHealth {
   screenAwakeConfirmed: boolean;
   screenTimeoutMs: number | null;
   screenCheckedAt: string | null;
+  typingPauseReason?: string | null;
 }
 
 export interface ForceUpdateAllAgentsResult {

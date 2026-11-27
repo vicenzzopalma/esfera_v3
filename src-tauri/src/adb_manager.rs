@@ -1749,7 +1749,10 @@ impl AdbManager {
     }
 
     /// Espera o agente terminar a digitação `id` (ele registra `TYPED <id> OK|FAIL ...` no logcat).
-    fn wait_agent_typing(serial: &str, id: &str, total_ms: u64) -> Result<(), String> {
+    fn wait_agent_typing(
+        serial: &str, id: &str, total_ms: u64,
+        typing: Option<&crate::typing_quality::TypingOperation<'_>>, stage: &str,
+    ) -> Result<(), String> {
         let initial_wait = (total_ms / 2).min(3000);
         if initial_wait > 0 {
             std::thread::sleep(Duration::from_millis(initial_wait));
@@ -1763,14 +1766,20 @@ impl AdbManager {
             let out = Self::execute_shell(serial, "logcat -d -b main -v raw -s EsferaTyping:I", 8).unwrap_or_default();
             for line in out.lines() {
                 let line = line.trim();
-                if line.starts_with(&ok_marker) {
+                if let Some(details) = line.strip_prefix(&ok_marker) {
+                    Self::persist_typing(typing, id, stage, "OK", details)?;
                     return Ok(());
                 }
                 if let Some(rest) = line.strip_prefix(&fail_marker) {
+                    Self::persist_typing(typing, id, stage, "FAIL", rest)?;
                     return Err(format!("{} O agente não concluiu a digitação: {}", Self::DIGITACAO_FAIL_PREFIX, rest.trim()));
                 }
             }
             if Instant::now() >= deadline {
+                Self::persist_typing(typing, id, stage, "TIMEOUT", "")?;
+                if typing.is_some() {
+                    return Err(format!("{} prazo de confirmação esgotado", Self::DIGITACAO_FAIL_PREFIX));
+                }
                 // Nada foi enviado (o Enviar nem foi tocado): falha comum, o contato volta para a fila.
                 return Err("O agente não confirmou o fim da digitação a tempo; nada foi enviado".to_string());
             }
@@ -1821,6 +1830,27 @@ impl AdbManager {
     /// termina com exatamente `text`). `field_empty`: o campo já está vazio, então o fallback por
     /// ADB (que não sabe limpar) pode ser usado se o agente estiver indisponível.
     pub fn type_text_human_hpc_opts(serial: &str, text: &str, clear: bool, field_empty: bool) -> Result<(), String> {
+        Self::type_text_observed(serial, text, clear, field_empty, None, "")
+    }
+
+    fn persist_typing(
+        typing: Option<&crate::typing_quality::TypingOperation<'_>>, id: &str,
+        stage: &str, outcome: &str, details: &str,
+    ) -> Result<(), String> {
+        if let Some(typing) = typing {
+            let notice = typing.db.record_typing_event(&typing.key, id, stage, outcome, details)
+                .map_err(|_| format!("{} registro de qualidade indisponível", Self::DIGITACAO_FAIL_PREFIX))?;
+            if let Some(reason) = notice {
+                crate::typing_quality::notify(typing.device, &reason);
+            }
+        }
+        Ok(())
+    }
+
+    fn type_text_observed(
+        serial: &str, text: &str, clear: bool, field_empty: bool,
+        typing: Option<&crate::typing_quality::TypingOperation<'_>>, stage: &str,
+    ) -> Result<(), String> {
         if text.trim().is_empty() {
             return Ok(());
         }
@@ -1833,7 +1863,20 @@ impl AdbManager {
             .unwrap_or(0);
         let id = format!("t{:x}{:x}", nanos & 0xffff_ffff_ffff, seq);
 
-        let mut accepted = Self::agent_type_text_request(serial, &id, text, &delays, clear)?;
+        if let Some(typing) = typing {
+            typing.db.begin_typing_event(&typing.key, &id, stage)
+                .map_err(|_| format!("{} registro de qualidade indisponível", Self::DIGITACAO_FAIL_PREFIX))?;
+        }
+        let request = Self::agent_type_text_request(serial, &id, text, &delays, clear);
+        let mut accepted = match request {
+            Ok(accepted) => accepted,
+            Err(e) if typing.is_none() => return Err(e),
+            Err(_) => false,
+        };
+        if !accepted && typing.is_some() {
+            Self::persist_typing(typing, &id, stage, "UNAVAILABLE", "")?;
+            return Err(format!("{} agente indisponível para digitar", Self::DIGITACAO_FAIL_PREFIX));
+        }
         let mut estado = AccessibilityState::Unknown;
         if !accepted {
             estado = Self::ensure_agent_accessibility(serial);
@@ -1846,7 +1889,7 @@ impl AdbManager {
                 total_ms as f64 / 1000.0,
                 serial
             );
-            return Self::wait_agent_typing(serial, &id, total_ms);
+            return Self::wait_agent_typing(serial, &id, total_ms, typing, stage);
         }
 
         if !field_empty {
@@ -4136,8 +4179,9 @@ impl AdbManager {
     /// Dispara o ajuste do teclado em segundo plano para um aparelho online, no máximo uma vez por
     /// sessão (nova tentativa 10 min após falha). Só roda com a trava do aparelho livre, então
     /// nunca concorre com disparo, confirmação ou instalação do agente.
-    pub fn schedule_keyboard_map(device_id: i32, serial: String) {
+    pub fn schedule_keyboard_map(db: std::sync::Arc<crate::db::Database>, device: crate::db::Device, serial: String) {
         use std::sync::LazyLock;
+        let device_id = device.id;
         static ESTADO: LazyLock<std::sync::Mutex<HashMap<i32, (Instant, bool, bool)>>> =
             LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
         {
@@ -4165,7 +4209,7 @@ impl AdbManager {
                             Ok(info) => println!("[TECLADO] Correção ortográfica em {}: {}", serial, info),
                             Err(e) => eprintln!("[TECLADO] Correção ortográfica pendente em {}: {}", serial, e),
                         }
-                        Some(Self::map_native_keyboard(&serial))
+                        Some(Self::map_native_keyboard(&db, &device, &serial))
                     }
                 }
                 Err(_) => None, // aparelho ocupado: tenta no próximo ciclo
@@ -4231,7 +4275,7 @@ impl AdbManager {
     /// Ajuste automático do teclado nativo: abre a tela de ajuste do agente (campo próprio, nada é
     /// enviado), mapeia acentos e símbolos por pressão curta e fecha sozinha. O mapa fica salvo no
     /// aparelho; numa segunda vez só confere o que falta. A chamada deve segurar o bloqueio do aparelho.
-    pub fn map_native_keyboard(serial: &str) -> Result<String, String> {
+    pub fn map_native_keyboard(db: &crate::db::Database, device: &crate::db::Device, serial: &str) -> Result<String, String> {
         let (code, _) = Self::installed_agent_version(serial)?.ok_or("Agente não instalado")?;
         if code < Self::KEYBOARD_MAP_MIN_AGENT {
             return Err(format!("Agente {} ainda sem ajuste de teclado", code));
@@ -4240,12 +4284,20 @@ impl AdbManager {
         if !power.contains("Awake") {
             return Err("Tela apagada; ajuste do teclado fica para depois".into());
         }
-        let id = format!("map{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
-        Self::execute_shell(
+        let id = format!("map{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        let typing = crate::typing_quality::TypingOperation {
+            db, device, key: crate::typing_quality::device_key(device),
+        };
+        db.begin_typing_event(&typing.key, &id, "calibrate")
+            .map_err(|_| "Não foi possível registrar o início da calibração".to_string())?;
+        if let Err(error) = Self::execute_shell(
             serial,
-            &format!("logcat -c; am start -n com.esfera.agent/.MainActivity --ez map_keyboard true --es id {}", id),
+            &format!("am start -n com.esfera.agent/.MainActivity --ez map_keyboard true --es id {}", id),
             8,
-        )?;
+        ) {
+            Self::persist_typing(Some(&typing), &id, "calibrate", "UNAVAILABLE", "")?;
+            return Err(error);
+        }
         let ok_marker = format!("MAPA {} OK", id);
         let fail_marker = format!("MAPA {} FAIL", id);
         let deadline = Instant::now() + Duration::from_secs(240);
@@ -4255,13 +4307,16 @@ impl AdbManager {
             for line in out.lines() {
                 let line = line.trim();
                 if let Some(rest) = line.strip_prefix(&ok_marker) {
+                    Self::persist_typing(Some(&typing), &id, "calibrate", "OK", rest)?;
                     return Ok(rest.trim().to_string());
                 }
                 if let Some(rest) = line.strip_prefix(&fail_marker) {
+                    Self::persist_typing(Some(&typing), &id, "calibrate", "FAIL", rest)?;
                     return Err(format!("Ajuste do teclado falhou: {}", rest.trim()));
                 }
             }
             if Instant::now() >= deadline {
+                Self::persist_typing(Some(&typing), &id, "calibrate", "TIMEOUT", "")?;
                 return Err("Ajuste do teclado não terminou a tempo".into());
             }
         }
@@ -4286,7 +4341,6 @@ impl AdbManager {
     }
 
     pub fn ensure_agent_services(serial: &str) -> Result<(), String> {
-        let _ = Self::ensure_native_keyboard_restored(serial);
         let listeners=Self::execute_shell(serial, "settings get secure enabled_notification_listeners", 6)?;
         // O estado vem do `dumpsys`, não da lista de configuração: ela continua
         // correta num aparelho cujo serviço o sistema derrubou.
@@ -4463,9 +4517,15 @@ impl AdbManager {
                     let em_campanha = db_conn
                         .device_has_open_campaign(dev.company_id, &dev.serial, dev.esfera_device_id.as_deref())
                         .unwrap_or(true);
-                    if !em_campanha {
-                        let alvo = dev.current_adb_address.clone().filter(|a| !a.is_empty()).unwrap_or_else(|| dev.serial.clone());
-                        Self::schedule_keyboard_map(dev.id, alvo);
+                    let alvo = dev.current_adb_address.clone().filter(|a| !a.is_empty()).unwrap_or_else(|| dev.serial.clone());
+                    let lock = crate::dispatcher::device_operation_lock_for_id(dev.id);
+                    let ready = if let Ok(_guard) = lock.try_lock() {
+                        matches!(Self::refresh_typing_capability(&db_conn, &dev, &alvo), Ok(None))
+                    } else { false };
+                    if !em_campanha && ready && matches!(
+                        db_conn.typing_instability(&crate::typing_quality::device_key(&dev)), Ok(None)
+                    ) {
+                        Self::schedule_keyboard_map(db_conn.clone(), dev, alvo);
                     }
                     continue;
                 }
@@ -5139,6 +5199,70 @@ impl AdbManager {
         package: Option<&str>,
         should_continue: &dyn Fn() -> bool,
     ) -> Result<(), String> {
+        Self::send_whatsapp_parts_observed(serial, phone, parts, package, should_continue, None)
+    }
+
+    pub(crate) fn refresh_typing_capability(
+        db: &crate::db::Database, device: &crate::db::Device, serial: &str,
+    ) -> Result<Option<String>, String> {
+        let key = crate::typing_quality::device_key(device);
+        let probe = Self::execute_shell(serial, &format!("printf 'IME='; {}; {}; true",
+            INPUT_METHOD_SETTING, Self::CAPABILITIES_PROBE), 8).unwrap_or_default();
+        let ime = probe.lines().find_map(|line| line.strip_prefix("IME="))
+            .and_then(parse_input_method_setting);
+        let ime_issue = match ime.as_deref().map(|value| value.split('/').next().unwrap_or("")) {
+            Some(crate::typing_quality::GBOARD) => None,
+            Some(_) => Some("pausado: teclado diferente do Gboard"),
+            None => Some("pausado: teclado não identificado"),
+        };
+        let (_, access, _) = Self::parse_agent_capabilities(&probe);
+        let accessibility_issue = match access.as_str() {
+            "ok" => None,
+            "missing" => Some("falta a permissão de acessibilidade do Esfera Agent"),
+            "caido" | "ligando" => Some("serviço de acessibilidade do Esfera Agent indisponível"),
+            _ => Some("acessibilidade do Esfera Agent sem confirmação"),
+        };
+        let issue = match (ime_issue, accessibility_issue) {
+            (Some(ime), Some(access)) => Some(format!("{}; {}", ime, access)),
+            (Some(ime), None) => Some(ime.to_string()),
+            (None, Some(access)) => Some(format!("pausado: {}", access)),
+            (None, None) => None,
+        };
+        let changed = db.set_typing_capability(&key, issue.as_deref())
+            .map_err(|_| "Não foi possível registrar a prontidão da digitação".to_string())?;
+        if let Some(reason) = issue.as_deref().filter(|_| changed) {
+            crate::typing_quality::notify(device, reason);
+        }
+        Ok(issue)
+    }
+
+    pub(crate) fn send_guarded_whatsapp_parts(
+        db: &crate::db::Database, device: &crate::db::Device, serial: &str,
+        phone: &str, parts: &[String], should_continue: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        LAST_SEND_TARGET.lock().unwrap_or_else(|e| e.into_inner()).remove(serial);
+        let pause = |reason: String| format!("{} {}", Self::DIGITACAO_FAIL_PREFIX, reason);
+        if let Some(reason) = Self::refresh_typing_capability(db, device, serial).map_err(pause)? {
+            return Err(pause(reason));
+        }
+        let typing = crate::typing_quality::TypingOperation {
+            db, device, key: crate::typing_quality::device_key(device),
+        };
+        if let Some(reason) = db.typing_block_reason(&typing.key)
+            .map_err(|_| pause("guarda da digitação indisponível".into()))? {
+            return Err(pause(reason));
+        }
+        Self::send_whatsapp_parts_observed(serial, phone, parts, None, should_continue, Some(&typing))
+    }
+
+    fn send_whatsapp_parts_observed(
+        serial: &str,
+        phone: &str,
+        parts: &[String],
+        package: Option<&str>,
+        should_continue: &dyn Fn() -> bool,
+        typing: Option<&crate::typing_quality::TypingOperation<'_>>,
+    ) -> Result<(), String> {
         // Enquanto esta chamada não escolhe o WhatsApp, não fica o alvo de um envio anterior.
         LAST_SEND_TARGET.lock().unwrap_or_else(|e| e.into_inner()).remove(serial);
         // Pacote explícito só pode ser um dos WhatsApp (fica o nome da lista, que vive o programa
@@ -5202,12 +5326,12 @@ impl AdbManager {
         //    campanha (conta esfera_temp, nome "Esfera <número>") ou o número fora da agenda
         //    ("Não estão na sua lista de contatos" → Conversar) e só toca na linha do próprio número.
         //    Se a 1ª busca não achar, garante o contato temporário na agenda e busca de novo.
-        let mut opened_via_search = Self::wa_open_chat_via_search(serial, pkg, &digits, &tail, screen_w, screen_h)?;
+        let mut opened_via_search = Self::wa_open_chat_via_search(serial, pkg, &digits, &tail, screen_w, screen_h, typing)?;
         if !opened_via_search {
             match Self::insert_temporary_contact(serial, &format!("Esfera {}", digits), &digits) {
                 Ok(_) => {
                     std::thread::sleep(Duration::from_millis(700));
-                    opened_via_search = Self::wa_open_chat_via_search(serial, pkg, &digits, &tail, screen_w, screen_h)?;
+                    opened_via_search = Self::wa_open_chat_via_search(serial, pkg, &digits, &tail, screen_w, screen_h, typing)?;
                 }
                 Err(e) => eprintln!("[CONTATOS TEMP] Contato de {} não ficou pronto em {} ({}).", digits, serial, e),
             }
@@ -5233,7 +5357,7 @@ impl AdbManager {
                     format!("PARCIAL: {}/{} partes enviadas; interrompido (descadastro ou campanha parada)", i, parts.len())
                 });
             }
-            if let Err(e) = Self::wa_fill_and_send(serial, pkg, &digits, phone, part, screen_w, screen_h, should_continue) {
+            if let Err(e) = Self::wa_fill_and_send(serial, pkg, &digits, phone, part, screen_w, screen_h, should_continue, typing) {
                 Self::wa_key_without_leaving(serial, pkg, 111, false);
                 return Err(if i > 0 && !e.starts_with("INCERTO:") {
                     format!("PARCIAL: {}/{} partes enviadas; parte {} falhou: {}", i, parts.len(), i + 1, e)
@@ -5444,6 +5568,7 @@ impl AdbManager {
         screen_w: i32,
         screen_h: i32,
         should_continue: &dyn Fn() -> bool,
+        typing: Option<&crate::typing_quality::TypingOperation<'_>>,
     ) -> Result<(), String> {
         let entry = match Self::wa_entry(serial, pkg) {
             Some(e) => e,
@@ -5469,7 +5594,7 @@ impl AdbManager {
                         eprintln!("[CONTATOS TEMP] Contato de {} não ficou pronto em {} ({}); tentando a busca mesmo assim.", digits, serial, e);
                     }
                     std::thread::sleep(Duration::from_millis(700));
-                    if Self::wa_open_chat_via_search(serial, pkg, digits, tail, screen_w, screen_h)? {
+                    if Self::wa_open_chat_via_search(serial, pkg, digits, tail, screen_w, screen_h, typing)? {
                         if let Some(e2) = Self::wa_entry(serial, pkg) {
                             e2
                         } else {
@@ -5494,9 +5619,16 @@ impl AdbManager {
         if text.trim().is_empty() || text.chars().count() > 1500 {
             return Err("A mensagem deve conter entre 1 e 1500 caracteres".into());
         }
+        if let Some(typing) = typing {
+            let reason = typing.db.typing_block_reason(&typing.key)
+                .map_err(|_| format!("{} guarda da digitação indisponível", Self::DIGITACAO_FAIL_PREFIX))?;
+            if let Some(reason) = reason {
+                return Err(format!("{} {}", Self::DIGITACAO_FAIL_PREFIX, reason));
+            }
+        }
         let empty = Self::entry_empty(&entry.text);
         Self::soft_tap(serial, entry.cx, entry.cy)?;
-        Self::type_text_human_hpc_opts(serial, text, true, empty)?;
+        Self::type_text_observed(serial, text, true, empty, typing, "compose")?;
 
         // A mesma árvore confere destinatário, conteúdo e botão imediatamente antes do envio.
         // Se a leitura veio sem o campo ou sem o botão (tela em transição), relê uma vez.
@@ -5690,6 +5822,7 @@ impl AdbManager {
         tail: &str,
         screen_w: i32,
         screen_h: i32,
+        typing: Option<&crate::typing_quality::TypingOperation<'_>>,
     ) -> Result<bool, String> {
         let _ = (screen_w, screen_h);
         let search_id = format!("{}:id/search_input", pkg);
@@ -5726,7 +5859,7 @@ impl AdbManager {
             }
         };
         // O agente esvazia o campo antes (número anterior ou a dica "Pesquisar") e digita tecla a tecla.
-        if let Err(e) = Self::type_text_human_hpc_opts(serial, digits, true, field_empty) {
+        if let Err(e) = Self::type_text_observed(serial, digits, true, field_empty, typing, "search") {
             eprintln!("[BUSCA] Não foi possível digitar o número na busca ({}).", e);
             Self::wa_close_search(serial, pkg);
             if e.starts_with(Self::DIGITACAO_FAIL_PREFIX) {
@@ -7394,6 +7527,7 @@ pub struct DeviceRuntimeHealth {
     pub screen_awake_confirmed: bool,
     pub screen_timeout_ms: Option<u64>,
     pub screen_checked_at: Option<String>,
+    pub typing_pause_reason: Option<String>,
 }
 
 impl DeviceRuntimeHealth {
@@ -7412,6 +7546,7 @@ impl DeviceRuntimeHealth {
             screen_awake_confirmed: false,
             screen_timeout_ms: None,
             screen_checked_at: None,
+            typing_pause_reason: None,
         }
     }
 

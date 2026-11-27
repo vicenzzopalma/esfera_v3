@@ -1653,6 +1653,7 @@ impl Database {
 
     /// Migra tabelas existentes que não tinham as colunas novas
     fn migrate_existing_tables(&self) -> Result<()> {
+        self.pooled_conn()?.execute_batch(crate::typing_quality::SCHEMA)?;
         // Garantir tabelas de revisão e auditoria de descadastro em bancos já existentes
         let _ = self.conn().execute_batch("
             CREATE TABLE IF NOT EXISTS ESF_OptOutReview (
