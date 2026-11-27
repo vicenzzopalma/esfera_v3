@@ -290,6 +290,22 @@ static OPT_OUT_IMPORT_LOCKS: std::sync::LazyLock<Mutex<HashMap<String, Arc<Mutex
 static DEVICE_UNAVAILABLE_UNTIL: std::sync::LazyLock<Mutex<HashMap<String, Instant>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Descanso do aparelho que não conseguiu abrir a conversa ou achar o campo (nada foi enviado).
+pub(crate) const DEVICE_MISS_REST_SECS: u64 = 120;
+
+/// Erros do próprio aparelho antes de qualquer envio: número fora da busca, conversa que não abriu,
+/// campo não achado ou texto que não confere. O contato vai para outro aparelho.
+fn device_side_miss(error: &str) -> bool {
+    const SINAIS: [&str; 5] = [
+        "não abriu",
+        "Nenhum campo de texto focado",
+        "O texto no campo não confere",
+        "O botão Enviar não respondeu",
+        "Novo contato",
+    ];
+    !error.starts_with("PARCIAL:") && !error.starts_with("INCERTO:") && SINAIS.iter().any(|s| error.contains(s))
+}
+
 /// Tira o aparelho da rodada por alguns segundos; o contato continua pendente para outro aparelho.
 fn mark_device_unavailable(serial: &str, seconds: u64) {
     if let Ok(mut unavailable) = DEVICE_UNAVAILABLE_UNTIL.lock() {
@@ -2341,6 +2357,10 @@ async fn dispatch_claimed_contact(
                     let seconds = chip_limit_seconds(&e).unwrap_or(60).max(1);
                     mark_device_unavailable(&failed_serial, seconds.min(CHIP_WAIT_RECHECK_SECS));
                     emit_network_warning(&db_arc, &campaign, &app_handle, chip_limit_notice(&target_device.name, seconds));
+                } else if device_side_miss(&e) {
+                    // Ordem do dono (27/11): falhou com um número neste aparelho, tenta por outro.
+                    // Nada saiu: o contato continua pendente (conta a tentativa) e este aparelho sai da vez.
+                    mark_device_unavailable(&failed_serial, DEVICE_MISS_REST_SECS);
                 }
                 eprintln!("[DISPATCHER] Erro no envio para {}: {}", phone, e);
                 SendOutcome::SendFailed(e)
@@ -3374,6 +3394,16 @@ mod variant_pool_tests {
         assert!(!workers.entries.contains_key(&a));
         workers.finish((91, 2));
         assert!(!workers.start((91, 2)), "cooldown evita rajadas");
+    }
+
+    #[test]
+    fn falha_do_aparelho_antes_do_envio_passa_o_contato_para_outro() {
+        assert!(super::device_side_miss("A conversa com 5511 não abriu: o número não apareceu na busca do WhatsApp"));
+        assert!(super::device_side_miss("Nenhum campo de texto focado na tela para digitar"));
+        assert!(super::device_side_miss("O texto no campo não confere com a mensagem; envio cancelado"));
+        assert!(!super::device_side_miss("PARCIAL: 1/2 partes enviadas; parte 2 falhou: A conversa não abriu"));
+        assert!(!super::device_side_miss("INCERTO: o campo de mensagem mudou"));
+        assert!(!super::device_side_miss("SEM_WHATSAPP: número sem conta"));
     }
 
     #[test]
