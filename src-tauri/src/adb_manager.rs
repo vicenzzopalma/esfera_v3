@@ -4237,12 +4237,41 @@ impl AdbManager {
     /// Desliga o corretor do Android e, no Gboard, "Correção automática" e "Verificação
     /// ortográfica" pela tela de configurações do próprio teclado. A chamada segura a trava do aparelho.
     pub fn disable_spell_correction(serial: &str) -> Result<String, String> {
-        let _ = Self::execute_shell(serial, "settings put secure spell_checker_enabled 0", 5);
-        let ime = Self::execute_shell(serial, INPUT_METHOD_SETTING, 5).unwrap_or_default();
+        Self::for_each_whatsapp_user(serial, Self::disable_spell_correction_for_user)
+    }
+
+    /// Cada usuário Android (o clone do WhatsApp, u10 no Realme do Item 78) tem o seu Gboard,
+    /// com configurações próprias: o ajuste roda em todo usuário que tiver WhatsApp.
+    fn for_each_whatsapp_user(serial: &str, f: fn(&str, u32) -> Result<String, String>) -> Result<String, String> {
+        let users = Self::whatsapp_users(serial);
+        let mut ok = Vec::new();
+        let mut erros = Vec::new();
+        for user in users {
+            match f(serial, user) {
+                Ok(info) => ok.push(format!("u{}: {}", user, info)),
+                Err(e) => erros.push(format!("u{}: {}", user, e)),
+            }
+        }
+        if erros.is_empty() { Ok(ok.join("; ")) } else { Err(erros.into_iter().chain(ok).collect::<Vec<_>>().join("; ")) }
+    }
+
+    /// Usuários Android com algum WhatsApp instalado; sem leitura, só o principal (u0).
+    fn whatsapp_users(serial: &str) -> Vec<u32> {
+        let listed = Self::execute_shell(serial, "pm list users", 5).unwrap_or_default();
+        let users: Vec<u32> = parse_android_users(&listed).into_iter().filter(|u| {
+            Self::execute_shell(serial, &format!("pm list packages --user {} com.whatsapp", u), 5)
+                .map_or(false, |out| out.contains("package:com.whatsapp"))
+        }).collect();
+        if users.is_empty() { vec![0] } else { users }
+    }
+
+    fn disable_spell_correction_for_user(serial: &str, user: u32) -> Result<String, String> {
+        let _ = Self::execute_shell(serial, &format!("settings put --user {} secure spell_checker_enabled 0", user), 5);
+        let ime = Self::execute_shell(serial, &format!("settings get --user {} secure default_input_method", user), 5).unwrap_or_default();
         if !ime.contains("com.google.android.inputmethod.latin") {
             return Ok(format!("corretor do Android desligado; teclado '{}' sem ajuste automático", ime.trim()));
         }
-        Self::execute_shell(serial, "am start -n com.google.android.inputmethod.latin/com.google.android.apps.inputmethod.latin.preference.SettingsActivity", 8)?;
+        Self::execute_shell(serial, &gboard_settings_cmd(user), 8)?;
         std::thread::sleep(Duration::from_millis(1500));
         let menu = Self::ui_dump_uiautomator(serial);
         let entrada = ["Correções e sugestões", "Correção de texto", "Corrections & suggestions", "Text correction"]
@@ -4278,11 +4307,15 @@ impl AdbManager {
     /// Item 78 (27/11/2026): liga a "Linha de números" do Gboard pela tela de configurações do
     /// teclado, com o mesmo caminho e cuidado de `disable_spell_correction`. A chamada segura a trava.
     pub fn enable_gboard_number_row(serial: &str) -> Result<String, String> {
-        let ime = Self::execute_shell(serial, INPUT_METHOD_SETTING, 5).unwrap_or_default();
+        Self::for_each_whatsapp_user(serial, Self::enable_gboard_number_row_for_user)
+    }
+
+    fn enable_gboard_number_row_for_user(serial: &str, user: u32) -> Result<String, String> {
+        let ime = Self::execute_shell(serial, &format!("settings get --user {} secure default_input_method", user), 5).unwrap_or_default();
         if !ime.contains("com.google.android.inputmethod.latin") {
             return Ok(format!("teclado '{}' sem ajuste automático", ime.trim()));
         }
-        Self::execute_shell(serial, "am start -n com.google.android.inputmethod.latin/com.google.android.apps.inputmethod.latin.preference.SettingsActivity", 8)?;
+        Self::execute_shell(serial, &gboard_settings_cmd(user), 8)?;
         std::thread::sleep(Duration::from_millis(1500));
         let menu = Self::ui_dump_uiautomator(serial);
         let Some((x, y)) = ["Preferências", "Preferences"].iter().find_map(|t| settings_row(&menu, t)) else {
@@ -8794,6 +8827,20 @@ fn ui_bounds(node: &str) -> Option<(i32, i32, i32, i32)> {
 }
 
 /// Centro da linha de configuração cujo título é exatamente `title`.
+/// Abre as configurações do Gboard do usuário Android pedido, numa tarefa nova (menu principal,
+/// não a última subtela aberta).
+fn gboard_settings_cmd(user: u32) -> String {
+    format!("am start --user {} -f 0x10008000 -n com.google.android.inputmethod.latin/com.google.android.apps.inputmethod.latin.preference.SettingsActivity", user)
+}
+
+/// Ids de `pm list users` ("UserInfo{10:Clone:...} running").
+fn parse_android_users(out: &str) -> Vec<u32> {
+    out.lines().filter_map(|l| {
+        let rest = &l[l.find("UserInfo{")? + "UserInfo{".len()..];
+        rest[..rest.find(':')?].trim().parse().ok()
+    }).collect()
+}
+
 fn settings_row(xml: &str, title: &str) -> Option<(i32, i32)> {
     xml.split("<node ").skip(1).find_map(|n| {
         (ui_attr(n, "text") == Some(title)).then(|| ui_bounds(n)).flatten().map(|(l, t, r, b)| ((l + r) / 2, (t + b) / 2))
@@ -8910,6 +8957,17 @@ mod foco_e_campanha_tests {
 #[cfg(test)]
 mod correcao_gboard_tests {
     const TELA: &str = r#"<hierarchy><node index="0" text="Correção automática" resource-id="android:id/title" checkable="false" checked="false" bounds="[20,308][251,344]" /><node index="1" text="" resource-id="x" checkable="true" checked="true" bounds="[395,311][460,371]" /><node index="2" text="Capitalização automática" resource-id="android:id/title" checkable="false" checked="false" bounds="[20,415][297,451]" /><node index="3" text="" checkable="true" checked="true" bounds="[395,431][460,491]" /><node index="4" text="Verificação ortográfica" checkable="false" checked="false" bounds="[20,747][271,783]" /><node index="5" text="" checkable="true" checked="false" bounds="[395,763][460,823]" /></hierarchy>"#;
+
+    #[test]
+    fn usuarios_android_e_comando_do_gboard_por_usuario() {
+        let out = "Users:
+	UserInfo{0:Proprietário:c13} running
+	UserInfo{10:Clone:1030} running
+";
+        assert_eq!(super::parse_android_users(out), vec![0, 10]);
+        assert!(super::parse_android_users("").is_empty());
+        assert!(super::gboard_settings_cmd(10).starts_with("am start --user 10 -f 0x10008000 -n com.google.android.inputmethod.latin/"));
+    }
 
     #[test]
     fn acha_a_chave_de_cada_linha_pelo_titulo() {
