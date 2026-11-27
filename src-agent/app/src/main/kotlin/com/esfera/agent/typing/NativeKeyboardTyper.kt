@@ -67,6 +67,7 @@ class NativeKeyboardTyper(
 
     /** Dica que o app devolve como texto quando o campo está vazio (ver limpeza em typeHuman). */
     private var ghostText: String? = null
+    private var originalTypingTarget: AccessibilityNodeInfo? = null
 
     private var learned: LearnedMap? = null
     private var learnedKey: String? = null
@@ -75,37 +76,50 @@ class NativeKeyboardTyper(
         service.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
 
-    /**
-     * Item 73: com TYPED FAIL o campo é esvaziado antes de devolver o controle, para nunca ficar
-     * rascunho parcial ou errado na conversa. O host não toca Enviar com FAIL (adb_manager.rs
-     * wait_agent_typing devolve Err e o envio para antes do botão).
-     */
     fun typeHuman(id: String, text: String, delays: List<Long>, clear: Boolean) {
-        val ok = try {
-            typeHumanInner(id, text, delays, clear)
+        val target = service.findTypingTarget()
+        originalTypingTarget = target
+        val failure = try {
+            if (target == null) "sem campo editavel na tela"
+            else typeHumanInner(id, text, delays, clear, target)
         } catch (t: Throwable) {
-            clearAfterFail(id) // a exceção segue para o FAIL do serviço de acessibilidade
-            throw t
+            "erro durante a digitacao (${t.javaClass.simpleName})"
         }
-        if (!ok) clearAfterFail(id)
+        if (failure != null) finishTypingFailure(id, target, failure)
     }
 
-    private fun clearAfterFail(id: String) {
-        try {
-            val target = service.findTypingTarget()
-            val cleared = target != null && service.setNodeTextAndMoveCursorToEnd(target, "")
-            Log.w(TAG, "TYPED $id LIMPO campo=${if (cleared) "vazio" else "nao_limpo"}")
-        } catch (t: Throwable) {
-            Log.w(TAG, "TYPED $id LIMPO campo=nao_limpo ${t.javaClass.simpleName}")
+    private fun finishTypingFailure(id: String, target: AccessibilityNodeInfo?, reason: String) {
+        val field = when {
+            target == null -> "sem_campo"
+            clearAfterFail(target) -> "vazio"
+            else -> "limpeza_nao_confirmada"
+        }
+        Log.w(TAG, "TYPED $id FAIL via=teclado_nativo campo=$field $reason")
+    }
+
+    private fun clearAfterFail(target: AccessibilityNodeInfo): Boolean {
+        // Trabalha no nó original. O foco pode ter mudado para outro campo ou aplicativo.
+        return try {
+            repeat(2) {
+                if (!target.refresh() || !target.isEditable) return false
+                service.setNodeTextAndMoveCursorToEnd(target, "")
+                Thread.sleep(150)
+                if (target.refresh() && service.readNodeTextWithoutHint(target)
+                        .all { it in INVISIBLE_CHARS }) return true
+            }
+            false
+        } catch (_: Exception) {
+            false
         }
     }
 
-    private fun typeHumanInner(id: String, text: String, delays: List<Long>, clear: Boolean): Boolean {
-        val first = service.findTypingTarget()
-        if (first == null) {
-            Log.w(TAG, "TYPED $id FAIL via=teclado_nativo sem campo editavel na tela")
-            return false
-        }
+    private fun typeHumanInner(
+        id: String,
+        text: String,
+        delays: List<Long>,
+        clear: Boolean,
+        first: AccessibilityNodeInfo
+    ): String? {
         val targetId = first.viewIdResourceName
         val targetPackage = first.packageName?.toString() ?: ""
         val isSearchField = targetId?.contains("search", ignoreCase = true) == true
@@ -122,7 +136,9 @@ class NativeKeyboardTyper(
         if (clear) {
             val existing = service.readNodeTextWithoutHint(first)
             if (existing.isNotEmpty()) {
-                service.setNodeTextAndMoveCursorToEnd(first, "")
+                if (!service.setNodeTextAndMoveCursorToEnd(first, "")) {
+                    return "campo recusou a limpeza inicial"
+                }
                 Thread.sleep(150)
                 // Campo limpo por acessibilidade: o WhatsApp passa a devolver a dica ("Mensagem")
                 // como texto, sem marcar isShowingHintText. Guarda esse fantasma para tratar como vazio,
@@ -130,16 +146,13 @@ class NativeKeyboardTyper(
                 val ghost = readFieldText(targetId)?.second.orEmpty()
                 if (ghost.isNotEmpty()) {
                     ghostText = ghost
-                    Log.i(TAG, "Campo limpo devolve dica como texto: '$ghost' (tratada como vazio)")
+                    Log.i(TAG, "Campo limpo devolve dica como texto (tratada como vazio)")
                 }
             }
         }
 
         val kbInitial = ensureKeyboardVisible(targetId)
-        if (kbInitial == null) {
-            Log.w(TAG, "TYPED $id FAIL via=teclado_nativo teclado nativo nao abriu")
-            return false
-        }
+        if (kbInitial == null) return "teclado nativo nao abriu"
 
         val imePkg = service.currentDefaultImePackage() ?: "desconhecido"
         val (kbBounds, initialNodes) = kbInitial
@@ -148,7 +161,8 @@ class NativeKeyboardTyper(
         val cal = resolveCalibration(calKey, imePkg, kbBounds, initialNodes, nodeMap, targetId)
         loadMap(calKey)
 
-        val initialFieldText = readFieldText(targetId)?.second ?: ""
+        val initialFieldText = readFieldText(targetId)?.second ?: return "campo indisponivel apos calibracao"
+        if (clear && initialFieldText.isNotEmpty()) return "campo nao ficou vazio apos a limpeza inicial"
         val expected = StringBuilder(initialFieldText)
 
         var currentLayer = KeyboardLayer.ALPHA
@@ -180,8 +194,7 @@ class NativeKeyboardTyper(
 
             val fieldCheck = readFieldText(targetId)
             if (fieldCheck == null) {
-                Log.w(TAG, "TYPED $id FAIL via=teclado_nativo campo de texto mudou na tecla ${graphemeCount + 1}")
-                return false
+                return "campo de texto mudou na tecla ${graphemeCount + 1}"
             }
             val (targetNode, beforeActual) = fieldCheck
             graphemeCount++
@@ -191,8 +204,7 @@ class NativeKeyboardTyper(
                 val inserted = service.setNodeTextAndMoveCursorToEnd(targetNode, desired) ||
                     service.pasteGraphemeFallback(targetNode, grapheme)
                 if (!inserted) {
-                    Log.w(TAG, "TYPED $id FAIL via=teclado_nativo falha ao inserir emoji na tecla $graphemeCount")
-                    return false
+                    return "falha ao inserir emoji na tecla $graphemeCount"
                 }
                 expected.setLength(0)
                 expected.append(desired)
@@ -210,8 +222,7 @@ class NativeKeyboardTyper(
                 // "Enviar"). Antes virava espaço e a carta chegava corrida (Item 25, 25/11/2026).
                 val desired = expected.toString() + "\n"
                 if (!insertPointFallback(targetId, desired) || !awaitFieldEquals(targetId, desired)) {
-                    Log.w(TAG, "TYPED $id FAIL via=teclado_nativo quebra de linha nao entrou no campo na tecla $graphemeCount")
-                    return false
+                    return "quebra de linha nao entrou no campo na tecla $graphemeCount"
                 }
                 expected.append('\n')
                 shiftExpected = autoCapSupported
@@ -231,8 +242,7 @@ class NativeKeyboardTyper(
             if (normalizedChar == null) {
                 val desired = expected.toString() + grapheme
                 if (!insertPointFallback(targetId, desired)) {
-                    Log.w(TAG, "TYPED $id FAIL via=teclado_nativo falha ao inserir grafema complexo $graphemeCount")
-                    return false
+                    return "falha ao inserir grafema complexo $graphemeCount"
                 }
                 expected.append(grapheme)
                 fallbackCount++
@@ -288,8 +298,7 @@ class NativeKeyboardTyper(
                 } else {
                     val desired = expected.toString() + graphemeStr
                     if (!insertPointFallback(targetId, desired)) {
-                        Log.w(TAG, "TYPED $id FAIL via=teclado_nativo falha ao inserir acento na tecla $graphemeCount")
-                        return false
+                        return "falha ao inserir acento na tecla $graphemeCount"
                     }
                     expected.append(ch)
                     fallbackCount++
@@ -314,8 +323,7 @@ class NativeKeyboardTyper(
             if (neededLayer == null) {
                 val desired = expected.toString() + graphemeStr
                 if (!insertPointFallback(targetId, desired)) {
-                    Log.w(TAG, "TYPED $id FAIL via=teclado_nativo falha ao inserir simbolo na tecla $graphemeCount")
-                    return false
+                    return "falha ao inserir simbolo na tecla $graphemeCount"
                 }
                 expected.append(ch)
                 fallbackCount++
@@ -352,8 +360,7 @@ class NativeKeyboardTyper(
                 }
                 val desired = expected.toString() + graphemeStr
                 if (!insertPointFallback(targetId, desired)) {
-                    Log.w(TAG, "TYPED $id FAIL via=teclado_nativo falha no fallback da tecla $graphemeCount")
-                    return false
+                    return "falha no fallback da tecla $graphemeCount"
                 }
                 expected.append(ch)
                 fallbackCount++
@@ -366,11 +373,12 @@ class NativeKeyboardTyper(
         }
 
         // Conferência final para garantir que nenhuma autocorreção residual alterou o texto.
-        val finalRead = readFieldText(targetId)
-        if (finalRead != null && finalRead.second != expected.toString()) {
-            if (service.setNodeTextAndMoveCursorToEnd(finalRead.first, expected.toString())) {
-                correctionCount++
-            }
+        val finalRead = readFieldText(targetId) ?: return "campo indisponivel na conferencia final"
+        val desired = expected.toString()
+        if (finalRead.second != desired) {
+            if (!service.setNodeTextAndMoveCursorToEnd(finalRead.first, desired) ||
+                !awaitFieldEquals(targetId, desired)) return "texto divergiu na conferencia final"
+            correctionCount++
         }
 
         Log.i(
@@ -378,7 +386,7 @@ class NativeKeyboardTyper(
             "TYPED $id OK via=teclado_nativo ime=$imePkg grafemas=$graphemeCount " +
                 "toques=$touchCount emojis=$emojiCount correcoes=$correctionCount fallbacks=$fallbackCount"
         )
-        return true
+        return null
     }
 
     private data class AccentAttemptResult(val success: Boolean)
@@ -1155,6 +1163,7 @@ class NativeKeyboardTyper(
                 return null
             }
             val tid = node.viewIdResourceName
+            if (originalTypingTarget?.let { it != node } == true) return null
             if (targetId != null && tid != null && tid != targetId) {
                 return null
             }

@@ -308,7 +308,7 @@ class EsferaAccessibilityService : AccessibilityService() {
             try {
                 typeHumanBlocking(id, text, delays, clear)
             } catch (e: Throwable) {
-                Log.w(TYPING_TAG, "TYPED $id FAIL via=acessibilidade ${e.javaClass.simpleName}: ${e.message}")
+                Log.w(TYPING_TAG, "TYPED $id FAIL via=acessibilidade ${e.javaClass.simpleName}")
             } finally {
                 typingActive = false
             }

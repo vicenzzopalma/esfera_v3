@@ -1167,6 +1167,11 @@ pub async fn send_approved_items(db: Arc<Database>) -> Result<usize, String> {
                 let _ = db.live_cadence_set_status(item.item_id, &["approved"], "incerto", &e);
                 db.live_cadence_log("erro", "envio_incerto", &format!("processo {}", item.processo));
             }
+            Err(e) if e.starts_with(crate::adb_manager::AdbManager::DIGITACAO_FAIL_PREFIX) => {
+                // A espera supera o prazo da posse e permite que o rodízio assuma o item aprovado.
+                crate::dispatcher::cadence_bench_device(&serial, crate::dispatcher::TYPING_FAIL_REST_SECS);
+                db.live_cadence_log("aviso", "digitacao_falhou", &format!("{}: {}", device.name, e));
+            }
             // Nada foi digitado (vez na rede, teto, descanso, limite, freio, aparelho ocupado): o item
             // continua aprovado e só este aparelho sai da vez; o próximo item vai por outro.
             Err(e) if e.starts_with(crate::dispatcher::CADENCE_WAIT_PREFIX) => {

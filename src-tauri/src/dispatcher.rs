@@ -53,6 +53,7 @@ fn chip_limit_seconds(error: &str) -> Option<u64> {
 /// Aparelho com o chip em descanso ou no limite sai da rodada por até este tempo; depois o motor
 /// confere de novo (um chip trocado no aparelho volta a enviar sem esperar o prazo do anterior).
 const CHIP_WAIT_RECHECK_SECS: u64 = 300;
+pub(crate) const TYPING_FAIL_REST_SECS: u64 = 15 * 60;
 
 /// Trava do aparelho que não é do chip (respostas não lidas, linha do aparelho, leitura do banco):
 /// ele sai da fila por este tempo e tenta de novo; a campanha não pausa.
@@ -2317,6 +2318,11 @@ async fn dispatch_claimed_contact(
                 SendOutcome::Sent
             }
             Ok(Err(e)) => {
+                if e.starts_with(AdbManager::DIGITACAO_FAIL_PREFIX) {
+                    mark_device_unavailable(&failed_serial, TYPING_FAIL_REST_SECS);
+                    eprintln!("[DISPATCHER] {}", e);
+                    return DispatchStep::Blocked;
+                }
                 if e.starts_with("APARELHO:") {
                     if let Ok(mut unavailable) = DEVICE_UNAVAILABLE_UNTIL.lock() { unavailable.insert(failed_serial, Instant::now() + std::time::Duration::from_secs(60)); }
                 } else if e.starts_with("RITMO:") {

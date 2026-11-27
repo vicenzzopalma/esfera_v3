@@ -876,6 +876,7 @@ impl AccessibilityState {
 impl AdbManager {
     pub const DEFAULT_WHATSAPP_PACKAGE: &'static str = "com.whatsapp";
     pub const BUSINESS_WHATSAPP_PACKAGE: &'static str = "com.whatsapp.w4b";
+    pub(crate) const DIGITACAO_FAIL_PREFIX: &'static str = "DIGITACAO_FAIL:";
     /// Apps por onde o disparo pode sair: o envio segue o que estiver aberto no aparelho.
     pub const WHATSAPP_PACKAGES: [&'static str; 2] = [Self::DEFAULT_WHATSAPP_PACKAGE, Self::BUSINESS_WHATSAPP_PACKAGE];
     #[allow(dead_code)]
@@ -1766,7 +1767,7 @@ impl AdbManager {
                     return Ok(());
                 }
                 if let Some(rest) = line.strip_prefix(&fail_marker) {
-                    return Err(format!("O agente não concluiu a digitação: {}", rest.trim()));
+                    return Err(format!("{} O agente não concluiu a digitação: {}", Self::DIGITACAO_FAIL_PREFIX, rest.trim()));
                 }
             }
             if Instant::now() >= deadline {
@@ -5468,7 +5469,7 @@ impl AdbManager {
                         eprintln!("[CONTATOS TEMP] Contato de {} não ficou pronto em {} ({}); tentando a busca mesmo assim.", digits, serial, e);
                     }
                     std::thread::sleep(Duration::from_millis(700));
-                    if Self::wa_open_chat_via_search(serial, pkg, digits, tail, screen_w, screen_h).unwrap_or(false) {
+                    if Self::wa_open_chat_via_search(serial, pkg, digits, tail, screen_w, screen_h)? {
                         if let Some(e2) = Self::wa_entry(serial, pkg) {
                             e2
                         } else {
@@ -5728,6 +5729,9 @@ impl AdbManager {
         if let Err(e) = Self::type_text_human_hpc_opts(serial, digits, true, field_empty) {
             eprintln!("[BUSCA] Não foi possível digitar o número na busca ({}).", e);
             Self::wa_close_search(serial, pkg);
+            if e.starts_with(Self::DIGITACAO_FAIL_PREFIX) {
+                return Err(e);
+            }
             return Ok(false);
         }
         // Espera os resultados: o WhatsApp pode levar alguns segundos para listar o contato. No aparelho
