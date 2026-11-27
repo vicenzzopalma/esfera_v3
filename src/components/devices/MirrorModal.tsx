@@ -58,6 +58,9 @@ export function MirrorModal({
   const [streamMsg, setStreamMsg] = useState<string | null>(null);
   const [textInput, setTextInput] = useState("");
   const [sendingText, setSendingText] = useState(false);
+  const [pairingCode, setPairingCode] = useState("");
+  const [pairing, setPairing] = useState(false);
+  const [pairingResult, setPairingResult] = useState<{ message: string; error: boolean } | null>(null);
   const [cameraBusy, setCameraBusy] = useState<null | "back" | "front" | "pc">(null);
   const imgRef = useRef<HTMLImageElement>(null);
   // Uma captura por vez: pelo Wi-Fi a imagem pode levar mais que o intervalo e os
@@ -91,6 +94,8 @@ export function MirrorModal({
       setErrorMsg(null);
       setStreamMsg(null);
       setTextInput("");
+      setPairingCode("");
+      setPairingResult(null);
       return;
     }
     setStreamMsg(null);
@@ -107,6 +112,7 @@ export function MirrorModal({
 
   // ---- Ações de espelhamento (scrcpy / display virtual) ----
   const startMode = async (next: MirrorMode) => {
+    if (pairing) return;
     setMode(next);
     setStreamMsg(null);
     setErrorMsg(null);
@@ -134,7 +140,7 @@ export function MirrorModal({
 
   // ---- Digitação Direta no Android via ADB ----
   const handleSendText = async () => {
-    if (!textInput.trim() || sendingText) return;
+    if (!textInput.trim() || sendingText || pairing) return;
     setSendingText(true);
     try {
       await api("send_adb_input_text", { serial, text: textInput });
@@ -148,6 +154,7 @@ export function MirrorModal({
   };
 
   const handlePasteClipboard = async () => {
+    if (pairing) return;
     let clip = "";
     try {
       clip = await navigator.clipboard.readText();
@@ -172,6 +179,7 @@ export function MirrorModal({
 
   // ---- Câmera traseira / frontal ----
   const startCamera = async (facing: "back" | "front") => {
+    if (pairing) return;
     setCameraBusy(facing);
     setErrorMsg(null);
     setStreamMsg(null);
@@ -187,6 +195,7 @@ export function MirrorModal({
 
   // ---- Envia a tela do PC para a câmera virtual do aparelho ----
   const stealCamera = async () => {
+    if (pairing) return;
     setCameraBusy("pc");
     setErrorMsg(null);
     setStreamMsg(null);
@@ -203,6 +212,7 @@ export function MirrorModal({
   // A captura (screencap) tem o tamanho real da tela: o toque usa a mesma escala,
   // então funciona em 720x1600, 1080x2400 ou com o aparelho deitado.
   const handleImageClick = async (e: React.MouseEvent<HTMLImageElement>) => {
+    if (pairing) return;
     const img = imgRef.current;
     if (!img) return;
     const rect = img.getBoundingClientRect();
@@ -222,6 +232,7 @@ export function MirrorModal({
   };
 
   const handleKeyevent = async (code: number) => {
+    if (pairing) return;
     try {
       await api("send_adb_keyevent", { serial, keycode: code });
       setTimeout(fetchScreenFrame, 300);
@@ -231,11 +242,34 @@ export function MirrorModal({
   };
 
   const openWhatsApp = async () => {
+    if (pairing) return;
     try {
       await api("open_whatsapp_app", { serial });
       setTimeout(fetchScreenFrame, 600);
     } catch (err: any) {
       setErrorMsg(errorText(err, "Não foi possível abrir o WhatsApp no aparelho."));
+    }
+  };
+
+  const connectByCode = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (pairing || busy || cameraBusy || sendingText) return;
+    const code = pairingCode.trim();
+    if (!/^[a-z0-9]{4}-?[a-z0-9]{4}$/i.test(code)) {
+      setPairingResult({ message: "Informe o código de 8 letras ou números.", error: true });
+      return;
+    }
+    setPairingCode("");
+    setPairing(true);
+    setPairingResult(null);
+    try {
+      await api<void>("pair_whatsapp_by_code", { serial: device.esferaDeviceId || serial, code });
+      setPairingResult({ message: "Dispositivo conectado no WhatsApp.", error: false });
+    } catch (err) {
+      setPairingResult({ message: errorText(err, "Não foi possível conectar pelo código."), error: true });
+    } finally {
+      setPairing(false);
+      void fetchScreenFrame();
     }
   };
 
@@ -378,11 +412,37 @@ export function MirrorModal({
             variant="secondary"
             size="md"
             onClick={openWhatsApp}
+            disabled={pairing}
             icon={<Sparkles size={13} />}
             className="w-full"
           >
             Abrir WhatsApp
           </Button>
+
+          <FormSection title="Conectar por código">
+            <form onSubmit={connectByCode} className="flex flex-wrap gap-2">
+              <input
+                type="password"
+                aria-label="Código de pareamento"
+                placeholder="Código de 8 caracteres"
+                autoComplete="off"
+                spellCheck={false}
+                className={`${inputCls} min-w-0 flex-1`}
+                value={pairingCode}
+                onChange={(event) => setPairingCode(event.target.value)}
+                disabled={pairing}
+              />
+              <Button variant="primary" size="sm" type="submit" loading={pairing} disabled={pairing || !pairingCode.trim() || busy || !!cameraBusy || sendingText}>
+                Conectar
+              </Button>
+            </form>
+            {pairing && <p role="status" className="text-sm text-secondary">Aguardando o WhatsApp confirmar a conexão…</p>}
+            {pairingResult && (
+              <p role={pairingResult.error ? "alert" : "status"} className={pairingResult.error ? "text-sm text-red-600 dark:text-red-400" : "text-sm text-secondary"}>
+                {pairingResult.message}
+              </p>
+            )}
+          </FormSection>
 
           {streamMsg && (
             <div role="status" className="whitespace-pre-wrap rounded-lg border border-border bg-secondary p-3 text-[0.8125rem] text-secondary">
