@@ -68,6 +68,22 @@ class NativeKeyboardTyper(
     /** Dica que o app devolve como texto quando o campo está vazio (ver limpeza em typeHuman). */
     private var ghostText: String? = null
     private var originalTypingTarget: AccessibilityNodeInfo? = null
+    private var graphemeCount = 0
+    private var touchCount = 0
+    private var correctionCount = 0
+    private var fallbackCount = 0
+    private var invalidationCount = 0
+    private var typingIme = "desconhecido"
+
+    private fun typingMetrics() = "ime=$typingIme grafemas=$graphemeCount toques=$touchCount " +
+        "correcoes=$correctionCount fallbacks=$fallbackCount invalidacoes=$invalidationCount"
+
+    private fun invalidateCalibration(key: String) {
+        if (!prefs.contains(key)) return
+        prefs.edit().remove(key).apply()
+        invalidationCount++
+        Log.w(TAG, "Calibracao do teclado invalidada ($typingIme)")
+    }
 
     private var learned: LearnedMap? = null
     private var learnedKey: String? = null
@@ -94,7 +110,7 @@ class NativeKeyboardTyper(
             clearAfterFail(target) -> "vazio"
             else -> "limpeza_nao_confirmada"
         }
-        Log.w(TAG, "TYPED $id FAIL via=teclado_nativo campo=$field $reason")
+        Log.w(TAG, "TYPED $id FAIL via=teclado_nativo campo=$field ${typingMetrics()} $reason")
     }
 
     private fun clearAfterFail(target: AccessibilityNodeInfo): Boolean {
@@ -155,6 +171,7 @@ class NativeKeyboardTyper(
         if (kbInitial == null) return "teclado nativo nao abriu"
 
         val imePkg = service.currentDefaultImePackage() ?: "desconhecido"
+        typingIme = imePkg
         val (kbBounds, initialNodes) = kbInitial
         val nodeMap = KeyboardGeometry.extractLetterNodeMap(initialNodes, kbBounds)
         val calKey = buildCalibrationKey(imePkg, kbBounds)
@@ -168,11 +185,7 @@ class NativeKeyboardTyper(
         var currentLayer = KeyboardLayer.ALPHA
         var shiftExpected = initialFieldText.isEmpty() && autoCapSupported
         var consecutiveMisses = 0
-        var graphemeCount = 0
-        var touchCount = 0
         var emojiCount = 0
-        var correctionCount = 0
-        var fallbackCount = 0
 
         val iterator = BreakIterator.getCharacterInstance().apply { setText(text) }
         var start = iterator.first()
@@ -255,6 +268,21 @@ class NativeKeyboardTyper(
 
             val ch = normalizedChar
             val graphemeStr = ch.toString()
+
+            if (cal.family == KeyboardFamily.GBOARD && ch in '0'..'9') {
+                val layer = typeVerifiedGboardDigit(targetId, ch, expected.toString()) { touchCount++ }
+                if (layer == null) {
+                    invalidateCalibration(calKey)
+                    return "camada numerica ou digito nao confirmado na tecla $graphemeCount"
+                }
+                currentLayer = layer
+                expected.append(ch)
+                consecutiveMisses = 0
+                lastKeyEndedAt = SystemClock.uptimeMillis()
+                start = end
+                end = iterator.next()
+                continue
+            }
 
             if (ch == '\n') {
                 val enterRect = resolveSpecialRect(SpecialKey.ENTER, cal, nodeMap)
@@ -355,8 +383,7 @@ class NativeKeyboardTyper(
             } else {
                 consecutiveMisses++
                 if (consecutiveMisses >= 3) {
-                    prefs.edit().remove(calKey).apply()
-                    Log.w(TAG, "Calibracao do teclado invalidada apos $consecutiveMisses falhas seguidas ($imePkg)")
+                    invalidateCalibration(calKey)
                 }
                 val desired = expected.toString() + graphemeStr
                 if (!insertPointFallback(targetId, desired)) {
@@ -383,8 +410,7 @@ class NativeKeyboardTyper(
 
         Log.i(
             TAG,
-            "TYPED $id OK via=teclado_nativo ime=$imePkg grafemas=$graphemeCount " +
-                "toques=$touchCount emojis=$emojiCount correcoes=$correctionCount fallbacks=$fallbackCount"
+            "TYPED $id OK via=teclado_nativo ${typingMetrics()} emojis=$emojiCount"
         )
         return null
     }
@@ -878,12 +904,62 @@ class NativeKeyboardTyper(
         if (layer != KeyboardLayer.ALPHA) switchLayer(layer, KeyboardLayer.ALPHA, cal, nodeMap) { touches++ }
         if (readFieldText(targetId)?.second != before) insertPointFallback(targetId, before)
 
+        if (cal.family == KeyboardFamily.GBOARD) {
+            var probe = before
+            val digitsVerified = first.packageName?.toString() == service.packageName &&
+                ('0'..'9').all { digit ->
+                    val verified = typeVerifiedGboardDigit(targetId, digit, probe) { touches++ } != null
+                    if (verified) probe += digit
+                    verified
+                }
+            val restored = readFieldText(targetId)?.second == before ||
+                (insertPointFallback(targetId, before) && awaitFieldEquals(targetId, before))
+            if (!digitsVerified || !restored) {
+                invalidateCalibration(calKey)
+                Log.w(TAG, "MAPA $id FAIL ime=$imePkg toques=$touches invalidacoes=$invalidationCount conferencia numerica falhou")
+                return
+            }
+        }
         val missing = PT_ACCENTS.filter { !map.accents.containsKey(it) }
         Log.i(
             TAG,
-            "MAPA $id OK ime=$imePkg pressao=${map.holdMs}ms acentos=${map.accents.size} simbolos=${map.symbols.size} " +
+            "MAPA $id OK ime=$imePkg digitos=${cal.family == KeyboardFamily.GBOARD} pressao=${map.holdMs}ms acentos=${map.accents.size} simbolos=${map.symbols.size} " +
                 "faltam='$missing' toques=$touches tempo=${SystemClock.uptimeMillis() - started}ms"
         )
+    }
+
+    private fun typeVerifiedGboardDigit(
+        targetId: String?, digit: Char, before: String, onTouch: () -> Unit
+    ): KeyboardLayer? {
+        fun currentKeys(): Map<String, IntRect> {
+            val (bounds, nodes) = service.findKeyboardWindowInfo() ?: return emptyMap()
+            return KeyboardGeometry.extractLetterNodeMap(nodes, bounds)
+        }
+
+        var keys = currentKeys()
+        var layer = KeyboardGeometry.observedGboardDigitLayer(keys)
+        if (layer == null) {
+            // O retângulo geométrico da última fileira varia com o Gboard e a barra de navegação.
+            // Use a tecla anunciada pelo teclado aberto e releia a árvore depois do toque.
+            val toggle = (keys["symbols"] ?: keys["symbols_more"]) ?: return null
+            if (!KeyboardGeometry.isReliableNodeMap(keys) && !keys.containsKey("alpha")) return null
+            if (readFieldText(targetId)?.second != before) return null
+            if (!service.clickBlocking(toggle.centerX.toFloat(), toggle.centerY.toFloat(), 50L)) return null
+            lastTapAt = SystemClock.uptimeMillis()
+            onTouch()
+            val deadline = SystemClock.uptimeMillis() + CHANGE_TIMEOUT_MS
+            do {
+                Thread.sleep(CHANGE_POLL_MS)
+                keys = currentKeys()
+                layer = KeyboardGeometry.observedGboardDigitLayer(keys)
+            } while (layer != KeyboardLayer.SYMBOLS_1 && SystemClock.uptimeMillis() < deadline)
+            if (layer != KeyboardLayer.SYMBOLS_1) return null
+        }
+        val key = keys[digit.toString()] ?: return null
+        if (readFieldText(targetId)?.second != before) return null
+        touchPointJittered(key)
+        onTouch()
+        return layer.takeIf { awaitFieldEquals(targetId, before + digit) }
     }
 
     private fun typeStandardChar(
@@ -939,7 +1015,7 @@ class NativeKeyboardTyper(
                 return true
             }
 
-            Log.d(TAG, "tecla '$ch' camada=${getLayer()} tentativa=$attempt esperado='${wanted.takeLast(12)}' obtido='${actual.takeLast(12)}'")
+            Log.d(TAG, "divergencia de tecla camada=${getLayer()} tentativa=$attempt")
 
             // Caso 1: erro apenas de maiúscula/minúscula
             if (actual.length == expected.length + 1 &&
@@ -1298,7 +1374,7 @@ class NativeKeyboardTyper(
                     insertPointFallback(targetId, baseText)
                     awaitFieldEquals(targetId, baseText)
                 }
-                Log.i(TAG, "Sonda fim da area bottom=$bottom produziu '${produced ?: after}'")
+                Log.i(TAG, "Sonda fim da area bottom=$bottom confirmouB=${produced?.lowercaseChar() == 'b'}")
                 if (produced?.lowercaseChar() == 'b') {
                     area = testArea
                     break

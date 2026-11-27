@@ -259,6 +259,15 @@ object KeyboardGeometry {
         return letterCount >= 15
     }
 
+    fun observedGboardDigitLayer(keys: Map<String, IntRect>): KeyboardLayer? {
+        val digits = ('0'..'9').count { keys.containsKey(it.toString()) }
+        if (digits < 8) return null
+        if (isReliableNodeMap(keys)) return KeyboardLayer.ALPHA
+        return if (keys.containsKey("alpha") && ('a'..'z').none { keys.containsKey(it.toString()) }) {
+            KeyboardLayer.SYMBOLS_1
+        } else null
+    }
+
     private fun normalizeKeyLabel(raw: String): String? {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return null
@@ -273,8 +282,9 @@ object KeyboardGeometry {
             lower == "shift" || lower.contains("maiúscul") || lower.contains("maiuscul") || lower.contains("caps") -> "shift"
             lower == "delete" || lower == "backspace" || lower.contains("apagar") || lower.contains("excluir") -> "backspace"
             lower == "space" || lower == "espaço" || lower == "espaco" || lower.contains("barra de espaço") -> "space"
-            lower == "?123" || lower == "!#1" || lower.contains("símbolos") || lower.contains("simbolos") || lower == "symbols" -> "symbols"
-            lower == "abc" || lower.contains("letras") -> "alpha"
+            lower == "!#1" || lower == "=\\<" || lower.contains("mais símbolos") || lower.contains("more symbols") -> "symbols_more"
+            lower == "?123" || lower == "123" || lower.contains("símbolos") || lower.contains("simbolos") || lower.contains("symbols") -> "symbols"
+            lower == "abc" || lower.contains("letras") || lower.contains("letters") -> "alpha"
             lower == "enter" || lower == "enviar" || lower == "pesquisar" || lower == "ir" || lower == "concluído" || lower == "search" -> "enter"
             lower == "vírgula" || lower == "virgula" -> ","
             lower == "ponto" -> "."
