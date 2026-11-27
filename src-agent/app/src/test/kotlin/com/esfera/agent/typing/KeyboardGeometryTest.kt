@@ -212,4 +212,14 @@ class KeyboardGeometryTest {
         assertFalse(KeyboardGeometry.tapShiftOnCaseFix(1))
         assertTrue(KeyboardGeometry.tapShiftOnCaseFix(2))
     }
+
+    @Test
+    fun campo_recriado_pelo_whatsapp_continua_o_mesmo_campo() {
+        val id = "com.whatsapp:id/search_input"
+        assertTrue(KeyboardGeometry.sameTypingField("com.whatsapp", id, "com.whatsapp", id))
+        assertFalse(KeyboardGeometry.sameTypingField("com.whatsapp", id, "com.whatsapp", "com.whatsapp:id/entry"))
+        assertFalse(KeyboardGeometry.sameTypingField("com.whatsapp", id, "com.android.chrome", id))
+        assertTrue(KeyboardGeometry.sameTypingField("com.whatsapp", null, "com.whatsapp", null))
+        assertFalse(KeyboardGeometry.sameTypingField(null, null, null, null))
+    }
 }

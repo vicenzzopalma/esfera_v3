@@ -113,8 +113,13 @@ class NativeKeyboardTyper(
         Log.w(TAG, "TYPED $id FAIL via=teclado_nativo campo=$field ${typingMetrics()} $reason")
     }
 
-    private fun clearAfterFail(target: AccessibilityNodeInfo): Boolean {
-        // Trabalha no nó original. O foco pode ter mudado para outro campo ou aplicativo.
+    private fun clearAfterFail(original: AccessibilityNodeInfo): Boolean {
+        // Trabalha no nó original; se o app o recriou, no campo atual do mesmo app e com o mesmo id.
+        // Foco em outro campo ou aplicativo: não mexe.
+        val target = if (original.refresh()) original else service.findTypingTarget()?.takeIf {
+            KeyboardGeometry.sameTypingField(original.packageName?.toString(), original.viewIdResourceName,
+                it.packageName?.toString(), it.viewIdResourceName)
+        } ?: return false
         return try {
             repeat(2) {
                 if (!target.refresh() || !target.isEditable) return false
@@ -1273,7 +1278,11 @@ class NativeKeyboardTyper(
                 return null
             }
             val tid = node.viewIdResourceName
-            if (originalTypingTarget?.let { it != node } == true) return null
+            // O WhatsApp recria o nó da busca quando os resultados aparecem (Item 78, .26): vale o
+            // mesmo campo pelo app e pelo id, não pela identidade do nó, senão a 1ª tecla sempre "falha".
+            if (originalTypingTarget?.let { !KeyboardGeometry.sameTypingField(
+                    it.packageName?.toString(), it.viewIdResourceName,
+                    node.packageName?.toString(), node.viewIdResourceName) } == true) return null
             if (targetId != null && tid != null && tid != targetId) {
                 return null
             }

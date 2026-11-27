@@ -268,6 +268,10 @@ object KeyboardGeometry {
         } else null
     }
 
+    /** Mesmo campo de digitação: mesmo app e mesmo id (sem id, só o app não basta). */
+    fun sameTypingField(origPkg: String?, origId: String?, pkg: String?, id: String?): Boolean =
+        origPkg != null && origPkg == pkg && (origId == null && id == null || origId != null && origId == id)
+
     /** Correção de maiúscula/minúscula: toca Shift só nas correções de número par (0, 2, ...). */
     fun tapShiftOnCaseFix(previousFixes: Int): Boolean = previousFixes % 2 == 0
 
