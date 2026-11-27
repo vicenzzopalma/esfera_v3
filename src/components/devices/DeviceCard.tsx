@@ -7,7 +7,7 @@ import type { Device, DevicePermissionRequest, DeviceRuntimeHealth } from "../..
 import { getConnectionOrigin } from "../../types";
 import Button from "../ui/Button";
 import Badge from "../ui/Badge";
-import { Monitor, Camera, Zap, Copy, Check, Info, Settings2, Bell, User, Hand, CardSim, Plug, ChevronRight, Globe, RefreshCw, Package, Sun, SunDim } from "lucide-react";
+import { Monitor, Camera, Zap, Copy, Check, Info, Settings2, Bell, User, Hand, CardSim, Plug, ChevronRight, Globe, RefreshCw, Package, Sun, SunDim, SpellCheck } from "lucide-react";
 import { RowMenu } from "./RowMenu";
 import {
   isOnlineStatus,
@@ -350,6 +350,19 @@ export function ScreenAwakeBadge({ device, health }: { device: Device; health?: 
   );
 }
 
+// Correção ortográfica do teclado (regra do dono de 19/11). Só aparece quando falta algo:
+// "pendente" = ligada e o ajuste pela tela espera o aparelho ficar livre e fora do WhatsApp.
+export function SpellCheckBadge({ device, health }: { device: Device; health?: DeviceRuntimeHealth }) {
+  if (device.status !== "online" || !health?.spellState || health.spellState === "ok") return null;
+  const hour = formatHour(health.spellCheckedAt);
+  const pending = health.spellState === "pendente";
+  return (
+    <Badge variant="warning" dot pulse={pending} title={`${health.spellDetail ?? ""} · lido às ${hour}`}>
+      <SpellCheck size={11} /> {pending ? "Corretor pendente" : "Corretor sem leitura"}
+    </Badge>
+  );
+}
+
 // Gaveta com os chips que o CRM de celulares do VERITAS tem para este aparelho.
 // Fechada mostra só a contagem; os números aparecem ao clicar. É só leitura.
 function CrmChips({ chips, compact = false }: { chips?: CrmChip[]; compact?: boolean }) {
@@ -431,6 +444,7 @@ export const DeviceCard = memo(function DeviceCard(props: DeviceItemProps) {
       <div className="flex flex-wrap items-center gap-1.5">
         <AgentVersionBadge device={device} health={props.runtimeHealth} updating={props.updatingAgent} onUpdate={props.onForceUpdateAgent} />
         <ScreenAwakeBadge device={device} health={props.runtimeHealth} />
+        <SpellCheckBadge device={device} health={props.runtimeHealth} />
       </div>
 
       {device.status === "connecting" && (
@@ -575,6 +589,7 @@ export const DeviceRow = memo(function DeviceRow(props: DeviceItemProps) {
           <div className="my-1 flex flex-wrap items-center gap-1">
             <AgentVersionBadge device={device} health={props.runtimeHealth} updating={props.updatingAgent} onUpdate={props.onForceUpdateAgent} />
             <ScreenAwakeBadge device={device} health={props.runtimeHealth} />
+            <SpellCheckBadge device={device} health={props.runtimeHealth} />
           </div>
           <AgentStatus status={props.agentStatus} />
 
