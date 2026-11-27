@@ -26,6 +26,9 @@ pub const SITUACOES_ACEITAS: [i32; 5] = [1, 3, 9, 25, 48];
 pub const CNPJ_INTERVALO_DIAS: i64 = 7;
 /// Janela de conversa recente consultada na VPS.
 pub const JANELA_CONVERSA_DIAS: u32 = 7;
+/// Item 106: boleto avulso de negociador protege o processo só até este número de dias depois de
+/// emitido (`Boleto.DtaDocumento`); passando disso, só parcelamento vigente segura a régua.
+pub const ACORDO_NEGOCIADOR_DIAS: i64 = 7;
 
 /// Lembrete de fatura vencida (sem SAIR, sem valores).
 pub const DEFAULT_TEMPLATE_15D: &str = "Gostaríamos de informar que sua fatura está VENCIDA. Aproveite para efetuar o pagamento agora mesmo.\n\
@@ -75,6 +78,28 @@ pub struct KonfiansaCharge {
     pub vencimento: NaiveDate,
     pub recebido: bool,
     pub cancelado: bool,
+    /// Boleto da boletagem automática (`ProcessoProposta.TipPropostaAcordoBoletagem = 1`): não é
+    /// acordo de pessoa e não protege o processo (Item 106).
+    #[serde(default)]
+    pub automatica: bool,
+    /// Emissão do boleto (`Boleto.DtaDocumento`). Sem data = recente (falha fechada: protege).
+    #[serde(default)]
+    pub emitido: Option<NaiveDate>,
+}
+
+impl KonfiansaCharge {
+    /// Cobrança viva que segura a régua (Item 106, regra do dono de 27/11/2026):
+    /// parcelamento vigente protege sempre; boletagem automática nunca; boleto avulso de
+    /// negociador só enquanto estiver no prazo e tiver até `ACORDO_NEGOCIADOR_DIAS` de emitido.
+    pub fn protege(&self, today: NaiveDate) -> bool {
+        if self.cancelado { return false; }
+        if self.qtd_parcelas > 1 { return true; }
+        if self.automatica || self.vencimento < today { return false; }
+        match self.emitido {
+            Some(e) => (today - e).num_days() <= ACORDO_NEGOCIADOR_DIAS,
+            None => true,
+        }
+    }
 }
 
 /// Processo da carteira da Marcela com tudo o que a régua precisa decidir.
@@ -205,12 +230,13 @@ fn evaluate_one(
     d.titulos_lines = vencidos.iter().map(|t| title_line(t)).collect();
     d.signature = titles_signature(&d.titulos_lines);
     d.dias_atraso = (today - vencidos[0].vencimento).num_days();
-    // Pagamento recebido aguardando baixa; acordo vivo ou cobrança ainda no prazo.
+    // Pagamento recebido aguardando baixa; parcelamento vigente ou boleto recente de negociador
+    // ainda no prazo (a boletagem automática não conta: Item 106).
     let vivas: Vec<&KonfiansaCharge> = c.cobrancas.iter().filter(|x| !x.cancelado).collect();
     if vivas.iter().any(|x| x.recebido) {
         return block(d, "ja_pago");
     }
-    if vivas.iter().any(|x| x.qtd_parcelas > 1 || x.vencimento >= today) {
+    if vivas.iter().any(|x| x.protege(today)) {
         return block(d, "acordo_ativo");
     }
     let stage = match d.dias_atraso {
@@ -664,11 +690,14 @@ pub fn query_marcela_portfolio_sql_for(credor: i32, cobrador: i32, processo: Opt
 }
 
 /// Boletos/PIX/parcelas dos processos (último ano). Recebido há mais de 30 dias já foi baixado e
-/// não conta; `QtdParcelas` vem da proposta de acordo ligada ao boleto (avulso = 1).
+/// não conta; `QtdParcelas` vem da proposta de acordo ligada ao boleto (avulso = 1);
+/// `Automatica` marca a boletagem automática e `Emissao` é a data de emissão do boleto.
 pub fn query_charges_sql(processos: &[i64]) -> String {
     if processos.is_empty() { return String::new(); }
     format!(
         "SELECT b.CodProcesso AS Processo, ISNULL(pp.QtdParcela,1) AS QtdParcelas, CONVERT(varchar(10), b.DtaVencimento, 23) AS Vencimento, \
+         CASE WHEN ISNULL(pp.TipPropostaAcordoBoletagem,0)=1 THEN 1 ELSE 0 END AS Automatica, \
+         ISNULL(CONVERT(varchar(10), b.DtaDocumento, 23),'') AS Emissao, \
          CASE WHEN b.DtaRecebido IS NULL THEN 0 ELSE 1 END AS Recebido, \
          CASE WHEN ISNULL(b.CodCancelado,0)<>0 OR pp.DtaCancelado IS NOT NULL THEN 1 ELSE 0 END AS Cancelado \
          FROM Boleto b \
@@ -747,6 +776,8 @@ pub fn parse_portfolio(titulos: &[Value], cobrancas: &[Value], telefones: &[Valu
             vencimento: v_date(r, "Vencimento")?,
             recebido: v_i64(r, "Recebido").ok_or("Konfiansa devolveu cobrança ilegível.")? != 0,
             cancelado: v_i64(r, "Cancelado").ok_or("Konfiansa devolveu cobrança ilegível.")? != 0,
+            automatica: v_i64(r, "Automatica").unwrap_or(0) != 0,
+            emitido: v_date(r, "Emissao").ok(),
         };
         if let Some(c) = por_processo.get_mut(&processo) { c.cobrancas.push(charge); }
     }
@@ -1442,7 +1473,7 @@ mod tests {
 
     #[test]
     fn live_cadence_pix_vencido_nao_bloqueia_mas_parcelamento_e_cobranca_no_prazo_bloqueiam() {
-        let cobranca = |qtd: i32, venc: NaiveDate, recebido: bool| KonfiansaCharge { qtd_parcelas: qtd, vencimento: venc, recebido, cancelado: false };
+        let cobranca = |qtd: i32, venc: NaiveDate, recebido: bool| KonfiansaCharge { qtd_parcelas: qtd, vencimento: venc, recebido, cancelado: false, automatica: false, emitido: None };
         let mut c = proc_(1, CNPJ, vec![titulo("A", d(2026, 10, 1))]);
         c.cobrancas = vec![cobranca(1, d(2026, 11, 1), false)];
         assert_eq!(um(c).stage.as_deref(), Some("30d"), "PIX à vista vencido e não pago não trava a régua");
@@ -1456,8 +1487,53 @@ mod tests {
         c.cobrancas = vec![cobranca(1, d(2026, 11, 1), true)];
         assert_eq!(um(c).blocked.as_deref(), Some("ja_pago"), "pagamento recebido aguardando baixa");
         let mut c = proc_(1, CNPJ, vec![titulo("A", d(2026, 10, 1))]);
-        c.cobrancas = vec![KonfiansaCharge { qtd_parcelas: 3, vencimento: d(2026, 12, 1), recebido: false, cancelado: true }];
+        c.cobrancas = vec![KonfiansaCharge { qtd_parcelas: 3, vencimento: d(2026, 12, 1), recebido: false, cancelado: true, automatica: false, emitido: None }];
         assert_eq!(um(c).stage.as_deref(), Some("30d"), "cobrança cancelada não conta");
+    }
+
+    #[test]
+    fn live_cadence_item106_boletagem_automatica_e_acordo_antigo_de_negociador_nao_protegem() {
+        let cob = |qtd: i32, venc: NaiveDate, automatica: bool, emitido: Option<NaiveDate>| KonfiansaCharge {
+            qtd_parcelas: qtd, vencimento: venc, recebido: false, cancelado: false, automatica, emitido,
+        };
+        let com = |cs: Vec<KonfiansaCharge>| {
+            let mut c = proc_(1, CNPJ, vec![titulo("A", d(2026, 10, 1))]);
+            c.cobrancas = cs;
+            um(c)
+        };
+        // Caso de 26/11: boletagem automática emitida na véspera, vencendo hoje.
+        assert_eq!(com(vec![cob(1, d(2026, 11, 25), true, Some(d(2026, 11, 24)))]).stage.as_deref(), Some("30d"), "boletagem automática não protege");
+        // Negociador: até 7 dias de emitido protege; com 8, não.
+        assert_eq!(com(vec![cob(1, d(2026, 11, 30), false, Some(d(2026, 11, 18)))]).blocked.as_deref(), Some("acordo_ativo"), "negociador com 7 dias protege");
+        assert_eq!(com(vec![cob(1, d(2026, 11, 30), false, Some(d(2026, 11, 17)))]).stage.as_deref(), Some("30d"), "negociador com 8 dias não protege");
+        // Sem data de emissão: falha fechada (protege).
+        assert_eq!(com(vec![cob(1, d(2026, 11, 30), false, None)]).blocked.as_deref(), Some("acordo_ativo"), "sem emissão protege");
+        // Parcelamento vigente protege sempre, mesmo antigo ou vindo da boletagem.
+        assert_eq!(com(vec![cob(3, d(2026, 11, 1), false, Some(d(2026, 9, 1)))]).blocked.as_deref(), Some("acordo_ativo"), "parcelamento antigo protege");
+        assert_eq!(com(vec![cob(2, d(2026, 12, 1), true, Some(d(2026, 11, 24)))]).blocked.as_deref(), Some("acordo_ativo"), "parcelamento protege mesmo automático");
+        // Boletagem junto de boleto recente de negociador: o do negociador segura.
+        assert_eq!(
+            com(vec![cob(1, d(2026, 11, 25), true, Some(d(2026, 11, 24))), cob(1, d(2026, 11, 26), false, Some(d(2026, 11, 25)))]).blocked.as_deref(),
+            Some("acordo_ativo"), "negociador recente segura");
+        // Pagamento recebido de boleto automático continua ja_pago.
+        let mut pago = cob(1, d(2026, 11, 25), true, Some(d(2026, 11, 24)));
+        pago.recebido = true;
+        assert_eq!(com(vec![pago]).blocked.as_deref(), Some("ja_pago"), "pagamento conta mesmo na boletagem");
+    }
+
+    #[test]
+    fn live_cadence_item106_parse_e_consulta_da_boletagem() {
+        let sql = query_charges_sql(&[1]);
+        assert!(sql.contains("TipPropostaAcordoBoletagem") && sql.contains("AS Automatica") && sql.contains("b.DtaDocumento"));
+        let titulos = serde_json::json!([{"Processo": 1, "Devedor": 10, "Situacao": 48, "Empresa": "E", "Cnpj": "1", "Especie": "DP", "Titulo": "1", "Vencimento": "2026-10-01", "Encerrado": 0, "Recebido": 0, "Hoje": "2026-11-25"}]);
+        let cob = serde_json::json!([
+            {"Processo": 1, "QtdParcelas": 1, "Vencimento": "2026-11-25", "Recebido": 0, "Cancelado": 0, "Automatica": 1, "Emissao": "2026-11-24"},
+            {"Processo": 1, "QtdParcelas": 1, "Vencimento": "2026-11-26", "Recebido": 0, "Cancelado": 0, "Automatica": 0, "Emissao": ""}
+        ]);
+        let (_, lista) = parse_portfolio(titulos.as_array().unwrap(), cob.as_array().unwrap(), &[]).unwrap();
+        let cs = &lista[0].cobrancas;
+        assert_eq!((cs[0].automatica, cs[0].emitido), (true, Some(d(2026, 11, 24))));
+        assert_eq!((cs[1].automatica, cs[1].emitido), (false, None), "emissão vazia vira None (protege)");
     }
 
     #[test]
