@@ -4197,23 +4197,25 @@ impl AdbManager {
             let lock = crate::dispatcher::device_operation_lock_for_id(device_id);
             let resultado = match lock.try_lock_owned() {
                 Ok(_guard) => {
-                    // O ajuste abre o Gboard e a tela do agente: com o WhatsApp na frente, sairia dele e
-                    // voltar pediria a senha (dono, 23/11). Só o corretor do Android desliga sem abrir tela.
+                    // O ajuste abre a tela do agente: com o WhatsApp na frente, sairia dele e voltar
+                    // pediria a senha (dono, 23/11). A correção ortográfica fica com `schedule_spell_guard`.
                     let foco = Self::wa_focus(&serial);
                     if foco.is_empty() || foco.contains("com.whatsapp") {
-                        let _ = Self::execute_shell(&serial, "settings put secure spell_checker_enabled 0", 5);
                         None
                     } else {
-                        // Regra do dono (19/11): correção ortográfica desligada em todos os aparelhos.
-                        match Self::disable_spell_correction(&serial) {
-                            Ok(info) => println!("[TECLADO] Correção ortográfica em {}: {}", serial, info),
-                            Err(e) => eprintln!("[TECLADO] Correção ortográfica pendente em {}: {}", serial, e),
-                        }
                         // Item 78: com a linha de números os dígitos ficam na camada de letras e não
                         // dependem de trocar de camada (o Gboard volta sozinho para as letras no meio do número).
                         match Self::enable_gboard_number_row(&serial) {
                             Ok(info) => println!("[TECLADO] Linha de números em {}: {}", serial, info),
                             Err(e) => eprintln!("[TECLADO] Linha de números pendente em {}: {}", serial, e),
+                        }
+                        // O vigia do Item 71 lê só o Gboard do usuário principal; o do clone (u10) tem
+                        // configurações próprias e o corretor dele é desligado aqui.
+                        for user in Self::whatsapp_users(&serial).into_iter().filter(|u| *u > 0) {
+                            match Self::disable_spell_correction_for_user(&serial, user) {
+                                Ok(info) => println!("[TECLADO] Correção ortográfica em {} u{}: {}", serial, user, info),
+                                Err(e) => eprintln!("[TECLADO] Correção ortográfica pendente em {} u{}: {}", serial, user, e),
+                            }
                         }
                         Some(Self::map_native_keyboard(&db, &device, &serial))
                     }
@@ -4231,6 +4233,190 @@ impl AdbManager {
             let quando = if resultado.is_none() { Instant::now().checked_sub(Duration::from_secs(600)).unwrap_or_else(Instant::now) } else { Instant::now() };
             m.insert(device_id, (quando, feito, false));
         });
+    }
+
+    /// Vigia da correção ortográfica (regra do dono de 19/11, item 71 de 26/11), chamado a cada
+    /// ciclo para todo aparelho online, também com campanha aberta:
+    /// 1. corretor do Android (`spell_checker_enabled`): conferido e desligado em todo ciclo, sem tela;
+    /// 2. teclado (Gboard ou Samsung): estado lido pelo `dumpsys` do próprio teclado, sem tela, a cada
+    ///    `SPELL_READ_EVERY`, só com a trava do aparelho livre;
+    /// 3. teclado ligado: ajuste pela tela só sem campanha, fora do WhatsApp, tela acesa e trava
+    ///    livre, no máximo uma vez a cada `SPELL_SCREEN_EVERY`. Sem condição, fica "pendente" na tela.
+    pub fn schedule_spell_guard(device_id: i32, health_key: String, serial: String, em_campanha: bool) {
+        use std::sync::LazyLock;
+        #[derive(Default)]
+        struct Guard { running: bool, android_at: Option<Instant>, read_at: Option<Instant>, screen_at: Option<Instant> }
+        static ESTADO: LazyLock<std::sync::Mutex<HashMap<i32, Guard>>> = LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+        let due = |at: Option<Instant>, every: Duration| at.map_or(true, |t| t.elapsed() >= every);
+        let (do_android, do_read, screen_allowed) = {
+            let mut m = ESTADO.lock().unwrap_or_else(|e| e.into_inner());
+            let g = m.entry(device_id).or_default();
+            if g.running { return; }
+            let do_android = due(g.android_at, Self::SPELL_ANDROID_EVERY);
+            let do_read = due(g.read_at, Self::SPELL_READ_EVERY);
+            if !do_android && !do_read { return; }
+            g.running = true;
+            if do_android { g.android_at = Some(Instant::now()); }
+            (do_android, do_read, due(g.screen_at, Self::SPELL_SCREEN_EVERY))
+        };
+        std::thread::spawn(move || {
+            if do_android {
+                if let Ok(out) = Self::execute_shell(&serial, Self::ANDROID_SPELL_FIX, 5) {
+                    if let Some(antes) = out.lines().find_map(|l| l.trim().strip_prefix("FIXED")) {
+                        println!("[TECLADO] Corretor do Android estava '{}' em {}; desligado.", antes.trim(), serial);
+                    }
+                }
+                // Ordem do dono (27/11): rotação automática sempre desligada, em todo usuário Android
+                // (o clone do WhatsApp tem a sua). Um toque na cortina de notificações a religa.
+                if let Ok(out) = Self::execute_shell(&serial, Self::ROTATION_FIX, 8) {
+                    for (user, antes) in parse_rotation_fixes(&out) {
+                        println!("[TELA] Rotação automática estava '{}' em {} u{}; desligada.", antes, serial, user);
+                    }
+                }
+            }
+            let mut lido = false;
+            let mut tentou_tela = false;
+            if do_read {
+                let lock = crate::dispatcher::device_operation_lock_for_id(device_id);
+                // Ocupado (envio, confirmação, instalação): lê no próximo ciclo.
+                if let Ok(_guard) = lock.try_lock_owned() {
+                    lido = true;
+                    let (kind, verdict) = Self::read_spell_state(&serial);
+                    let verdict = match verdict {
+                        SpellVerdict::NeedsScreen(info) => {
+                            match Self::spell_screen_blocker(&serial, em_campanha, screen_allowed) {
+                                Some(motivo) => SpellVerdict::NeedsScreen(format!("{}; {}", info, motivo)),
+                                None => {
+                                    tentou_tela = true;
+                                    let feito = Self::disable_keyboard_correction(&serial, kind);
+                                    let (_, depois) = Self::read_spell_state(&serial);
+                                    match (feito, depois) {
+                                        (_, SpellVerdict::Ok(info)) => SpellVerdict::Ok(info),
+                                        (Err(e), v) => SpellVerdict::NeedsScreen(format!("{}; ajuste pela tela falhou: {}", v.text(), e)),
+                                        (Ok(_), v) => SpellVerdict::NeedsScreen(format!("{}; ajuste pela tela não pegou", v.text())),
+                                    }
+                                }
+                            }
+                        }
+                        v => v,
+                    };
+                    match &verdict {
+                        SpellVerdict::Ok(_) => {}
+                        v => eprintln!("[TECLADO] Correção ortográfica em {}: {} ({})", serial, v.label(), v.text()),
+                    }
+                    Self::record_spell_state(&health_key, &verdict);
+                }
+            }
+            let mut m = ESTADO.lock().unwrap_or_else(|e| e.into_inner());
+            let g = m.entry(device_id).or_default();
+            g.running = false;
+            if lido { g.read_at = Some(Instant::now()); }
+            if tentou_tela { g.screen_at = Some(Instant::now()); }
+        });
+    }
+
+    /// Corretor do Android conferido em todo ciclo do vigia (30 s); a escrita só acontece se mudou.
+    const SPELL_ANDROID_EVERY: Duration = Duration::from_secs(25);
+    /// Leitura do teclado pelo `dumpsys` (cerca de 2 s no Gboard).
+    const SPELL_READ_EVERY: Duration = Duration::from_secs(30 * 60);
+    /// Ajuste pela tela do teclado: no máximo uma vez neste intervalo por aparelho.
+    const SPELL_SCREEN_EVERY: Duration = Duration::from_secs(6 * 3600);
+    /// Uma chamada só: lê e, se não estiver em 0, desliga e avisa o valor anterior.
+    const ANDROID_SPELL_FIX: &'static str = "v=$(settings get secure spell_checker_enabled); if [ \"$v\" != 0 ]; then settings put secure spell_checker_enabled 0; echo \"FIXED $v\"; fi";
+
+    /// Rotação automática e orientação fixa em retrato, por usuário Android; só escreve se mudou.
+    const ROTATION_FIX: &'static str = r#"for u in $(pm list users | grep -o 'UserInfo{[0-9]*' | grep -o '[0-9]*$'); do a=$(settings get --user $u system accelerometer_rotation); r=$(settings get --user $u system user_rotation); if [ "$a" != 0 ] || [ "$r" != 0 ]; then settings put --user $u system accelerometer_rotation 0; settings put --user $u system user_rotation 0; echo "ROT $u $a/$r"; fi; done"#;
+
+    /// Motivo para NÃO abrir a tela do teclado agora; `None` = pode abrir.
+    fn spell_screen_blocker(serial: &str, em_campanha: bool, screen_allowed: bool) -> Option<String> {
+        if em_campanha { return Some("aparelho em campanha".into()); }
+        if !screen_allowed { return Some("ajuste pela tela já tentado há pouco".into()); }
+        let foco = Self::wa_focus(serial);
+        if foco.trim().is_empty() { return Some("tela da frente desconhecida".into()); }
+        if foco.contains("com.whatsapp") { return Some("WhatsApp na frente".into()); }
+        let power = Self::execute_shell(serial, "dumpsys power | grep -m1 mWakefulness=", 5).unwrap_or_default();
+        if !power.contains("Awake") { return Some("tela apagada".into()); }
+        None
+    }
+
+    /// Lê, sem abrir tela, o teclado em uso e o estado da correção dele.
+    pub fn read_spell_state(serial: &str) -> (KeyboardKind, SpellVerdict) {
+        let ime = Self::execute_shell(serial, INPUT_METHOD_SETTING, 5).unwrap_or_default();
+        let ime = ime.trim().to_string();
+        let kind = keyboard_kind(&ime);
+        // O nome do teclado vai para o shell: só aceita componente Android simples.
+        let safe = !ime.is_empty() && ime.chars().all(|c| c.is_ascii_alphanumeric() || "._/".contains(c));
+        let dump = match kind {
+            KeyboardKind::Other => String::new(),
+            _ if !safe => String::new(),
+            KeyboardKind::Gboard => Self::execute_shell(serial, &format!("dumpsys activity service {} | grep -F -e PreferencesV1 -e 'RuntimeDefault]' -e 'pref_key_auto_correction:'", ime), 12).unwrap_or_default(),
+            KeyboardKind::Samsung => Self::execute_shell(serial, &format!("dumpsys activity service {} | grep -F -A14 'Smart Typing'", ime), 12).unwrap_or_default(),
+        };
+        (kind, spell_verdict(kind, &ime, &dump))
+    }
+
+    fn record_spell_state(health_key: &str, verdict: &SpellVerdict) {
+        let at = now_iso();
+        Self::with_health(health_key, |h| {
+            h.spell_state = Some(verdict.label().to_string());
+            h.spell_detail = Some(verdict.text().to_string());
+            h.spell_checked_at = Some(at);
+        });
+    }
+
+    /// Desliga a correção do teclado pela tela de configurações dele. A chamada segura a trava.
+    fn disable_keyboard_correction(serial: &str, kind: KeyboardKind) -> Result<String, String> {
+        match kind {
+            KeyboardKind::Gboard => Self::disable_spell_correction(serial),
+            KeyboardKind::Samsung => Self::disable_samsung_prediction(serial),
+            KeyboardKind::Other => Err("teclado sem ajuste automático".into()),
+        }
+    }
+
+    /// Teclado Samsung: desliga "Texto preditivo" e a substituição/correção automática pela tela
+    /// de configurações do próprio teclado. A chamada segura a trava do aparelho.
+    fn disable_samsung_prediction(serial: &str) -> Result<String, String> {
+        const ALVOS: [&str; 8] = [
+            "Texto preditivo", "Predictive text", "Substituição automática", "Correção automática",
+            "Auto replace", "Auto-replace", "Verificar ortografia automaticamente", "Verificação ortográfica automática",
+        ];
+        const MENUS: [&str; 3] = ["Digitação inteligente", "Smart typing", "Digitação"];
+        Self::execute_shell(serial, "am start -n com.sec.android.inputmethod/.SamsungKeypadSettings", 8)?;
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut desligados = Vec::new();
+        let mut achou = false;
+        let mut entrou_menu = false;
+        for _ in 0..6 {
+            let tela = Self::ui_dump_uiautomator(serial);
+            if !tela.contains("com.sec.android.inputmethod") { break; }
+            let presentes: Vec<_> = ALVOS.iter().filter_map(|t| settings_switch(&tela, t).map(|s| (*t, s))).collect();
+            if !presentes.is_empty() { achou = true; }
+            // Uma chave por vez, relendo a tela: desligar uma pode mexer na posição das outras.
+            if let Some((nome, (x, y, _))) = presentes.iter().find(|(_, (_, _, on))| *on) {
+                Self::soft_tap(serial, *x, *y)?;
+                desligados.push(*nome);
+                std::thread::sleep(Duration::from_millis(900));
+                continue;
+            }
+            if achou { break; }
+            if !entrou_menu {
+                if let Some((x, y)) = MENUS.iter().find_map(|t| settings_row(&tela, t)) {
+                    entrou_menu = true;
+                    Self::soft_tap(serial, x, y)?;
+                    std::thread::sleep(Duration::from_millis(1500));
+                    continue;
+                }
+            }
+            // Lista mais comprida que a tela: rola para baixo e procura de novo.
+            let _ = Self::execute_shell(serial, "input swipe 360 1000 360 400 400", 5);
+            std::thread::sleep(Duration::from_millis(700));
+        }
+        for _ in 0..if entrou_menu { 2 } else { 1 } {
+            let _ = Self::send_keyevent(serial, 4);
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        if !achou { return Err("chaves de correção do teclado Samsung não encontradas".into()); }
+        Ok(if desligados.is_empty() { "já estava desligada".into() } else { format!("desligado: {}", desligados.join(", ")) })
     }
 
     /// Regra do dono (19/11/2026): correção ortográfica desligada em todos os aparelhos.
@@ -4596,6 +4782,8 @@ impl AdbManager {
                         .device_has_open_campaign(dev.company_id, &dev.serial, dev.esfera_device_id.as_deref())
                         .unwrap_or(true);
                     let alvo = dev.current_adb_address.clone().filter(|a| !a.is_empty()).unwrap_or_else(|| dev.serial.clone());
+                    // Correção ortográfica: conferida sempre, sem tela; a tela só abre sem campanha.
+                    Self::schedule_spell_guard(dev.id, dev.serial.clone(), alvo.clone(), em_campanha);
                     let lock = crate::dispatcher::device_operation_lock_for_id(dev.id);
                     let ready = if let Ok(_guard) = lock.try_lock() {
                         matches!(Self::refresh_typing_capability(&db_conn, &dev, &alvo), Ok(None))
@@ -7606,6 +7794,10 @@ pub struct DeviceRuntimeHealth {
     pub screen_timeout_ms: Option<u64>,
     pub screen_checked_at: Option<String>,
     pub typing_pause_reason: Option<String>,
+    /// Correção ortográfica do teclado: "ok", "pendente" ou "desconhecido" (`None` = ainda não lida).
+    pub spell_state: Option<String>,
+    pub spell_detail: Option<String>,
+    pub spell_checked_at: Option<String>,
 }
 
 impl DeviceRuntimeHealth {
@@ -7625,6 +7817,9 @@ impl DeviceRuntimeHealth {
             screen_timeout_ms: None,
             screen_checked_at: None,
             typing_pause_reason: None,
+            spell_state: None,
+            spell_detail: None,
+            spell_checked_at: None,
         }
     }
 
@@ -8833,6 +9028,14 @@ fn gboard_settings_cmd(user: u32) -> String {
     format!("am start --user {} -f 0x10008000 -n com.google.android.inputmethod.latin/com.google.android.apps.inputmethod.latin.preference.SettingsActivity", user)
 }
 
+/// Linhas "ROT <usuário> <antes>" do `ROTATION_FIX`: usuário e valor anterior.
+fn parse_rotation_fixes(out: &str) -> Vec<(u32, String)> {
+    out.lines().filter_map(|l| {
+        let mut p = l.trim().strip_prefix("ROT ")?.split_whitespace();
+        Some((p.next()?.parse().ok()?, p.next().unwrap_or("").to_string()))
+    }).collect()
+}
+
 /// Ids de `pm list users` ("UserInfo{10:Clone:...} running").
 fn parse_android_users(out: &str) -> Vec<u32> {
     out.lines().filter_map(|l| {
@@ -8845,6 +9048,98 @@ fn settings_row(xml: &str, title: &str) -> Option<(i32, i32)> {
     xml.split("<node ").skip(1).find_map(|n| {
         (ui_attr(n, "text") == Some(title)).then(|| ui_bounds(n)).flatten().map(|(l, t, r, b)| ((l + r) / 2, (t + b) / 2))
     })
+}
+
+/// Teclado em uso no aparelho, pelo `default_input_method`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyboardKind { Gboard, Samsung, Other }
+
+pub fn keyboard_kind(ime: &str) -> KeyboardKind {
+    if ime.starts_with("com.google.android.inputmethod.latin/") { KeyboardKind::Gboard }
+    else if ime.starts_with("com.sec.android.inputmethod/") { KeyboardKind::Samsung }
+    else { KeyboardKind::Other }
+}
+
+/// Estado da correção do teclado: desligada, ligada (precisa da tela) ou sem leitura.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpellVerdict { Ok(String), NeedsScreen(String), Unknown(String) }
+
+impl SpellVerdict {
+    /// Rótulo que a tela do aparelho recebe.
+    pub fn label(&self) -> &'static str {
+        match self { SpellVerdict::Ok(_) => "ok", SpellVerdict::NeedsScreen(_) => "pendente", SpellVerdict::Unknown(_) => "desconhecido" }
+    }
+    pub fn text(&self) -> &str {
+        match self { SpellVerdict::Ok(t) | SpellVerdict::NeedsScreen(t) | SpellVerdict::Unknown(t) => t }
+    }
+}
+
+/// Gboard: valor efetivo de `pref_key_auto_correction` no bloco `[PreferencesV1]` do
+/// `dumpsys activity service` do próprio Gboard. Dentro de `[RuntimeDefault]` fica o padrão; depois
+/// dele, o que o usuário gravou (vale mais). `None` = sem leitura.
+pub fn parse_gboard_autocorrect(dump: &str) -> Option<bool> {
+    let (mut in_prefs, mut in_default) = (false, false);
+    let (mut padrao, mut usuario) = (None, None);
+    for line in dump.lines().map(str::trim) {
+        if line.starts_with("[PreferencesV1") { in_prefs = true; continue; }
+        if line.starts_with("[/PreferencesV1") { in_prefs = false; continue; }
+        if !in_prefs { continue; }
+        if line == "[RuntimeDefault]" { in_default = true; continue; }
+        if line == "[/RuntimeDefault]" { in_default = false; continue; }
+        let Some(valor) = line.strip_prefix("pref_key_auto_correction:") else { continue };
+        let ligado = match valor.trim().trim_matches('"') { "true" => true, "false" => false, _ => continue };
+        if in_default { padrao = Some(ligado) } else { usuario = Some(ligado) }
+    }
+    usuario.or(padrao)
+}
+
+/// Teclado Samsung: bloco "Smart Typing" do `dumpsys activity service` do teclado.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SamsungTyping { pub predictive: bool, pub auto_replace: bool, pub spell_check: bool }
+
+pub fn parse_samsung_smart_typing(dump: &str) -> Option<SamsungTyping> {
+    let mut predictive = None;
+    let (mut auto_replace, mut spell_check) = (false, false);
+    let mut lista: Option<&str> = None;
+    let mut dentro = false;
+    for line in dump.lines().map(str::trim) {
+        if line == "Smart Typing" { dentro = true; continue; }
+        if !dentro { continue; }
+        if line == "Customization" || line.starts_with("=====") { break; }
+        // Itens de lista ("[0] 0x70744252" = idioma com a opção ligada) pertencem à chave de cima.
+        if line.starts_with('[') {
+            match lista { Some("AutoReplace") => auto_replace = true, Some("AutoSpellCheck") => spell_check = true, _ => {} }
+            continue;
+        }
+        lista = None;
+        if let Some(v) = line.strip_prefix("PredictiveText :") { predictive = Some(v.trim() == "true"); continue; }
+        if line == "AutoReplace" || line == "AutoSpellCheck" { lista = Some(line); }
+    }
+    predictive.map(|predictive| SamsungTyping { predictive, auto_replace, spell_check })
+}
+
+/// Junta teclado e leitura num veredito. No Samsung, a substituição automática troca a palavra
+/// pela sugestão do texto preditivo: com o preditivo desligado ela não age (e a tela a deixa cinza).
+pub fn spell_verdict(kind: KeyboardKind, ime: &str, dump: &str) -> SpellVerdict {
+    match kind {
+        KeyboardKind::Gboard => match parse_gboard_autocorrect(dump) {
+            Some(false) => SpellVerdict::Ok("Gboard: correção automática desligada".into()),
+            Some(true) => SpellVerdict::NeedsScreen("Gboard: correção automática ligada".into()),
+            None => SpellVerdict::Unknown("Gboard: não deu para ler a correção automática".into()),
+        },
+        KeyboardKind::Samsung => match parse_samsung_smart_typing(dump) {
+            Some(s) if !s.predictive => SpellVerdict::Ok(format!(
+                "Samsung: texto preditivo desligado{}",
+                if s.auto_replace { " (substituição automática sem efeito)" } else { "" }
+            )),
+            Some(_) => SpellVerdict::NeedsScreen("Samsung: texto preditivo ligado".into()),
+            None => SpellVerdict::Unknown("Samsung: não deu para ler o texto preditivo".into()),
+        },
+        KeyboardKind::Other => SpellVerdict::Unknown(format!(
+            "teclado '{}' sem leitura automática",
+            if ime.trim().is_empty() { "desconhecido" } else { ime.trim() }
+        )),
+    }
 }
 
 /// Chave (switch) da linha de título `title`: centro e se está ligada. A chave é o nó marcável
@@ -8955,8 +9250,86 @@ mod foco_e_campanha_tests {
 }
 
 #[cfg(test)]
+mod corretor_sempre_desligado_tests {
+    use super::*;
+
+    // Saída do `grep -F` aplicado ao dumpsys do Gboard (Aparelho 192.168.1.65, 26/11).
+    const GBOARD_DESLIGADO: &str = "    [PreferencesV1 #b4aaf87]\n      [RuntimeDefault]\n        pref_key_auto_correction: \"true\"\n      [/RuntimeDefault]\n      pref_key_auto_correction: \"false\"\n    [/PreferencesV1 #b4aaf87] This dump took 3ms.\n";
+    // 192.168.1.62 (Android 16): o usuário nunca gravou a chave, vale o padrão ligado.
+    const GBOARD_PADRAO: &str = "    [PreferencesV1 #1]\n      [RuntimeDefault]\n        pref_key_auto_correction: \"true\"\n      [/RuntimeDefault]\n    [/PreferencesV1 #1] This dump took 3ms.\n";
+    // Samsung 192.168.1.13 (Android 8.0): preditivo desligado, substituição marcada no pt-BR.
+    const SAMSUNG: &str = "    Smart Typing\n     PredictiveText : false\n     KeyPredictionOn : true\n     LinkToContacts : false\n     AutoReplace\n        [0] 0x70744252\n     AutoSpellCheck\n        [0] 0x70744252\n     SpaceBarSwipe : true\n     AutoCapitalize : true\n     AutoSpacing\n        [0] 0x70744252\n     AutoPunctuate : true\n     KeyboardSwipe : settings_keyboard_swipe_none\n\n    Customization\n";
+
+    #[test]
+    fn gboard_vale_o_valor_do_usuario_e_sem_ele_o_padrao() {
+        assert_eq!(parse_gboard_autocorrect(GBOARD_DESLIGADO), Some(false));
+        assert_eq!(parse_gboard_autocorrect(GBOARD_PADRAO), Some(true));
+        assert_eq!(parse_gboard_autocorrect(""), None);
+        // Chave parecida (níveis, teclado físico) não conta, nem fora do bloco de preferências.
+        let parecidas = "pref_key_auto_correction: \"true\"\n[PreferencesV1 #1]\npref_key_auto_correction_levels: \"2\"\npref_key_pk_auto_correction: \"true\"\n[/PreferencesV1 #1]\n";
+        assert_eq!(parse_gboard_autocorrect(parecidas), None);
+    }
+
+    #[test]
+    fn samsung_le_preditivo_e_listas_de_idioma() {
+        let s = parse_samsung_smart_typing(SAMSUNG).unwrap();
+        assert_eq!(s, SamsungTyping { predictive: false, auto_replace: true, spell_check: true });
+        // 192.168.1.63: verificação desligada (lista vazia) e preditivo ligado.
+        let ligado = SAMSUNG.replace("PredictiveText : false", "PredictiveText : true").replace("     AutoSpellCheck\n        [0] 0x70744252\n", "     AutoSpellCheck\n");
+        let s = parse_samsung_smart_typing(&ligado).unwrap();
+        assert!(s.predictive && s.auto_replace && !s.spell_check);
+        assert_eq!(parse_samsung_smart_typing("nada"), None);
+    }
+
+    #[test]
+    fn veredito_por_teclado() {
+        let gb = "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME";
+        let sk = "com.sec.android.inputmethod/.SamsungKeypad";
+        assert_eq!(keyboard_kind(gb), KeyboardKind::Gboard);
+        assert_eq!(keyboard_kind(sk), KeyboardKind::Samsung);
+        assert_eq!(keyboard_kind(ESFERA_IME), KeyboardKind::Other);
+        assert_eq!(spell_verdict(KeyboardKind::Gboard, gb, GBOARD_DESLIGADO).label(), "ok");
+        assert_eq!(spell_verdict(KeyboardKind::Gboard, gb, GBOARD_PADRAO).label(), "pendente");
+        assert_eq!(spell_verdict(KeyboardKind::Gboard, gb, "").label(), "desconhecido");
+        assert_eq!(spell_verdict(KeyboardKind::Samsung, sk, SAMSUNG).label(), "ok");
+        assert_eq!(spell_verdict(KeyboardKind::Samsung, sk, &SAMSUNG.replace(": false", ": true")).label(), "pendente");
+        assert_eq!(spell_verdict(KeyboardKind::Other, ESFERA_IME, "").label(), "desconhecido");
+    }
+
+    #[test]
+    fn corretor_do_android_numa_chamada_so() {
+        let c = AdbManager::ANDROID_SPELL_FIX;
+        assert!(c.contains("settings get secure spell_checker_enabled") && c.contains("settings put secure spell_checker_enabled 0"));
+        assert!(c.contains("!= 0") && c.contains("FIXED"));
+    }
+
+    #[test]
+    fn ciclo_nao_desliga_mais_so_uma_vez_por_sessao() {
+        // O ciclo chama o vigia para todo aparelho online, com ou sem campanha.
+        const FONTE: &str = include_str!("adb_manager.rs");
+        let ciclo = &FONTE[FONTE.find("let em_campanha = db_conn").unwrap()..];
+        let ciclo = &ciclo[..ciclo.find("continue;").unwrap()];
+        let vigia = ciclo.find("schedule_spell_guard(").unwrap();
+        let se_livre = ciclo.find("if !em_campanha").unwrap();
+        assert!(vigia < se_livre, "o vigia do corretor tem de rodar antes do filtro de campanha");
+    }
+}
+
+#[cfg(test)]
 mod correcao_gboard_tests {
     const TELA: &str = r#"<hierarchy><node index="0" text="Correção automática" resource-id="android:id/title" checkable="false" checked="false" bounds="[20,308][251,344]" /><node index="1" text="" resource-id="x" checkable="true" checked="true" bounds="[395,311][460,371]" /><node index="2" text="Capitalização automática" resource-id="android:id/title" checkable="false" checked="false" bounds="[20,415][297,451]" /><node index="3" text="" checkable="true" checked="true" bounds="[395,431][460,491]" /><node index="4" text="Verificação ortográfica" checkable="false" checked="false" bounds="[20,747][271,783]" /><node index="5" text="" checkable="true" checked="false" bounds="[395,763][460,823]" /></hierarchy>"#;
+
+    #[test]
+    fn rotacao_automatica_desligada_em_todo_usuario() {
+        let c = super::AdbManager::ROTATION_FIX;
+        assert!(c.contains("pm list users") && c.contains("--user $u system accelerometer_rotation 0"));
+        assert!(c.contains("--user $u system user_rotation 0"));
+        assert_eq!(super::parse_rotation_fixes("ROT 0 1/0
+lixo
+ROT 10 1/1
+"), vec![(0, "1/0".to_string()), (10, "1/1".to_string())]);
+        assert!(super::parse_rotation_fixes("").is_empty());
+    }
 
     #[test]
     fn usuarios_android_e_comando_do_gboard_por_usuario() {
