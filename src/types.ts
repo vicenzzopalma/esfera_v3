@@ -470,6 +470,10 @@ export interface DeviceRuntimeHealth {
   screenAwakeConfirmed: boolean;
   screenTimeoutMs: number | null;
   screenCheckedAt: string | null;
+  /** Correção ortográfica do teclado: "ok", "pendente" ou "desconhecido"; null = ainda não lida. */
+  spellState: string | null;
+  spellDetail: string | null;
+  spellCheckedAt: string | null;
 }
 
 export interface ForceUpdateAllAgentsResult {
