@@ -178,4 +178,31 @@ class KeyboardGeometryTest {
         assertTrue(rightDrag.x <= kbBounds720.right - 12f)
         assertTrue(rightDrag.y >= kbBounds720.top + 8f && rightDrag.y <= kbBounds720.bottom - 8f)
     }
+
+    @Test
+    fun digito_no_gboard_escolhe_a_estrategia_pelo_teclado_aberto() {
+        val k = IntRect(0, 0, 60, 80)
+        val letras = ('a'..'z').associate { it.toString() to k }
+        val digitos = ('0'..'9').associate { it.toString() to k }
+        fun e(keys: Map<String, IntRect>, numRow: Boolean) = KeyboardGeometry.gboardDigitStrategy(keys, '5', numRow)
+        // Linha de números anunciada nos nós: toca o nó, camada de letras.
+        assertEquals(KeyboardGeometry.GboardDigitStrategy.NODE, e(letras + digitos, false))
+        // Gboard voltou para "prime" (letras sem dígitos): reabre a camada de símbolos.
+        assertEquals(KeyboardGeometry.GboardDigitStrategy.TOGGLE_SYMBOLS, e(letras + ("symbols" to k), false))
+        // Camada de símbolos aberta: toca o nó do dígito.
+        assertEquals(KeyboardGeometry.GboardDigitStrategy.NODE, e(digitos + ("alpha" to k), false))
+        // Sem nós de tecla: linha de números calibrada usa a geometria da camada de letras.
+        assertEquals(KeyboardGeometry.GboardDigitStrategy.NUMBER_ROW_GEOMETRY, e(emptyMap(), true))
+        assertEquals(KeyboardGeometry.GboardDigitStrategy.LEGACY, e(emptyMap(), false))
+    }
+
+    @Test
+    fun linha_de_numeros_poe_o_digito_na_primeira_fileira_sem_trocar_de_camada() {
+        val cal = KeyboardCalibration(kbBounds720, IntRect(0, 1060, 720, 1500), true, false, KeyboardFamily.GBOARD)
+        assertEquals(KeyboardLayer.ALPHA, KeyboardGeometry.requiredLayerFor('5', cal))
+        val cinco = KeyboardGeometry.computeCharKeyRect('5', KeyboardLayer.ALPHA, cal)!!
+        val t = KeyboardGeometry.computeCharKeyRect('t', KeyboardLayer.ALPHA, cal)!!
+        assertEquals(t.centerX, cinco.centerX)
+        assertTrue(cinco.centerY < t.centerY)
+    }
 }

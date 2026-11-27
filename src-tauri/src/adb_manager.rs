@@ -4209,6 +4209,12 @@ impl AdbManager {
                             Ok(info) => println!("[TECLADO] Correção ortográfica em {}: {}", serial, info),
                             Err(e) => eprintln!("[TECLADO] Correção ortográfica pendente em {}: {}", serial, e),
                         }
+                        // Item 78: com a linha de números os dígitos ficam na camada de letras e não
+                        // dependem de trocar de camada (o Gboard volta sozinho para as letras no meio do número).
+                        match Self::enable_gboard_number_row(&serial) {
+                            Ok(info) => println!("[TECLADO] Linha de números em {}: {}", serial, info),
+                            Err(e) => eprintln!("[TECLADO] Linha de números pendente em {}: {}", serial, e),
+                        }
                         Some(Self::map_native_keyboard(&db, &device, &serial))
                     }
                 }
@@ -4267,6 +4273,45 @@ impl AdbManager {
             return Err(format!("ainda ligado no Gboard: {}", ainda.join(", ")));
         }
         Ok(if desligados.is_empty() { "já estava desligada".into() } else { format!("desligado: {}", desligados.join(", ")) })
+    }
+
+    /// Item 78 (27/11/2026): liga a "Linha de números" do Gboard pela tela de configurações do
+    /// teclado, com o mesmo caminho e cuidado de `disable_spell_correction`. A chamada segura a trava.
+    pub fn enable_gboard_number_row(serial: &str) -> Result<String, String> {
+        let ime = Self::execute_shell(serial, INPUT_METHOD_SETTING, 5).unwrap_or_default();
+        if !ime.contains("com.google.android.inputmethod.latin") {
+            return Ok(format!("teclado '{}' sem ajuste automático", ime.trim()));
+        }
+        Self::execute_shell(serial, "am start -n com.google.android.inputmethod.latin/com.google.android.apps.inputmethod.latin.preference.SettingsActivity", 8)?;
+        std::thread::sleep(Duration::from_millis(1500));
+        let menu = Self::ui_dump_uiautomator(serial);
+        let Some((x, y)) = ["Preferências", "Preferences"].iter().find_map(|t| settings_row(&menu, t)) else {
+            let _ = Self::send_keyevent(serial, 4);
+            return Err("menu de preferências do Gboard não encontrado".into());
+        };
+        Self::soft_tap(serial, x, y)?;
+        std::thread::sleep(Duration::from_millis(1500));
+        const ALVOS: [&str; 2] = ["Linha de números", "Number row"];
+        let tela = Self::ui_dump_uiautomator(serial);
+        let achada = ALVOS.iter().find_map(|t| settings_switch(&tela, t));
+        let resultado = match achada {
+            None => Err("chave da linha de números não encontrada".to_string()),
+            Some((_, _, true)) => Ok("já estava ligada".to_string()),
+            Some((x, y, false)) => {
+                Self::soft_tap(serial, x, y)?;
+                std::thread::sleep(Duration::from_millis(900));
+                let fim = Self::ui_dump_uiautomator(serial);
+                if ALVOS.iter().any(|t| settings_switch(&fim, t).map_or(false, |(_, _, on)| on)) {
+                    Ok("ligada".to_string())
+                } else {
+                    Err("linha de números não confirmada".to_string())
+                }
+            }
+        };
+        let _ = Self::send_keyevent(serial, 4);
+        std::thread::sleep(Duration::from_millis(400));
+        let _ = Self::send_keyevent(serial, 4);
+        resultado
     }
 
     /// Primeira versão do agente com a tela de ajuste do teclado (MainActivity --ez map_keyboard).

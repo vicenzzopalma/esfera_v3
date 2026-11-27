@@ -270,18 +270,24 @@ class NativeKeyboardTyper(
             val graphemeStr = ch.toString()
 
             if (cal.family == KeyboardFamily.GBOARD && ch in '0'..'9') {
-                val layer = typeVerifiedGboardDigit(targetId, ch, expected.toString()) { touchCount++ }
-                if (layer == null) {
-                    invalidateCalibration(calKey)
-                    return "camada numerica ou digito nao confirmado na tecla $graphemeCount"
+                when (val tap = typeVerifiedGboardDigit(targetId, ch, expected.toString(), cal) { touchCount++ }) {
+                    is DigitTap.Typed -> {
+                        currentLayer = tap.layer
+                        expected.append(ch)
+                        consecutiveMisses = 0
+                        lastKeyEndedAt = SystemClock.uptimeMillis()
+                        start = end
+                        end = iterator.next()
+                        continue
+                    }
+                    DigitTap.Failed -> {
+                        // Dígito errado ou camada não confirmada: aborta sem enviar; o FAIL limpa o campo
+                        // e o item volta para a fila (Itens 73 e 78).
+                        invalidateCalibration(calKey)
+                        return "camada numerica ou digito nao confirmado na tecla $graphemeCount"
+                    }
+                    DigitTap.Legacy -> Unit // sem nós e sem linha de números: caminho geométrico antigo
                 }
-                currentLayer = layer
-                expected.append(ch)
-                consecutiveMisses = 0
-                lastKeyEndedAt = SystemClock.uptimeMillis()
-                start = end
-                end = iterator.next()
-                continue
             }
 
             if (ch == '\n') {
@@ -908,9 +914,11 @@ class NativeKeyboardTyper(
             var probe = before
             val digitsVerified = first.packageName?.toString() == service.packageName &&
                 ('0'..'9').all { digit ->
-                    val verified = typeVerifiedGboardDigit(targetId, digit, probe) { touches++ } != null
-                    if (verified) probe += digit
-                    verified
+                    when (typeVerifiedGboardDigit(targetId, digit, probe, cal) { touches++ }) {
+                        is DigitTap.Typed -> { probe += digit; true }
+                        DigitTap.Legacy -> true // nada a conferir sem nós nem linha de números
+                        DigitTap.Failed -> false
+                    }
                 }
             val restored = readFieldText(targetId)?.second == before ||
                 (insertPointFallback(targetId, before) && awaitFieldEquals(targetId, before))
@@ -928,38 +936,57 @@ class NativeKeyboardTyper(
         )
     }
 
+    private sealed interface DigitTap {
+        data class Typed(val layer: KeyboardLayer) : DigitTap
+        object Failed : DigitTap
+        object Legacy : DigitTap
+    }
+
     private fun typeVerifiedGboardDigit(
-        targetId: String?, digit: Char, before: String, onTouch: () -> Unit
-    ): KeyboardLayer? {
+        targetId: String?, digit: Char, before: String, cal: KeyboardCalibration, onTouch: () -> Unit
+    ): DigitTap {
         fun currentKeys(): Map<String, IntRect> {
             val (bounds, nodes) = service.findKeyboardWindowInfo() ?: return emptyMap()
             return KeyboardGeometry.extractLetterNodeMap(nodes, bounds)
         }
+        fun tapAndConfirm(key: IntRect, layer: KeyboardLayer): DigitTap {
+            if (readFieldText(targetId)?.second != before) return DigitTap.Failed
+            touchPointJittered(key)
+            onTouch()
+            return if (awaitFieldEquals(targetId, before + digit)) DigitTap.Typed(layer) else DigitTap.Failed
+        }
 
         var keys = currentKeys()
-        var layer = KeyboardGeometry.observedGboardDigitLayer(keys)
-        if (layer == null) {
-            // O retângulo geométrico da última fileira varia com o Gboard e a barra de navegação.
-            // Use a tecla anunciada pelo teclado aberto e releia a árvore depois do toque.
-            val toggle = (keys["symbols"] ?: keys["symbols_more"]) ?: return null
-            if (!KeyboardGeometry.isReliableNodeMap(keys) && !keys.containsKey("alpha")) return null
-            if (readFieldText(targetId)?.second != before) return null
-            if (!service.clickBlocking(toggle.centerX.toFloat(), toggle.centerY.toFloat(), 50L)) return null
-            lastTapAt = SystemClock.uptimeMillis()
-            onTouch()
-            val deadline = SystemClock.uptimeMillis() + CHANGE_TIMEOUT_MS
-            do {
-                Thread.sleep(CHANGE_POLL_MS)
-                keys = currentKeys()
-                layer = KeyboardGeometry.observedGboardDigitLayer(keys)
-            } while (layer != KeyboardLayer.SYMBOLS_1 && SystemClock.uptimeMillis() < deadline)
-            if (layer != KeyboardLayer.SYMBOLS_1) return null
+        // Conferida a cada dígito: o Gboard pode voltar sozinho para as letras ("prime") no meio do número.
+        when (KeyboardGeometry.gboardDigitStrategy(keys, digit, cal.hasNumberRow)) {
+            KeyboardGeometry.GboardDigitStrategy.NODE -> {
+                val layer = KeyboardGeometry.observedGboardDigitLayer(keys) ?: return DigitTap.Failed
+                return tapAndConfirm(keys.getValue(digit.toString()), layer)
+            }
+            KeyboardGeometry.GboardDigitStrategy.NUMBER_ROW_GEOMETRY -> {
+                val rect = KeyboardGeometry.computeCharKeyRect(digit, KeyboardLayer.ALPHA, cal) ?: return DigitTap.Failed
+                return tapAndConfirm(rect, KeyboardLayer.ALPHA)
+            }
+            KeyboardGeometry.GboardDigitStrategy.LEGACY -> return DigitTap.Legacy
+            KeyboardGeometry.GboardDigitStrategy.TOGGLE_SYMBOLS -> Unit
         }
-        val key = keys[digit.toString()] ?: return null
-        if (readFieldText(targetId)?.second != before) return null
-        touchPointJittered(key)
+        // O retângulo geométrico da última fileira varia com o Gboard e a barra de navegação.
+        // Use a tecla anunciada pelo teclado aberto e releia a árvore depois do toque.
+        val toggle = (keys["symbols"] ?: keys["symbols_more"]) ?: return DigitTap.Failed
+        if (readFieldText(targetId)?.second != before) return DigitTap.Failed
+        if (!service.clickBlocking(toggle.centerX.toFloat(), toggle.centerY.toFloat(), 50L)) return DigitTap.Failed
+        lastTapAt = SystemClock.uptimeMillis()
         onTouch()
-        return layer.takeIf { awaitFieldEquals(targetId, before + digit) }
+        var layer: KeyboardLayer?
+        val deadline = SystemClock.uptimeMillis() + CHANGE_TIMEOUT_MS
+        do {
+            Thread.sleep(CHANGE_POLL_MS)
+            keys = currentKeys()
+            layer = KeyboardGeometry.observedGboardDigitLayer(keys)
+        } while (layer != KeyboardLayer.SYMBOLS_1 && SystemClock.uptimeMillis() < deadline)
+        if (layer != KeyboardLayer.SYMBOLS_1) return DigitTap.Failed
+        val key = keys[digit.toString()] ?: return DigitTap.Failed
+        return tapAndConfirm(key, KeyboardLayer.SYMBOLS_1)
     }
 
     private fun typeStandardChar(

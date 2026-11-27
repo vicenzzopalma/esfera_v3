@@ -268,6 +268,19 @@ object KeyboardGeometry {
         } else null
     }
 
+    /** Como digitar um dígito no Gboard a partir do que o teclado aberto mostra agora (Item 78). */
+    enum class GboardDigitStrategy { NODE, NUMBER_ROW_GEOMETRY, TOGGLE_SYMBOLS, LEGACY }
+
+    fun gboardDigitStrategy(keys: Map<String, IntRect>, digit: Char, hasNumberRow: Boolean): GboardDigitStrategy {
+        if (observedGboardDigitLayer(keys) != null && keys.containsKey(digit.toString())) return GboardDigitStrategy.NODE
+        val announced = isReliableNodeMap(keys) || keys.containsKey("alpha")
+        if (announced && (keys.containsKey("symbols") || keys.containsKey("symbols_more"))) return GboardDigitStrategy.TOGGLE_SYMBOLS
+        // Sem nós de tecla: com a linha de números os dígitos ficam na camada de letras e não
+        // dependem de trocar de camada (o Gboard volta sozinho para "prime" no meio do número).
+        if (hasNumberRow) return GboardDigitStrategy.NUMBER_ROW_GEOMETRY
+        return GboardDigitStrategy.LEGACY
+    }
+
     private fun normalizeKeyLabel(raw: String): String? {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return null
