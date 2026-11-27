@@ -2784,7 +2784,7 @@ impl Dispatcher {
                 let _ = db.set_chip_restriction(chip_id, "banido", "9999-12-31 23:59:59");
             }
             let _ = db.finish_confirmation(company, &key, sent, &error);
-            drop(_guard);
+            // A trava do aparelho foi para o spawn_blocking e solta no fim dele, antes da pausa.
             // Intervalo humano entre confirmações, sem bloquear outras campanhas.
             let pause = { use rand::Rng; rand::thread_rng().gen_range(30..=90) };
             sleep(Duration::from_secs(pause)).await;
