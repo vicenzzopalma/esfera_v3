@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex};
 use tauri::State;
 use tokio::sync::Mutex as TokioMutex;
 
+#[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Database>,
     pub sessions: Arc<Mutex<SessionManager>>,
@@ -1826,6 +1827,32 @@ pub fn update_campaign(state: State<'_, AppState>, token: String, campaign: Camp
     db.update_campaign(&campaign)
 }
 
+/// Núcleo de editar campanha pela API de controle, com a validação que a tela faz antes de salvar:
+/// mensagem e intervalo conferidos quando mudam (`check_message`); só aparelhos, como o "Salvar
+/// aparelhos" da tela, não confere a mensagem. Aparelho tem que ser da empresa da campanha.
+pub(crate) fn update_campaign_core(state: &AppState, campaign: &Campaign, check_message: bool) -> Result<(), String> {
+    let db = &state.db;
+    let company_id = db.get_campaign_company_id(campaign.id).ok_or_else(|| "Campanha não encontrada.".to_string())?;
+    if company_id != campaign.company_id { return Err("Campanha não encontrada nesta empresa.".to_string()); }
+    if check_message {
+        if campaign.message.trim().is_empty() { return Err("Informe o corpo da mensagem.".to_string()); }
+        let (hourly, daily) = db.network_limits().map_err(|_| "Não foi possível conferir o teto da rede. Tente de novo.".to_string())?;
+        let sheet_columns = db.campaign_sheet_columns(campaign.id).map_err(|_| "Não foi possível conferir as colunas da planilha. Tente de novo.".to_string())?;
+        if let Some(problem) = campaign_message_error_with_columns(campaign, hourly, daily, &sheet_columns) { return Err(problem); }
+        if campaign.delay_min < MIN_CAMPAIGN_DELAY_SECS {
+            return Err(format!("O intervalo mínimo entre envios é de {} segundos: abaixo disso o chip bate o limite por hora em minutos.", MIN_CAMPAIGN_DELAY_SECS));
+        }
+        if campaign.delay_max < campaign.delay_min {
+            return Err("Intervalo de envio inválido: o máximo deve ser maior ou igual ao mínimo.".to_string());
+        }
+    }
+    let devices = db.get_devices(company_id);
+    if let Some(unknown) = campaign.device_ids.iter().find(|id| !devices.iter().any(|d| d.esfera_device_id.as_deref() == Some(id.as_str()) || d.serial == **id)) {
+        return Err(format!("Aparelho '{}' não é desta empresa.", unknown));
+    }
+    db.update_campaign(campaign)
+}
+
 #[tauri::command]
 pub fn soft_delete_campaign(state: State<'_, AppState>, token: String, campaign_id: i32) -> Result<(), String> {
     let session = validate_session(&state.sessions, &token)?;
@@ -1836,6 +1863,14 @@ pub fn soft_delete_campaign(state: State<'_, AppState>, token: String, campaign_
     if session.role == "colaborador" {
         return Err("Acesso Negado: Colaborador não pode excluir campanhas.".to_string());
     }
+    soft_delete_campaign_core(&state, campaign_id)
+}
+
+/// Núcleo de excluir (IPC e API de controle): só campanha fora de execução; limpa os contatos temporários.
+pub(crate) fn soft_delete_campaign_core(state: &AppState, campaign_id: i32) -> Result<(), String> {
+    let db = &state.db;
+    let company_id = db.get_campaign_company_id(campaign_id)
+        .ok_or_else(|| "Campanha não encontrada.".to_string())?;
     let devices = db.get_campaigns(company_id).into_iter().find(|c| c.id == campaign_id).map(|c| c.device_ids);
     db.soft_delete_campaign(campaign_id)?;
     // Campanha pausada excluída: apaga também os contatos temporários dos aparelhos dela.
@@ -1962,6 +1997,11 @@ pub fn clear_logs(state: State<'_, AppState>, token: String, company_id: i32) ->
 #[tauri::command]
 pub async fn capture_device_screen(state: State<'_, AppState>, token: String, serial: String) -> Result<String, String> {
     authorize_device_serial(&state, &token, &serial)?;
+    capture_device_screen_core(&state, serial).await
+}
+
+/// Núcleo da captura de tela (IPC e API de controle): túnel para remoto, ADB local para os demais.
+pub(crate) async fn capture_device_screen_core(state: &AppState, serial: String) -> Result<String, String> {
     // Device remoto (via_tunnel): roteia a captura pelo túnel VPS, que empurra até
     // o agente Kotlin executar o screencap localmente. Sem isso, o capture tentava
     // ADB local (inexistente para remoto) e falhava com "não foi possível capturar".
@@ -4055,7 +4095,13 @@ pub fn pause_campaign(state: State<'_, AppState>, token: String, campaign_id: i3
     let company_id = db.get_campaign_company_id(campaign_id)
         .ok_or_else(|| "Campanha não encontrada.".to_string())?;
     check_company_access(&session, company_id)?;
-    db.set_campaign_status(campaign_id, "paused")
+    pause_campaign_core(&state, campaign_id)
+}
+
+/// Núcleo de pausar (IPC e API de controle).
+pub(crate) fn pause_campaign_core(state: &AppState, campaign_id: i32) -> Result<(), String> {
+    state.db.get_campaign_company_id(campaign_id).ok_or_else(|| "Campanha não encontrada.".to_string())?;
+    state.db.set_campaign_status(campaign_id, "paused")
 }
 
 #[tauri::command]
@@ -4064,6 +4110,13 @@ pub fn stop_campaign(state: State<'_, AppState>, token: String, campaign_id: i32
     let company_id = state.db.get_campaign_company_id(campaign_id)
         .ok_or_else(|| "Campanha não encontrada.".to_string())?;
     check_company_access(&session, company_id)?;
+    stop_campaign_core(&state, campaign_id)
+}
+
+/// Núcleo de parar (IPC e API de controle): para e apaga os contatos temporários dos aparelhos.
+pub(crate) fn stop_campaign_core(state: &AppState, campaign_id: i32) -> Result<(), String> {
+    let company_id = state.db.get_campaign_company_id(campaign_id)
+        .ok_or_else(|| "Campanha não encontrada.".to_string())?;
     state.db.set_campaign_status(campaign_id, "stopped")?;
     // Parou: apaga os contatos temporários salvos nos aparelhos desta campanha.
     if let Some(c) = state.db.get_campaigns(company_id).into_iter().find(|c| c.id == campaign_id) {
@@ -4078,6 +4131,13 @@ pub fn retry_failed_campaign_contacts(state: State<'_, AppState>, token: String,
     let company_id = state.db.get_campaign_company_id(campaign_id)
         .ok_or_else(|| "Campanha não encontrada.".to_string())?;
     check_company_access(&session, company_id)?;
+    retry_failed_campaign_contacts_core(&state, campaign_id)
+}
+
+/// Núcleo de reprocessar falhas (IPC e API de controle): só com a campanha fora de execução.
+pub(crate) fn retry_failed_campaign_contacts_core(state: &AppState, campaign_id: i32) -> Result<usize, String> {
+    let company_id = state.db.get_campaign_company_id(campaign_id)
+        .ok_or_else(|| "Campanha não encontrada.".to_string())?;
     if state.db.get_campaigns(company_id).iter().any(|c| c.id == campaign_id && c.status == "running") {
         return Err("Pause a campanha antes de reprocessar falhas.".to_string());
     }
@@ -4443,10 +4503,17 @@ fn campaign_message_error_with_columns(campaign: &crate::db::Campaign, hourly: i
 #[tauri::command]
 pub fn start_campaign(state: State<'_, AppState>, token: String, campaign_id: i32) -> Result<(), String> {
     let session = validate_session(&state.sessions, &token)?;
+    let company_id = state.db.get_campaign_company_id(campaign_id)
+        .ok_or_else(|| "Campanha não encontrada.".to_string())?;
+    check_company_access(&session, company_id)?;
+    start_campaign_core(&state, campaign_id)
+}
+
+/// Núcleo de iniciar/retomar, comum à tela (IPC) e à API de controle: as mesmas travas.
+pub(crate) fn start_campaign_core(state: &AppState, campaign_id: i32) -> Result<(), String> {
     let db = &state.db;
     let company_id = db.get_campaign_company_id(campaign_id)
         .ok_or_else(|| "Campanha não encontrada.".to_string())?;
-    check_company_access(&session, company_id)?;
     let campaign = db.get_campaigns(company_id).into_iter()
         .find(|c| c.id == campaign_id)
         .ok_or_else(|| "Campanha não encontrada nesta empresa.".to_string())?;
@@ -6075,6 +6142,12 @@ pub async fn apply_device_network_route(state: State<'_, AppState>, token: Strin
 #[tauri::command]
 pub fn pause_device_network(state: State<'_, AppState>, token: String, device_id: i32, reason: Option<String>) -> Result<(), String> {
     let device = authorize_device_access(&state, &token, device_id)?;
+    pause_device_network_core(&state, &device, reason)
+}
+
+/// Núcleo de pausar o aparelho (IPC e API de controle): o motor não envia por ele até retomar.
+pub(crate) fn pause_device_network_core(state: &AppState, device: &crate::db::Device, reason: Option<String>) -> Result<(), String> {
+    let device_id = device.id;
     let reason = reason.filter(|r| !r.trim().is_empty()).unwrap_or_else(|| "Pausado manualmente pelo operador.".to_string());
     state.db.set_network_profile_status(device_id, "pausado_manual", &reason)?;
     state.db.queue_add_log(device.company_id, "network", "rede", &format!("Rede do aparelho {} pausada: {}", device_id, reason));
@@ -6084,8 +6157,13 @@ pub fn pause_device_network(state: State<'_, AppState>, token: String, device_id
 #[tauri::command]
 pub fn resume_device_network(state: State<'_, AppState>, token: String, device_id: i32) -> Result<(), String> {
     let device = authorize_device_access(&state, &token, device_id)?;
-    state.db.set_network_profile_status(device_id, "ativo", "")?;
-    state.db.queue_add_log(device.company_id, "network", "rede", &format!("Rede do aparelho {} retomada.", device_id));
+    resume_device_network_core(&state, &device)
+}
+
+/// Núcleo de retomar o aparelho (IPC e API de controle).
+pub(crate) fn resume_device_network_core(state: &AppState, device: &crate::db::Device) -> Result<(), String> {
+    state.db.set_network_profile_status(device.id, "ativo", "")?;
+    state.db.queue_add_log(device.company_id, "network", "rede", &format!("Rede do aparelho {} retomada.", device.id));
     Ok(())
 }
 
@@ -6926,11 +7004,16 @@ pub fn save_live_cadence_config(state: State<'_, AppState>, token: String, confi
     if let Some(company) = session.company_id.filter(|c| *c > 0) {
         if session.role != "master" { config.company_id = company; }
     }
-    crate::live_cadence::validate_config(&config)?;
-    state.db.save_live_cadence_config(&config, &session.username)?;
+    save_live_cadence_config_core(&state, &config, &session.username)
+}
+
+/// Núcleo de salvar a configuração da Régua (IPC e API de controle): mesma validação e registro.
+pub(crate) fn save_live_cadence_config_core(state: &AppState, config: &crate::db::LiveCadenceConfig, username: &str) -> Result<crate::db::LiveCadenceConfig, String> {
+    crate::live_cadence::validate_config(config)?;
+    state.db.save_live_cadence_config(config, username)?;
     state.db.live_cadence_log("info", "configuracao", &format!(
         "ao vivo={} simulacao={} modo30d={} celulares={} por {}",
-        config.enabled, config.dry_run, config.mode_30d, config.device_ids.len(), session.username));
+        config.enabled, config.dry_run, config.mode_30d, config.device_ids.len(), username));
     Ok(state.db.live_cadence_config())
 }
 
