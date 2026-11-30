@@ -301,6 +301,13 @@ pub type ReplyRow = (String, i64, String, String, String);
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_conversation(contact_id: i64, campaign_id: i32, phone: &str, nome: &str, sent_ts: i64, mensagem: &str,
                              origem: &str, respostas: &[ReplyRow]) -> Vec<WaMessageRow> {
+    dispatch_conversation_com_audio(contact_id, campaign_id, phone, nome, sent_ts, mensagem, origem, respostas, &HashMap::new())
+}
+
+/// Como `dispatch_conversation`; nota de voz já transcrita sai "Áudio (m:ss): <transcrição>".
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_conversation_com_audio(contact_id: i64, campaign_id: i32, phone: &str, nome: &str, sent_ts: i64, mensagem: &str,
+                                       origem: &str, respostas: &[ReplyRow], transcricoes: &HashMap<String, String>) -> Vec<WaMessageRow> {
     let key = Database::opt_out_key(phone);
     let mut out = vec![WaMessageRow {
         msg_id: format!("disparo:{}", contact_id), ts: sent_ts, phone_key: key.clone(), phone: phone.to_string(), from_me: true,
@@ -314,12 +321,166 @@ pub fn dispatch_conversation(contact_id: i64, campaign_id: i32, phone: &str, nom
     for (id, ts, _, texto, tipo) in respostas {
         let texto = if texto.trim().is_empty() && tipo == "media" { "[mídia]".to_string() } else { texto.clone() };
         if texto.trim().is_empty() { continue; }
+        let texto = match (voice_note_duration(&texto), transcricoes.get(id)) {
+            (Some(d), Some(t)) if !t.trim().is_empty() => audio_line(&d, t),
+            _ => texto,
+        };
         out.push(WaMessageRow {
             msg_id: id.clone(), ts: *ts, phone_key: key.clone(), phone: phone.to_string(), from_me: false,
             push_name: nome.trim().to_string(), text: texto, campaign_id, owner: origem.to_string(),
         });
     }
     out
+}
+
+// ------------------------------------------------------------------
+// Áudio no histórico (dono, 30/11): "todo áudio deve acompanhar o histórico original"
+// ------------------------------------------------------------------
+//
+// O aparelho só captura o rótulo da nota de voz ("🎤 Mensagem de voz (0:49)"). No interno ela sai
+// "Áudio (0:49): <transcrição>", com o mesmo transcritor da Marcela (serviço midia: Groq
+// whisper-large-v3, depois whisper-large-v3-turbo). Conversa com nota de voz ainda sem transcrição
+// ESPERA: o histórico não nasce nem é gravado até todas estarem transcritas.
+
+/// Duração ("0:49") se o texto capturado é o rótulo de uma nota de voz.
+pub fn voice_note_duration(texto: &str) -> Option<String> {
+    let t = texto.to_lowercase();
+    let i = t.find("mensagem de voz")?;
+    let resto = &t[i..];
+    let abre = resto.find('(')?;
+    let fecha = resto[abre..].find(')')? + abre;
+    let dur = resto[abre + 1..fecha].trim();
+    let ok = dur.split(':').count() >= 2 && dur.split(':').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    ok.then(|| dur.to_string())
+}
+
+/// Linha da nota de voz no interno.
+pub fn audio_line(duracao: &str, transcricao: &str) -> String {
+    format!("Áudio ({}): {}", duracao, transcricao.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// Notas de voz deste contato (mesmas regras da conversa) ainda sem transcrição: (EventId, unix, duração).
+pub fn audios_sem_transcricao(phone: &str, sent_ts: i64, respostas: &[ReplyRow],
+                              transcricoes: &HashMap<String, String>) -> Vec<(String, i64, String)> {
+    let key = Database::opt_out_key(phone);
+    let mut vistos = std::collections::HashSet::new();
+    respostas.iter()
+        .filter(|(id, ts, fone, _, _)| Database::opt_out_key(fone) == key && *ts >= sent_ts - 60 && vistos.insert(id.clone()))
+        .filter_map(|(id, ts, _, texto, _)| voice_note_duration(texto)
+            .filter(|_| transcricoes.get(id).map(|t| t.trim().is_empty()).unwrap_or(true))
+            .map(|d| (id.clone(), *ts, d)))
+        .collect()
+}
+
+/// O interno ainda tem nota de voz sem transcrição? (trava na hora de gravar)
+pub fn interno_tem_audio_sem_transcricao(interno: &str) -> bool {
+    interno.lines().any(|l| voice_note_duration(l).is_some())
+}
+
+/// Arquivo da nota de voz recebida (lição do item 104: nunca o áudio de outro contato). `proprias` =
+/// horários das notas de voz DESTE contato agrupadas perto da que se quer (nenhuma de outro contato no
+/// meio, conferido antes); os arquivos recebidos nesse intervalo têm de ser exatamente tantos quantas
+/// as notas, e casam pela ordem. `arquivos` = (mtime unix, caminho).
+pub fn pick_voice_file(arquivos: &[(i64, String)], proprias: &[i64], este_ts: i64) -> Result<String, String> {
+    const FOLGA: i64 = 120;
+    let mut proprias: Vec<i64> = proprias.to_vec();
+    proprias.sort();
+    let idx = proprias.iter().position(|t| *t == este_ts).ok_or("nota de voz fora do grupo")?;
+    let (ini, fim) = (proprias[0] - FOLGA, proprias[proprias.len() - 1] + FOLGA);
+    let mut perto: Vec<&(i64, String)> = arquivos.iter()
+        .filter(|(m, p)| *m >= ini && *m <= fim && p.ends_with(".opus") && !p.contains("/Sent/"))
+        .collect();
+    perto.sort();
+    if perto.len() != proprias.len() {
+        return Err(format!("{} arquivo(s) para {} nota(s) de voz no horário: não dá para provar qual é qual", perto.len(), proprias.len()));
+    }
+    Ok(perto[idx].1.clone())
+}
+
+/// Pastas das notas de voz no aparelho, por WhatsApp (pacote) e usuário Android (clone = 10). O WhatsApp
+/// com várias contas guarda em ".../accounts/<conta>/Media/..." (aparelho 12, Android 14); "*" = qualquer conta.
+pub fn voice_note_dirs(package: &str, user: i64) -> Vec<String> {
+    let base = format!("/storage/emulated/{}", user.max(0));
+    let (app, pasta, notas) = if package == "com.whatsapp.w4b" {
+        ("com.whatsapp.w4b", "WhatsApp Business", "WhatsApp Business Voice Notes")
+    } else {
+        ("com.whatsapp", "WhatsApp", "WhatsApp Voice Notes")
+    };
+    vec![format!("{}/Android/media/{}/{}/Media/{}", base, app, pasta, notas),
+         format!("{}/Android/media/{}/{}/accounts/*/Media/{}", base, app, pasta, notas),
+         format!("{}/{}/Media/{}", base, pasta, notas)]
+}
+
+/// Pasta entre aspas para o shell, deixando o "*" de fora das aspas (para o shell expandir).
+pub fn shell_dir(dir: &str) -> String {
+    format!("'{}'", dir.replace('\'', "").replace('*', "'*'"))
+}
+
+/// Corpo multipart/form-data da transcrição (o reqwest daqui não tem o recurso multipart).
+pub fn whisper_multipart(boundary: &str, modelo: &str, nome: &str, audio: &[u8]) -> Vec<u8> {
+    let mut b = Vec::new();
+    for (campo, valor) in [("model", modelo), ("language", "pt"), ("response_format", "json"), ("temperature", "0")] {
+        b.extend_from_slice(format!("--{}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{}\r\n", boundary, campo, valor).as_bytes());
+    }
+    b.extend_from_slice(format!("--{}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{}\"\r\nContent-Type: audio/ogg\r\n\r\n",
+        boundary, nome).as_bytes());
+    b.extend_from_slice(audio);
+    b.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
+    b
+}
+
+/// Transcreve uma nota de voz recebida num aparelho do disparo (só leitura no aparelho: lista e lê o
+/// arquivo pelo shell). Mesmo transcritor da Marcela: Groq whisper-large-v3, depois -turbo.
+fn transcribe_device_voice(db: &Database, device_id: i64, package: &str, user: i64, phone_key: &str, recebido_ts: i64) -> Result<String, String> {
+    const JANELA: i64 = 600;
+    // Nota de voz de OUTRO contato no mesmo WhatsApp perto do horário: não dá para provar o arquivo.
+    let vizinhas = db.voice_replies_near(device_id, package, user, recebido_ts, JANELA);
+    if vizinhas.iter().any(|(k, _)| k != phone_key) {
+        return Err("nota de voz de outro contato no mesmo WhatsApp perto do horário: transcrever pelo VERITAS ou à mão".into());
+    }
+    let proprias: Vec<i64> = vizinhas.iter().map(|(_, t)| *t).collect();
+    let serial = db.device_serial(device_id).ok_or("aparelho sem endereço ADB")?;
+    let dia = |d: i64| chrono::DateTime::from_timestamp(recebido_ts + d * 86_400, 0).unwrap_or_default()
+        .with_timezone(&chrono::Local).format("%Y%m%d").to_string();
+    let mut padroes = Vec::new();
+    for dir in voice_note_dirs(package, user) {
+        for d in [-1, 0, 1] {
+            padroes.push(format!("{}/PTT-{}-*.opus {}/*/PTT-{}-*.opus", shell_dir(&dir), dia(d), shell_dir(&dir), dia(d)));
+        }
+    }
+    let lista = crate::adb_manager::AdbManager::execute_shell(&serial,
+        &format!("for f in {}; do [ -f \"$f\" ] && stat -c '%Y|%n' \"$f\"; done 2>/dev/null", padroes.join(" ")), 20)?;
+    let arquivos: Vec<(i64, String)> = lista.lines()
+        .filter_map(|l| { let (m, p) = l.trim().split_once('|')?; Some((m.parse().ok()?, p.to_string())) }).collect();
+    let arquivo = pick_voice_file(&arquivos, &proprias, recebido_ts)?;
+    let b64 = crate::adb_manager::AdbManager::execute_shell(&serial, &format!("base64 '{}' 2>/dev/null || toybox base64 '{}'", arquivo, arquivo), 60)?;
+    use base64::Engine;
+    let audio = base64::engine::general_purpose::STANDARD.decode(b64.split_whitespace().collect::<String>())
+        .map_err(|_| "arquivo de áudio ilegível".to_string())?;
+    if audio.len() < 200 { return Err("arquivo de áudio vazio".into()); }
+    let (chave, _, _) = db.get_ai_provider_key(1, "groq").filter(|(k, _, _)| !k.trim().is_empty()).ok_or("sem chave do Groq para transcrever")?;
+    let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(120)).build().map_err(|e| e.to_string())?;
+    let mut erros = Vec::new();
+    for modelo in ["whisper-large-v3", "whisper-large-v3-turbo"] {
+        let boundary = format!("esfera{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0));
+        let corpo = whisper_multipart(&boundary, modelo, "nota.ogg", &audio);
+        let resp = client.post("https://api.groq.com/openai/v1/audio/transcriptions")
+            .bearer_auth(chave.trim())
+            .header("Content-Type", format!("multipart/form-data; boundary={}", boundary))
+            .body(corpo).send();
+        match resp {
+            Ok(r) if r.status().is_success() => {
+                let texto = r.json::<Value>().ok().and_then(|v| v.get("text").and_then(Value::as_str).map(|s| s.trim().to_string())).unwrap_or_default();
+                if !texto.is_empty() {
+                    return Ok(texto);
+                }
+                erros.push(format!("{}: vazio", modelo));
+            }
+            Ok(r) => erros.push(format!("{}: HTTP {}", modelo, r.status())),
+            Err(e) => erros.push(format!("{}: {}", modelo, e)),
+        }
+    }
+    Err(format!("transcrição falhou ({})", erros.join(" | ")))
 }
 
 /// Externo neutro (telefone de mais de um devedor): só o envio, sem nada do que foi conversado.
@@ -655,6 +816,9 @@ fn write_dispatch_history(db: &Database, h: &KonfiansaHistoryRow) -> (String, St
         return bloquear(format!("Telefone {} não é de devedor (vazio ou número nosso).", fmt_phone(&h.phone)));
     }
     let interno = sem_emoji(&h.texto);
+    if interno_tem_audio_sem_transcricao(&interno) {
+        return ("erro".into(), h.processos.clone(), "Nota de voz sem transcrição: o histórico espera a transcrição.".into());
+    }
     if interno.trim().is_empty() || interno.chars().count() > INTERNO_MAX_CHARS {
         return bloquear("Interno vazio ou grande demais.".into());
     }
@@ -714,10 +878,28 @@ async fn enqueue_dispatch_histories(db: &Arc<Database>, now: i64) -> Result<usiz
     for e in dispatches_to_record(&envios, &ja_tem, &abertas, &nossos) {
         let key = Database::opt_out_key(&e.phone);
         let respostas = if e.device_id > 0 { db.device_replies(e.device_id, &e.package, e.user, &key, e.sent_ts - 60)? } else { Vec::new() };
-        let conversa = dispatch_conversation(e.contact_id, e.campaign_id, &e.phone, &e.name, e.sent_ts, &e.message, &e.origem, &respostas);
-        let last = conversa.iter().map(|m| m.ts).max().unwrap_or(e.sent_ts);
+        let ids: Vec<String> = respostas.iter().map(|r| r.0.clone()).collect();
+        let mut transcricoes = db.audio_transcripts(&ids)?;
+        let last = std::iter::once(e.sent_ts).chain(respostas.iter().filter(|r| Database::opt_out_key(&r.2) == key).map(|r| r.1)).max().unwrap_or(e.sent_ts);
         let opted = db.opted_out_since(&key, e.sent_ts - 300);
         let Some(motivo) = closing_reason(now, last, opted) else { continue };
+        // Dono (30/11): todo áudio acompanha o histórico original; sem transcrição, o histórico espera.
+        let faltam = audios_sem_transcricao(&e.phone, e.sent_ts, &respostas, &transcricoes);
+        for (evento, ts, _) in faltam.iter().take(3) {
+            let (db2, pkg, ev, chave) = (db.clone(), e.package.clone(), evento.clone(), key.clone());
+            let (dev, user, ts) = (e.device_id, e.user, *ts);
+            let r = tokio::task::spawn_blocking(move || {
+                let texto = transcribe_device_voice(&db2, dev, &pkg, user, &chave, ts)?;
+                db2.save_audio_transcript(&ev, &texto, "adb+groq:whisper-large-v3")?;
+                Ok::<_, String>(texto)
+            }).await.unwrap_or_else(|e| Err(e.to_string()));
+            match r {
+                Ok(t) => { transcricoes.insert(evento.clone(), t); }
+                Err(err) => eprintln!("[KONFIANSA] disparo {}: áudio {} sem transcrição ({}); histórico espera.", fmt_phone(&e.phone), evento, err),
+            }
+        }
+        if !audios_sem_transcricao(&e.phone, e.sent_ts, &respostas, &transcricoes).is_empty() { continue; }
+        let conversa = dispatch_conversation_com_audio(e.contact_id, e.campaign_id, &e.phone, &e.name, e.sent_ts, &e.message, &e.origem, &respostas, &transcricoes);
         let (base, tipo) = build_dispatch_external(&e.origem, motivo, &conversa);
         let registro = conversa_para_ia(&conversa);
         let externo = match external_by_ai_with(db, e.campaign_id, &base, &registro, DISPARO_PROMPT,
@@ -1277,6 +1459,56 @@ mod cadence_history_tests {
         assert_eq!(tipo_s, TIPO_EM_COBRANCA);
         assert_eq!(dispatch_external_problem(&base_s, tipo_s, &conversa_para_ia(&so),
             "Em 26/11/2026, enviamos mensagem pelo WhatsApp ao telefone (62) 98225-7210 para dar andamento à regularização do débito. Aguardamos o retorno do devedor."), None);
+    }
+
+    #[test]
+    fn nota_de_voz_sai_transcrita_no_interno_e_sem_transcricao_espera() {
+        assert_eq!(voice_note_duration("\u{1F3A4} Mensagem de voz (0:49)").as_deref(), Some("0:49"));
+        assert_eq!(voice_note_duration("\u{1F3A4} Enviou uma mensagem de voz (1:05)").as_deref(), Some("1:05"));
+        assert_eq!(voice_note_duration("Ligação de voz perdida"), None);
+        assert_eq!(voice_note_duration("mensagem de voz"), None);
+        let envio = 1_795_723_320;
+        let respostas = vec![
+            resp("t", envio + 60, "4184073126", "Boa tarde"),
+            resp("a", envio + 120, "4184073126", "\u{1F3B5} Mensagem de voz (0:49)"),
+            resp("x", envio + 130, "4199990000", "\u{1F3A4} Mensagem de voz (0:10)"), // outro contato: nunca entra
+        ];
+        let mut tr: HashMap<String, String> = HashMap::new();
+        // Sem transcrição: a nota de voz falta e o interno fica travado.
+        assert_eq!(audios_sem_transcricao("+5541984073126", envio, &respostas, &tr), vec![("a".to_string(), envio + 120, "0:49".to_string())]);
+        let crua = build_text("", &dispatch_conversation_com_audio(1, 22, "+5541984073126", "Churrascaria", envio, "Oi", "", &respostas, &tr));
+        assert!(interno_tem_audio_sem_transcricao(&crua));
+        // Transcrita: "Áudio (0:49): <texto>", sem trava, e o áudio do outro contato não aparece.
+        tr.insert("a".into(), "  Olha, como eu verifiquei\n aqui no sistema ".into());
+        tr.insert("x".into(), "áudio de outro devedor".into());
+        assert!(audios_sem_transcricao("+5541984073126", envio, &respostas, &tr).is_empty());
+        let interno = build_text("", &dispatch_conversation_com_audio(1, 22, "+5541984073126", "Churrascaria", envio, "Oi", "", &respostas, &tr));
+        assert!(interno.contains("] Churrascaria: Áudio (0:49): Olha, como eu verifiquei aqui no sistema"), "{}", interno);
+        assert!(!interno_tem_audio_sem_transcricao(&interno));
+        assert!(!interno.contains("outro devedor"));
+    }
+
+    #[test]
+    fn arquivo_da_nota_de_voz_so_com_um_candidato_no_horario() {
+        let ts = 1_795_800_000;
+        let a = |m: i64, p: &str| (m, p.to_string());
+        let dir = "/storage/emulated/0/WhatsApp/Media/WhatsApp Voice Notes/202648";
+        assert_eq!(pick_voice_file(&[a(ts + 5, &format!("{}/PTT-20261127-WA0003.opus", dir)), a(ts - 3600, &format!("{}/PTT-20261127-WA0001.opus", dir))], &[ts], ts),
+            Ok(format!("{}/PTT-20261127-WA0003.opus", dir)));
+        assert!(pick_voice_file(&[a(ts + 5, "x/PTT-1.opus"), a(ts - 40, "x/PTT-2.opus")], &[ts], ts).is_err(), "dois arquivos, uma nota: não prova");
+        assert!(pick_voice_file(&[a(ts + 5, "x/Sent/PTT-1.opus")], &[ts], ts).is_err(), "nota enviada por nós não é a do devedor");
+        assert!(pick_voice_file(&[], &[ts], ts).is_err());
+        // Duas notas seguidas do MESMO contato: dois arquivos, casam pela ordem.
+        let duas = [a(ts + 52, "x/PTT-20261127-WA0008.opus"), a(ts + 1, "x/PTT-20261127-WA0007.opus")];
+        assert_eq!(pick_voice_file(&duas, &[ts + 50, ts], ts).as_deref(), Ok("x/PTT-20261127-WA0007.opus"));
+        assert_eq!(pick_voice_file(&duas, &[ts, ts + 50], ts + 50).as_deref(), Ok("x/PTT-20261127-WA0008.opus"));
+        assert_eq!(voice_note_dirs("com.whatsapp.w4b", 10)[0],
+            "/storage/emulated/10/Android/media/com.whatsapp.w4b/WhatsApp Business/Media/WhatsApp Business Voice Notes");
+        assert_eq!(voice_note_dirs("com.whatsapp", 0)[1], "/storage/emulated/0/Android/media/com.whatsapp/WhatsApp/accounts/*/Media/WhatsApp Voice Notes");
+        assert_eq!(shell_dir("/a/accounts/*/Media/WhatsApp Voice Notes"), "'/a/accounts/'*'/Media/WhatsApp Voice Notes'");
+        let corpo = String::from_utf8_lossy(&whisper_multipart("B", "whisper-large-v3", "nota.ogg", b"OGGDATA")).to_string();
+        assert!(corpo.contains("name=\"model\"\r\n\r\nwhisper-large-v3\r\n") && corpo.contains("name=\"language\"\r\n\r\npt\r\n"));
+        assert!(corpo.contains("filename=\"nota.ogg\"") && corpo.contains("OGGDATA") && corpo.ends_with("--B--\r\n"));
     }
 
     #[test]
