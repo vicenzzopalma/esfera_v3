@@ -40,6 +40,13 @@ pub fn phone_of(jid: &str, alt: &str) -> Option<String> {
     (digits.len() >= 10).then_some(digits)
 }
 
+/// Caractere que o DesHistorico (texto não unicode, página 1252) guarda sem virar "?".
+pub fn cabe_no_konfiansa(c: char) -> bool {
+    let n = c as u32;
+    (0x20..=0x7E).contains(&n) || c == '\t' || (0xA0..=0xFF).contains(&n)
+        || "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ".contains(c)
+}
+
 /// O histórico do Konfiansa é texto não unicode: emoji e símbolos fora do Latin-1 não cabem.
 pub fn sem_emoji(s: &str) -> String {
     // Pontuação tipográfica (comum em texto de IA) vira a equivalente simples, que o campo aceita.
@@ -51,12 +58,9 @@ pub fn sem_emoji(s: &str) -> String {
         '\u{2026}' => '.',
         other => other,
     }).collect();
-    let limpo: String = s.chars()
-        .filter(|c| {
-            let n = *c as u32;
-            n <= 0xFFFF && !(0x2600..=0x27BF).contains(&n) && !(0xFE00..=0xFE0F).contains(&n) && n != 0x200D && !(0x2B00..=0x2BFF).contains(&n)
-        })
-        .collect();
+    // Só o que o campo (cp1252) guarda: qualquer outro caractere (⏰ U+23F0, marca invisível U+200E...)
+    // viraria "?" no Konfiansa (backfill da campanha 22, 30/11).
+    let limpo: String = s.chars().filter(|c| *c == '\n' || cabe_no_konfiansa(*c)).collect();
     limpo.lines().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n")
 }
 
@@ -1066,6 +1070,9 @@ mod tests {
         assert!(linhas[2].starts_with('[') && linhas[2].ends_with("] REALESS: Oi Rf Gravacoes LTDA, tudo certo?"), "{}", linhas[2]);
         assert!(linhas[3].ends_with("] Mel Silva: Favor descadastrar"), "{}", linhas[3]);
         assert!(!t.chars().any(|c| c as u32 > 0xFFFF));
+        // ⏰ (U+23F0) e a marca invisível U+200E também viravam "?" no Konfiansa; acento fica.
+        assert_eq!(sem_emoji("Pago \u{23F0}amanhã\u{200E} às 10h"), "Pago amanhã às 10h");
+        assert!(cabe_no_konfiansa('€') && cabe_no_konfiansa('ç') && !cabe_no_konfiansa('\u{23F0}'));
     }
 
     #[test]
