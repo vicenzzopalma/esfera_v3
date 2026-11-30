@@ -5566,6 +5566,35 @@ impl AdbManager {
         Self::send_whatsapp_parts_observed(serial, phone, parts, None, should_continue, Some(&typing))
     }
 
+    /// Item 124: como `send_guarded_whatsapp_parts`, mas SÓ pelo WhatsApp `package`/`user` que disparou para o
+    /// número (a resposta nunca sai por outro número). O usuário Android do pacote é conferido antes de tocar na
+    /// tela; a trava de conversa-alvo (Item 123) continua dentro do envio.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_guarded_whatsapp_parts_on(
+        db: &crate::db::Database, device: &crate::db::Device, serial: &str,
+        phone: &str, parts: &[String], should_continue: &dyn Fn() -> bool, package: &str, user: u32,
+    ) -> Result<(), String> {
+        LAST_SEND_TARGET.lock().unwrap_or_else(|e| e.into_inner()).remove(serial);
+        if !Self::WHATSAPP_PACKAGES.contains(&package) {
+            return Err("Envio permitido somente no WhatsApp (com.whatsapp ou com.whatsapp.w4b)".into());
+        }
+        if Self::active_whatsapp_user_for_pkg(serial, package) != user {
+            return Err(format!("WhatsApp do disparo indisponível ({} do usuário {}): resposta não sai por outro número", package, user));
+        }
+        let pause = |reason: String| format!("{} {}", Self::DIGITACAO_FAIL_PREFIX, reason);
+        if let Some(reason) = Self::refresh_typing_capability(db, device, serial).map_err(pause)? {
+            return Err(pause(reason));
+        }
+        let typing = crate::typing_quality::TypingOperation {
+            db, device, key: crate::typing_quality::device_key(device),
+        };
+        if let Some(reason) = db.typing_block_reason(&typing.key)
+            .map_err(|_| pause("guarda da digitação indisponível".into()))? {
+            return Err(pause(reason));
+        }
+        Self::send_whatsapp_parts_observed(serial, phone, parts, Some(package), should_continue, Some(&typing))
+    }
+
     fn send_whatsapp_parts_observed(
         serial: &str,
         phone: &str,

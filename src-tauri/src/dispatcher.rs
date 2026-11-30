@@ -2804,6 +2804,69 @@ impl Dispatcher {
         }
     }
 
+    /// Item 124: respostas do retorno_ia aos clientes que responderam nos aparelhos. Mesmo molde da confirmação do
+    /// SAIR (horário, aparelho sem campanha rodando, chip livre, portão da rede, trava do aparelho), mas SÓ pelo
+    /// WhatsApp (pacote e usuário) que disparou para o número e com a trava de conversa-alvo. Chave desligada = nada.
+    async fn flush_auto_replies(db: Arc<Database>) {
+        let pending = match db.pending_auto_replies() { Ok(v) => v, Err(_) => return };
+        for reply in pending {
+            let device = match db.get_all_devices().into_iter().find(|d| d.id == reply.device_id && d.company_id == reply.company_id && d.status == "online") {
+                Some(d) => d, None => continue,
+            };
+            let company = reply.company_id;
+            let chips = db.get_chips(device.id);
+            if chips.len() != 1 || chips[0].status != "livre" || chips[0].restricted_until.is_some() { continue; }
+            let serial = device.current_adb_address.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| device.serial.clone());
+            let busy = move |db: &Database, device: &crate::db::Device| db.get_running_campaigns().map(|cs| cs.iter().any(|c| c.company_id == company && c.device_ids.iter().any(|id| id == &device.serial || device.esfera_device_id.as_deref() == Some(id.as_str())))).unwrap_or(true);
+            if !confirmation_allowed(within_send_window(), busy(&db, &device)) || db.chip_cooldown_seconds(chips[0].id).unwrap_or(u64::MAX) > 0 { continue; }
+            if db.network_send_block_reason(device.id).is_some() || typing_block_reason(&db, &device).is_some() { continue; }
+            let network_guard = crate::network_manager::gate_for(&db, device.id).lock().await;
+            if db.network_limit_wait().unwrap_or(30) > 0 { continue; }
+            let Some((network_guard, _guard)) = lock_device_after_gate(network_guard, device.id) else { continue; };
+            sleep(crate::network_manager::reserve_send_start()).await;
+            let current_chips = db.get_chips(device.id);
+            if current_chips.len() != 1 || current_chips[0].id != chips[0].id || current_chips[0].status != "livre" || current_chips[0].restricted_until.is_some() { continue; }
+            let chip_id = current_chips[0].id;
+            let attempt = {
+                let _cap = crate::network_manager::network_cap_guard();
+                if db.network_limit_wait_for(1).unwrap_or(30) > 0 { continue; }
+                if !db.claim_auto_reply(reply.action_id).unwrap_or(false) { continue; }
+                match db.reserve_auto_reply_attempt(&current_chips[0], company, &reply.phone) {
+                    Ok(id) => {
+                        if let Err(e) = db.reserve_network_extra(id, 1) {
+                            let _ = db.finish_chip_attempt(id, false);
+                            let _ = db.finish_auto_reply(reply.action_id, "falha", &format!("CANCELADO: {}", e));
+                            continue;
+                        }
+                        id
+                    }
+                    Err(e) => { let _ = db.finish_auto_reply(reply.action_id, "falha", &format!("CANCELADO: {}", e)); continue; }
+                }
+            };
+            let db2 = db.clone();
+            let device2 = device.clone();
+            let (phone, text, package, user) = (reply.phone.clone(), reply.text.clone(), reply.package.clone(), reply.user);
+            let result = spawn_blocking(move || {
+                let _network_guard = network_guard;
+                let _device_guard = _guard;
+                prepare_temp_contact_for_send(&serial, &phone);
+                let check = || db2.auto_reply_live() && confirmation_allowed(within_send_window(), busy(&db2, &device2));
+                let outcome = AdbManager::send_guarded_whatsapp_parts_on(&db2, &device2, &serial, &phone, &[text], &check, &package, user);
+                record_send_source(&db2, attempt, &serial);
+                outcome
+            }).await;
+            let (sent, error) = match result { Ok(Ok(())) => (true, String::new()), Ok(Err(e)) => (false, e), Err(e) => (false, e.to_string()) };
+            let _ = db.finish_chip_attempt(attempt, sent);
+            if error.starts_with("CONTA_RESTRITA:") {
+                let _ = db.set_chip_restriction(chip_id, "banido", "9999-12-31 23:59:59");
+            }
+            let status = if sent { "enviado" } else if error.starts_with("PARCIAL:") || error.starts_with("INCERTO:") { "incerto" } else { "falha" };
+            let _ = db.finish_auto_reply(reply.action_id, status, &error);
+            let pause = { use rand::Rng; rand::thread_rng().gen_range(30..=90) };
+            sleep(Duration::from_secs(pause)).await;
+        }
+    }
+
     /// A cada 30s, lê dos celulares conectados os pedidos de descadastro ("SAIR") capturados pelo
     /// agente (/sdcard/esfera_optout.jsonl), grava em ESF_OptOut e tira o número das filas pendentes.
     pub fn start_opt_out_import_loop(db_arc: Arc<Database>) {
@@ -2818,6 +2881,7 @@ impl Dispatcher {
         tauri::async_runtime::spawn(async move {
             loop {
                 Self::flush_confirmations(db_arc.clone()).await;
+                Self::flush_auto_replies(db_arc.clone()).await;  // Item 124: só com a chave ligada
                 sleep(Duration::from_secs(30)).await;
             }
         });

@@ -191,8 +191,58 @@ async fn handle_status(
     Ok(Json(json!({ "ok": true, "companyId": company_id, "role": role, "endpoint": "/api/optout/events" })))
 }
 
+/// Item 124: resposta do retorno_ia (VPS) a um cliente que respondeu no aparelho do disparo.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeviceReplyAction {
+    acao_id: i64,
+    event_id: String,
+    device: String,
+    package: String,
+    user: u32,
+    phone: String,
+    text: String,
+    #[serde(default)]
+    company_id: Option<i32>,
+}
+
+/// POST /api/device-replies/actions: põe a resposta na fila do aparelho que disparou (idempotente pelo acaoId) e
+/// devolve o estado atual ("pendente", "enviando", "enviado", "falha", "incerto", "expirada", "bloqueada").
+/// Chave desligada, canal diferente do disparo ou número descadastrado = recusa (409), nada é enviado.
+async fn handle_device_reply(
+    State(db): State<Arc<Database>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let action: DeviceReplyAction = serde_json::from_slice(&body)
+        .map_err(|e| error(StatusCode::BAD_REQUEST, "invalid_payload", Some(e.to_string())))?;
+    let token = bearer_token(&headers).ok_or_else(|| error(StatusCode::UNAUTHORIZED, "unauthorized", None))?;
+    let db2 = db.clone();
+    let token_company = tokio::task::spawn_blocking(move || db2.validate_token(&token))
+        .await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "storage_failure", None))?
+        .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "unauthorized", None))?.0;
+    let company_id = authorize(&db, &headers, action.company_id.unwrap_or(token_company)).await?;
+    let db3 = db.clone();
+    let acao = action.acao_id;
+    let outcome = tokio::task::spawn_blocking(move || {
+        db3.enqueue_auto_reply(company_id, action.acao_id, &action.event_id, &action.device, &action.package,
+            action.user, &action.phone, &action.text).map(|s| (s.clone(), db3.auto_reply_status(company_id, action.acao_id)))
+    })
+    .await
+    .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "storage_failure", None))?;
+    match outcome {
+        Ok((status, current)) => {
+            let (status, detail) = current.unwrap_or((status, String::new()));
+            Ok(Json(json!({ "acaoId": acao, "status": status, "erro": detail })))
+        }
+        Err(code) => Err(error(StatusCode::CONFLICT, &code, None)),
+    }
+}
+
 pub fn router(db: Arc<Database>) -> Router {
     Router::new()
+        .route("/api/device-replies/actions", post(handle_device_reply))
         .route("/api/optout/events", post(handle_event))
         .route("/api/optout/status", get(handle_status))
         .with_state(db)
