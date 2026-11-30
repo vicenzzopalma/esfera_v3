@@ -7110,6 +7110,71 @@ impl Database {
         stmt.query_map(params![campaign_id, limit], |r| r.get::<_, String>(0)).map(|rows| rows.filter_map(|r| r.ok()).collect()).unwrap_or_default()
     }
 
+    /// Disparos confirmados (sent/replied) enviados entre `desde` (UTC, como SentAt) e `ate_ts` (unix):
+    /// (ContactId, CampaignId, telefone, envio unix, mensagem enviada). Envio incerto (partial) fica de fora.
+    pub fn sent_dispatches_between(&self, desde: &str, ate_ts: i64) -> Result<Vec<(i64, i32, String, i64, String)>, String> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT ContactId, CampaignId, Phone, CAST(strftime('%s', SentAt) AS INTEGER), COALESCE(SentMessage,'') FROM ESF_Contact
+             WHERE ExcluidoEm IS NULL AND SentAt IS NOT NULL AND Status IN ('sent','replied') AND SentAt >= ?1
+               AND CAST(strftime('%s', SentAt) AS INTEGER) <= ?2 ORDER BY SentAt, ContactId").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![desde, ate_ts], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>>>().map_err(|e| e.to_string())
+    }
+
+    /// (PhoneKey, CampaignId) que já têm histórico do Konfiansa (de conversa ou de disparo).
+    pub fn konfiansa_history_keys(&self) -> Result<std::collections::HashSet<(String, i32)>, String> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT PhoneKey, CampaignId FROM ESF_KonfiansaHistory").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?))).map_err(|e| e.to_string())?;
+        rows.collect::<Result<std::collections::HashSet<_>>>().map_err(|e| e.to_string())
+    }
+
+    /// Números nossos (chips, número de retorno, WhatsApp de disparo da Evolution e origens dos envios),
+    /// pela chave do telefone: histórico nunca cita um deles como telefone do devedor.
+    pub fn team_phone_keys(&self) -> std::collections::HashSet<String> {
+        let conn = self.conn();
+        let mut out = std::collections::HashSet::new();
+        for sql in [
+            "SELECT PhoneNumber FROM ESF_Chip WHERE PhoneNumber<>''",
+            "SELECT ReturnNumber FROM ESF_Campaign WHERE ReturnNumber<>''",
+            "SELECT DISTINCT Owner FROM ESF_WaMessage WHERE Owner<>''",
+            "SELECT DISTINCT SourceNumber FROM ESF_ChipAttempt WHERE SourceNumber<>''",
+        ] {
+            let Ok(mut stmt) = conn.prepare(sql) else { continue };
+            let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else { continue };
+            for n in rows.flatten() {
+                // ReturnNumber pode ser lista ("*" = qualquer): vale cada número com dígitos suficientes.
+                for parte in n.split(|c: char| matches!(c, ',' | ';' | ' ' | '|')) {
+                    let key = Self::opt_out_key(parte);
+                    if key.len() >= 10 { out.insert(key); }
+                }
+            }
+        }
+        out
+    }
+
+    /// Histórico pendente de um disparo, uma vez só por (telefone, campanha). None = já existia.
+    pub fn create_dispatch_history(&self, phone_key: &str, phone: &str, campaign_id: i32, sent_ts: i64, texto: &str, texto_externo: &str, tipo_externo: i32) -> Result<Option<i64>, String> {
+        let conn = self.conn();
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
+        let result = (|| -> Result<Option<i64>> {
+            let existe: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ESF_KonfiansaHistory WHERE PhoneKey=?1 AND CampaignId=?2)",
+                params![phone_key, campaign_id], |r| r.get(0))?;
+            if existe { return Ok(None); }
+            conn.execute(
+                "INSERT INTO ESF_KonfiansaHistory(PhoneKey,Phone,CampaignId,Motivo,FirstTs,LastTs,Mensagens,Texto,TextoExterno,TipoExterno) VALUES(?1,?2,?3,'disparo',?4,?4,0,?5,?6,?7)",
+                params![phone_key, phone, campaign_id, sent_ts, texto, texto_externo, tipo_externo])?;
+            Ok(Some(conn.last_insert_rowid()))
+        })();
+        match result {
+            Ok(id) => { conn.execute_batch("COMMIT").map_err(|e| e.to_string())?; Ok(id) }
+            Err(e) => { let _ = conn.execute_batch("ROLLBACK"); Err(e.to_string()) }
+        }
+    }
+
     /// Linha do tempo local de um devedor (aba Central): envios do disparo, SAIR/descadastro,
     /// respostas no WhatsApp do disparo e históricos do Konfiansa. Busca por telefone (chave do
     /// descadastro: sem DDI e sem 9º dígito) e/ou documento (CPF/CNPJ, só dígitos). `company`
@@ -7260,6 +7325,38 @@ mod historico_konfiansa_db_tests {
         // Mensagem nova depois do histórico abre outra conversa.
         db.store_wa_messages(&[msg("c", 9000, false, "Ok")]).unwrap();
         assert_eq!(db.open_wa_messages("1191703561").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn disparo_vira_historico_uma_vez_so_e_so_envio_confirmado_desde_o_corte() {
+        let path = std::env::temp_dir().join(format!("esfera_hist_disparo_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
+        {
+            let conn = db.conn();
+            for (fone, status, quando) in [
+                ("+5521999990001", "sent", "2026-11-27 14:00:00"),
+                ("+5521999990002", "partial", "2026-11-27 14:01:00"),   // envio incerto: fora
+                ("+5521999990003", "failed", "2026-11-27 14:02:00"),    // falhou: fora
+                ("+5521999990004", "sent", "2026-11-25 14:00:00"),      // antes do corte: fora
+                ("+5521999990005", "replied", "2026-11-27 15:00:00"),
+            ] {
+                conn.execute("INSERT INTO ESF_Contact(CampaignId,ContactName,Phone,Status,SentAt,SentMessage) VALUES(22,'X',?1,?2,?3,'Oi')",
+                    params![fone, status, quando]).unwrap();
+            }
+            conn.execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Outcome,SourceNumber) VALUES(1,1,22,'21999990001','enviado','5547996271722')", []).unwrap();
+        }
+        let ate = chrono::NaiveDate::from_ymd_opt(2026, 11, 28).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+        let envios = db.sent_dispatches_between("2026-11-26 00:00:00", ate).unwrap();
+        let fones: Vec<&str> = envios.iter().map(|e| e.2.as_str()).collect();
+        assert_eq!(fones, vec!["+5521999990001", "+5521999990005"]);
+        assert!(db.team_phone_keys().contains(&Database::opt_out_key("5547996271722")));
+        let key = Database::opt_out_key("+5521999990001");
+        assert!(db.create_dispatch_history(&key, "+5521999990001", 22, 1, "interno", "externo", 63).unwrap().is_some());
+        assert!(db.create_dispatch_history(&key, "+5521999990001", 22, 1, "interno", "externo", 63).unwrap().is_none(), "nunca duplica");
+        assert!(db.konfiansa_history_keys().unwrap().contains(&(key, 22)));
+        let row = &db.konfiansa_histories_due().unwrap()[0];
+        assert_eq!((row.motivo.as_str(), row.mensagens, row.status.as_str()), ("disparo", 0, "pendente"));
     }
 
     #[test]
