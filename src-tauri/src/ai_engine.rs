@@ -8,6 +8,9 @@ use reqwest::Client;
 use serde_json::json;
 use std::time::Duration;
 
+/// Prazo de cada pedido à fila das IAs de assinatura da VPS (a Marcela prende entre 30 e 45 s).
+const FILA_VPS_PRAZO_S: u64 = 40;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GeminiWebStatus {
     pub connected: bool,
@@ -79,6 +82,20 @@ impl AiEngine {
         };
 
         let raw_response = match config.provider.to_lowercase().as_str() {
+            // 30/11 (Item 72, dono): IAs de assinatura da VPS primeiro (agy Hydrogen -> Luna -> Terra), pela fila
+            // compartilhada da Marcela como consumidor "disparo" (prioridade mais baixa). A Marcela mascara antes.
+            "fila_vps" => {
+                let sistema = if prompt_anonimo.trim().is_empty() {
+                    default_system.to_string()
+                } else {
+                    format!("{}\n\nInstruções adicionais da empresa (as regras legais acima sempre prevalecem):\n{}", default_system, prompt_anonimo)
+                };
+                let usuario = format!(
+                    "Reescreva a mensagem para o contato '{}':\n{}",
+                    if Self::normalize_name_variables(base_message).contains("{nome}") { "{nome}" } else { "" }, base_message
+                );
+                Self::call_fila_vps(config, &sistema, &usuario).await?
+            }
             "groq" => Self::call_groq(&client, config, &prompt).await?,
             "gemini_web" => Self::call_gemini_web(&prompt).await?,
             "openrouter" => Self::call_openrouter(&client, config, &prompt).await?,
@@ -182,6 +199,9 @@ impl AiEngine {
         for cfg in chain {
             let max_secs = if cfg.provider.eq_ignore_ascii_case("gemini_web") {
                 180
+            } else if cfg.provider.eq_ignore_ascii_case("fila_vps") {
+                // Um pedido por vez à fila (prazo de 40 s cada): inclui a espera pela vez deste aparelho.
+                150
             } else if cfg.provider.eq_ignore_ascii_case("vps_ia") {
                 90
             } else {
@@ -909,6 +929,80 @@ impl AiEngine {
 
         let body: serde_json::Value = res.json().await.map_err(|e| format!("Resposta Ollama inválida: {}", e))?;
         body["response"].as_str().map(|s| s.to_string()).ok_or_else(|| "Resposta Ollama vazia".to_string())
+    }
+
+    /// Endereço da fila compartilhada (POST /ia/enfileirar da Marcela). Só HTTPS: o token viaja no cabeçalho.
+    pub fn fila_vps_url(endpoint: &str) -> Result<String, String> {
+        let ep = endpoint.trim().trim_end_matches('/');
+        if ep.is_empty() {
+            return Err("fila da VPS sem endereço".to_string());
+        }
+        if !ep.starts_with("https://") {
+            return Err("fila da VPS precisa de https".to_string());
+        }
+        Ok(if ep.ends_with("/ia/enfileirar") { ep.to_string() } else { format!("{}/ia/enfileirar", ep) })
+    }
+
+    /// Corpo do pedido à fila. `provedores` vem do campo Modelo salvo ("agy,luna,terra"); só as IAs de
+    /// assinatura são aceitas (a Marcela ignora o resto). A prioridade vem do token, nunca do corpo.
+    pub fn fila_vps_corpo(sistema: &str, usuario: &str, provedores: &str) -> serde_json::Value {
+        let mut lista: Vec<String> = Vec::new();
+        for p in provedores.split(',').map(|p| p.trim().to_lowercase()) {
+            if matches!(p.as_str(), "agy" | "luna" | "terra") && !lista.contains(&p) {
+                lista.push(p);
+            }
+        }
+        if lista.is_empty() {
+            lista = vec!["agy".to_string(), "luna".to_string(), "terra".to_string()];
+        }
+        json!({ "sistema": sistema, "usuario": usuario, "provedores": lista, "timeout_s": FILA_VPS_PRAZO_S })
+    }
+
+    /// (texto, provedor, modelo) da resposta da fila; sem texto, erro com o motivo (teto_consumidor, cota,
+    /// fila_cheia, timeout, mascara...) para a cadeia seguir para o próximo provedor.
+    pub fn fila_vps_resposta(v: &serde_json::Value) -> Result<(String, String, String), String> {
+        if v["ok"].as_bool() != Some(true) {
+            return Err(format!("fila: {}", v["motivo"].as_str().unwrap_or("falha")));
+        }
+        match v["texto"].as_str() {
+            Some(texto) if !texto.trim().is_empty() => Ok((
+                texto.to_string(),
+                v["provedor"].as_str().unwrap_or("fila").to_string(),
+                v["modelo"].as_str().unwrap_or("").to_string(),
+            )),
+            _ => Err("fila: resposta vazia".to_string()),
+        }
+    }
+
+    /// Pede à fila das IAs de assinatura da VPS. Um pedido por vez deste aparelho: o lote de disparo não
+    /// enche a fila (a Marcela recusa com fila_cheia e a cadeia cairia no Groq).
+    async fn call_fila_vps(config: &AiConfig, sistema: &str, usuario: &str) -> Result<String, String> {
+        let token = config.api_key.trim();
+        if token.len() < 16 {
+            return Err("fila da VPS sem token".to_string());
+        }
+        let url = Self::fila_vps_url(&config.endpoint)?;
+        let corpo = Self::fila_vps_corpo(sistema, usuario, &config.model);
+        static VEZ: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let _vez = VEZ.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+        let client = Client::builder()
+            .timeout(Duration::from_secs(FILA_VPS_PRAZO_S + 10))
+            .build()
+            .map_err(|e| format!("Falha ao criar cliente HTTP da fila: {}", e))?;
+        let res = client
+            .post(&url)
+            .header("x-ia-consumidor-token", token)
+            .json(&corpo)
+            .send()
+            .await
+            .map_err(|e| format!("fila da VPS fora do ar: {}", e))?;
+        if !res.status().is_success() {
+            return Err(format!("fila da VPS respondeu HTTP {}", res.status().as_u16()));
+        }
+        let v: serde_json::Value = res.json().await.map_err(|e| format!("fila da VPS: resposta inválida: {}", e))?;
+        let (texto, provedor, modelo) = Self::fila_vps_resposta(&v)?;
+        eprintln!("[IA FILA] atendido por {} / {}", provedor, modelo);
+        Ok(texto)
     }
 
     /// Requisição para OpenAI API (/v1/chat/completions) ou endpoints compatíveis
@@ -2562,6 +2656,72 @@ mod gemini_web_live_tests {
             system_prompt: String::new(),
         };
         let base = "Olá {nome}, tudo bem? Aqui é da Realess.\n\nTemos uma condição especial para regularizar sua pendência.\n\nPodemos conversar hoje?";
+        let t = std::time::Instant::now();
+        let out = AiEngine::rewrite_parts(&[cfg], base).await;
+        println!("RESULTADO em {:?}: {:?}", t.elapsed(), out);
+        assert!(out.is_ok());
+    }
+
+    #[test]
+    fn fila_vps_endereco_so_https_e_com_rota() {
+        assert_eq!(AiEngine::fila_vps_url("https://fila.exemplo/").unwrap(), "https://fila.exemplo/ia/enfileirar");
+        assert_eq!(AiEngine::fila_vps_url("https://fila.exemplo/ia/enfileirar").unwrap(), "https://fila.exemplo/ia/enfileirar");
+        assert!(AiEngine::fila_vps_url("http://fila.exemplo").is_err());
+        assert!(AiEngine::fila_vps_url("  ").is_err());
+    }
+
+    #[test]
+    fn fila_vps_corpo_so_ias_de_assinatura_e_sem_prioridade() {
+        let c = AiEngine::fila_vps_corpo("regras", "texto", "luna, groq,AGY,luna");
+        assert_eq!(c["provedores"], serde_json::json!(["luna", "agy"]));
+        assert_eq!(c["sistema"], "regras");
+        assert_eq!(c["usuario"], "texto");
+        assert_eq!(c["timeout_s"], 40);
+        assert!(c.get("prioridade").is_none(), "a prioridade vem do token do consumidor");
+        let padrao = AiEngine::fila_vps_corpo("", "texto", "");
+        assert_eq!(padrao["provedores"], serde_json::json!(["agy", "luna", "terra"]));
+    }
+
+    #[test]
+    fn fila_vps_resposta_texto_ou_motivo() {
+        let ok = serde_json::json!({"ok": true, "provedor": "luna", "modelo": "gpt-6-luna", "texto": "Oi {nome}"});
+        assert_eq!(AiEngine::fila_vps_resposta(&ok).unwrap(), ("Oi {nome}".to_string(), "luna".to_string(), "gpt-6-luna".to_string()));
+        let teto = serde_json::json!({"ok": false, "motivo": "teto_consumidor", "tentativas": []});
+        assert_eq!(AiEngine::fila_vps_resposta(&teto).unwrap_err(), "fila: teto_consumidor");
+        assert!(AiEngine::fila_vps_resposta(&serde_json::json!({"ok": true, "texto": "  "})).is_err());
+        assert!(AiEngine::fila_vps_resposta(&serde_json::json!({"erro": "não autorizado"})).is_err());
+    }
+
+    #[tokio::test]
+    async fn fila_vps_sem_token_falha_sem_rede() {
+        let cfg = crate::db::AiConfig {
+            company_id: 1,
+            provider: "fila_vps".to_string(),
+            model: String::new(),
+            temperature: 0.7,
+            api_key: "curto".to_string(),
+            endpoint: "https://fila.invalido".to_string(),
+            system_prompt: String::new(),
+        };
+        let erro = AiEngine::generate_message(&cfg, "Olá {nome}, tudo bem?", "{nome}").await.unwrap_err();
+        assert!(erro.contains("sem token"), "{}", erro);
+    }
+
+    /// Teste manual da fila das IAs de assinatura (consumidor disparo):
+    /// ESFERA_FILA_URL=https://... ESFERA_FILA_TOKEN=... cargo test --lib fila_vps_ao_vivo -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn fila_vps_ao_vivo() {
+        let cfg = crate::db::AiConfig {
+            company_id: 1,
+            provider: "fila_vps".to_string(),
+            model: "agy,luna,terra".to_string(),
+            temperature: 0.8,
+            api_key: std::env::var("ESFERA_FILA_TOKEN").expect("defina ESFERA_FILA_TOKEN"),
+            endpoint: std::env::var("ESFERA_FILA_URL").expect("defina ESFERA_FILA_URL"),
+            system_prompt: String::new(),
+        };
+        let base = "Olá {nome}, tudo bem? Aqui é da Realess.\n\nTemos uma condição especial para regularizar sua pendência.\n\nPodemos conversar?";
         let t = std::time::Instant::now();
         let out = AiEngine::rewrite_parts(&[cfg], base).await;
         println!("RESULTADO em {:?}: {:?}", t.elapsed(), out);
