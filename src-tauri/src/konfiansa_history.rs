@@ -150,13 +150,19 @@ pub fn external_ok(base: &str, tipo: i32, texto: &str) -> bool {
 
 /// Escreve o histórico externo com IA, um provedor depois do outro até um acertar.
 async fn external_by_ai(db: &Arc<Database>, campaign_id: i32, base: &str, tipo: i32, conversa: &str) -> Result<String, String> {
+    external_by_ai_with(db, campaign_id, base, conversa, EXTERNO_PROMPT, |t| external_ok(base, tipo, t)).await
+}
+
+/// Como `external_by_ai`, com o prompt e a conferência dados (o disparo tem os seus).
+async fn external_by_ai_with(db: &Arc<Database>, campaign_id: i32, base: &str, conversa: &str, prompt: &'static str,
+                             ok: impl Fn(&str) -> bool) -> Result<String, String> {
     // A IA lê os fatos e a conversa (dono, 19/11: o externo conta o que aconteceu); a conferência usa só os fatos.
     let entrada = if conversa.trim().is_empty() { base.to_string() } else { format!("{}\n\nConversa pelo WhatsApp:\n{}", base, conversa) };
     let db2 = db.clone();
     let chain = tokio::task::spawn_blocking(move || {
         let company = db2.get_campaign_company_id(campaign_id).unwrap_or(1);
         let mut cfg = db2.get_ai_config(company).or_else(|| db2.get_ai_config(1)).ok_or("IA não configurada")?;
-        cfg.system_prompt = EXTERNO_PROMPT.to_string();
+        cfg.system_prompt = prompt.to_string();
         Ok::<_, String>(crate::dispatcher::build_ai_fallback_chain(&db2, company, &cfg))
     }).await.map_err(|e| e.to_string())??;
     let mut erros = Vec::new();
@@ -164,7 +170,7 @@ async fn external_by_ai(db: &Arc<Database>, campaign_id: i32, base: &str, tipo: 
         match crate::ai_engine::AiEngine::generate_message_chain(std::slice::from_ref(cfg), &entrada, "").await {
             Ok(texto) => {
                 let texto = sem_emoji(texto.split_whitespace().collect::<Vec<_>>().join(" ").trim());
-                if external_ok(base, tipo, &texto) { return Ok(texto); }
+                if ok(&texto) { return Ok(texto); }
                 erros.push(format!("{}: texto fora do padrão", cfg.provider));
             }
             Err(e) => erros.push(e),
@@ -208,6 +214,80 @@ pub const MOTIVO_DISPARO: &str = "disparo";
 pub const HISTORY_MAX_CHARS: usize = 1500;
 /// Limite do interno (conversa).
 pub const INTERNO_MAX_CHARS: usize = 30000;
+
+/// Fatos do externo do disparo e o tipo. Só o que está no registro (dono, 30/11: o exemplo 1 dizia
+/// "encaminhado ao negociador", o que não aconteceu): o envio, se o devedor respondeu, a recusa.
+pub fn build_dispatch_external(origem: &str, motivo: &str, msgs: &[WaMessageRow]) -> (String, i32) {
+    let destino = msgs.first().map(|m| m.phone.as_str()).unwrap_or("");
+    let quando = msgs.first().map(|m| chrono::DateTime::from_timestamp(m.ts, 0).unwrap_or_default()
+        .with_timezone(&chrono::Local).format("%d/%m/%Y").to_string()).unwrap_or_default();
+    let respondeu = msgs.iter().any(|m| !m.from_me);
+    let pediu_sair = msgs.iter().any(|m| !m.from_me && {
+        let t = m.text.trim().to_lowercase();
+        t == "sair" || t.starts_with("sair ") || t.contains("descadastr") || t.contains("não quero receber")
+    });
+    let (resultado, tipo) = if motivo == "recusa" || pediu_sair {
+        ("o devedor pediu para não receber novas mensagens por este canal", TIPO_SEM_INTERESSE)
+    } else if respondeu {
+        ("o devedor respondeu à mensagem; o que ele escreveu está na conversa abaixo", TIPO_CONTATO_EFETIVO)
+    } else {
+        ("o devedor não respondeu até o momento; aguardamos o retorno", TIPO_EM_COBRANCA)
+    };
+    let origem = if origem.trim().is_empty() { String::new() } else { format!("número de origem {}; ", fmt_phone(origem)) };
+    (format!("Canal WhatsApp; data do envio {}; {}telefone do devedor {}; mensagem enviada para dar andamento à regularização do débito; {}.",
+        quando, origem, fmt_phone(destino), resultado), tipo)
+}
+
+/// Instrução da IA do externo do disparo: só fatos do registro, nada de repasse, acordo ou pagamento inventado.
+const DISPARO_PROMPT: &str = "O texto recebido NÃO é mensagem para o cliente: são os dados de um envio de cobrança pelo \
+WhatsApp, às vezes seguidos da conversa. Redija o registro para o histórico do processo, lido pelo credor: formal, primeira \
+pessoa do plural (enviamos, aguardamos), um único parágrafo de duas a quatro frases, sem saudação, sem emoji e sem nomes de \
+pessoas. Descreva SOMENTE o que está no registro: a data, o canal WhatsApp, os números de telefone, o envio da mensagem, o que o \
+devedor respondeu (resuma, sem copiar) e o que enviamos depois, se houver. É PROIBIDO afirmar encaminhamento, repasse ou \
+direcionamento a negociador ou equipe, acordo, proposta, parcelamento, desconto, boleto ou pagamento que não estejam escritos na \
+conversa. Se o devedor não respondeu, diga só que enviamos a mensagem e aguardamos o retorno. Nunca diga ligação, chamada, \
+telefonema nem ligando. Não mencione robô, IA, automação nem sistema automático, nem taxa de emissão; sem valores em dinheiro.";
+
+/// Afirmações que o externo do disparo só pode fazer se o registro (conversa) também tiver.
+const AFIRMACOES_DO_REGISTRO: [(&str, &[&str]); 3] = [
+    ("repasse a negociador", &["negociador", "encaminh", "direcion", "repass", "transferi", "equipe responsável", "setor responsável"]),
+    ("acordo ou proposta", &["acordo", "proposta", "parcel", "desconto", "renegocia"]),
+    ("pagamento", &["pagamento", "pagou", "pago", "pagar", "paguei", "quita", "comprovante", "boleto", "pix"]),
+];
+
+/// Externo do disparo serve? Data, telefones e resultado dos fatos; nada afirmado fora do registro;
+/// mesmas proibições do PAFIXA. `registro` = a conversa que a IA leu.
+pub fn dispatch_external_ok(base: &str, tipo: i32, registro: &str, texto: &str) -> bool {
+    dispatch_external_problem(base, tipo, registro, texto).is_none()
+}
+
+/// O que está errado no externo do disparo (None = serve).
+pub fn dispatch_external_problem(base: &str, tipo: i32, registro: &str, texto: &str) -> Option<String> {
+    if let Some(p) = history_text_problem(texto) { return Some(p); }
+    let t = texto.to_lowercase();
+    let r = registro.to_lowercase();
+    for (nome, raizes) in AFIRMACOES_DO_REGISTRO {
+        if let Some(raiz) = raizes.iter().find(|x| t.contains(**x)) {
+            if !raizes.iter().any(|x| r.contains(*x)) { return Some(format!("afirma {} ('{}') fora do registro", nome, raiz)); }
+        }
+    }
+    let so_digitos = |x: &str| x.chars().filter(|c| c.is_ascii_digit()).collect::<String>();
+    let numeros: Vec<&str> = base.split(|c: char| !(c.is_ascii_digit() || matches!(c, '(' | ')' | '-' | '/' | ' ')))
+        .map(str::trim).filter(|x| x.chars().filter(|c| c.is_ascii_digit()).count() >= 8).collect();
+    let dig = so_digitos(texto);
+    if let Some(n) = numeros.iter().find(|n| !dig.contains(&so_digitos(n))) { return Some(format!("faltou {}", n)); }
+    if !t.contains("whatsapp") { return Some("faltou o canal WhatsApp".into()); }
+    let resultado_ok = match tipo {
+        TIPO_SEM_INTERESSE => ["recus", "não deseja", "sem interesse", "não receber", "deixar de receber", "descadastr"].iter().any(|x| t.contains(x)),
+        TIPO_CONTATO_EFETIVO => ["respond", "retorn", "informou", "perguntou", "solicitou", "questionou", "escreveu", "manifest", "enviou"].iter().any(|x| t.contains(x)),
+        _ => ["aguard", "não respondeu", "sem resposta", "sem retorno"].iter().any(|x| t.contains(x)),
+    };
+    if !resultado_ok { return Some("faltou o resultado (respondeu, não respondeu ou recusou)".into()); }
+    if t.contains("fatos") || t.contains("resultado:") || t.contains("finalidade:") { return Some("rótulo dos dados no texto".into()); }
+    if ["chamada", "ligação", "ligações", "ligando", "ligamos", "telefonema"].iter().any(|p| t.contains(p)) { return Some("fala de ligação".into()); }
+    if !t.split(|c: char| !c.is_alphanumeric()).any(|w| w.ends_with("mos")) { return Some("sem primeira pessoa do plural".into()); }
+    None
+}
 
 /// Resposta capturada no aparelho: (EventId, unix, chave do telefone, texto, tipo text|media).
 pub type ReplyRow = (String, i64, String, String, String);
@@ -634,8 +714,10 @@ async fn enqueue_dispatch_histories(db: &Arc<Database>, now: i64) -> Result<usiz
         let last = conversa.iter().map(|m| m.ts).max().unwrap_or(e.sent_ts);
         let opted = db.opted_out_since(&key, e.sent_ts - 300);
         let Some(motivo) = closing_reason(now, last, opted) else { continue };
-        let (base, tipo) = build_external(&e.origem, motivo, &conversa);
-        let externo = match external_by_ai(db, e.campaign_id, &base, tipo, &conversa_para_ia(&conversa)).await {
+        let (base, tipo) = build_dispatch_external(&e.origem, motivo, &conversa);
+        let registro = conversa_para_ia(&conversa);
+        let externo = match external_by_ai_with(db, e.campaign_id, &base, &registro, DISPARO_PROMPT,
+                                                |t| dispatch_external_ok(&base, tipo, &registro, t)).await {
             Ok(t) => t,
             Err(err) => { eprintln!("[KONFIANSA] disparo {}: {}", fmt_phone(&e.phone), err); continue; }
         };
@@ -1147,6 +1229,47 @@ mod cadence_history_tests {
         let nossos: HashSet<String> = [Database::opt_out_key("5547996271722")].into_iter().collect();
         let fila = dispatches_to_record(&envios, &ja_tem, &abertas, &nossos);
         assert_eq!(fila.iter().map(|f| (f.phone.as_str(), f.campaign_id)).collect::<Vec<_>>(), vec![("+5521999990001", 22), ("+5521999990001", 23)]);
+    }
+
+    #[test]
+    fn externo_do_disparo_so_com_fatos_do_registro_exemplo_1() {
+        // Exemplo 1 do backfill (processo 2600062543): a IA disse "encaminhado ao negociador", o que não aconteceu.
+        let envio = 1_795_723_320; // 26/11/2026 17:02 (Brasília)
+        let respostas = vec![
+            resp("a", envio + 900, "6282257210", "Ola"),
+            resp("b", envio + 901, "6282257210", "Boa tarde"),
+            resp("c", envio + 61_920, "6282257210", "Bom dia"),
+            resp("d", envio + 61_921, "6282257210", "Me vê o débito em aberto com vocês por favor"),
+        ];
+        let c = dispatch_conversation(1, 22, "+5562982257210", "Cantina da Pizza", envio,
+            "Oi Cantina da Pizza, tudo bem?\n\nTemos uma opção disponível para você hoje!\n\nAtenciosamente, Equipe REALESS. Para deixar de receber mensagens por este canal, responda SAIR.",
+            "", &respostas);
+        let (base, tipo) = build_dispatch_external("", "silencio", &c);
+        assert_eq!(tipo, TIPO_CONTATO_EFETIVO);
+        assert!(!base.contains("negociador") && !base.contains("direcionado"), "os fatos não afirmam repasse: {}", base);
+        let registro = conversa_para_ia(&c);
+        let errado = "Em 26/11/2026, entramos em contato com o devedor por meio do WhatsApp, telefone (62) 98225-7210, para dar \
+            andamento à regularização do débito; o devedor respondeu e solicitou que vissem o débito em aberto, o que foi encaminhado \
+            ao negociador responsável para continuidade das tratativas.";
+        let p = dispatch_external_problem(&base, tipo, &registro, errado).expect("tem que barrar o repasse inventado");
+        assert!(p.contains("repasse"), "{}", p);
+        let certo = "Em 26/11/2026, enviamos mensagem pelo WhatsApp ao telefone (62) 98225-7210 para dar andamento à \
+            regularização do débito. O devedor respondeu com cumprimentos e, em 27/11/2026, solicitou a relação do débito em aberto.";
+        assert_eq!(dispatch_external_problem(&base, tipo, &registro, certo), None);
+        // Acordo e pagamento também só se estiverem na conversa.
+        assert!(dispatch_external_problem(&base, tipo, &registro, &certo.replace("solicitou a relação do débito em aberto", "fechou acordo")).is_some());
+        assert!(dispatch_external_problem(&base, tipo, &registro, &certo.replace("solicitou a relação do débito em aberto", "informou o pagamento")).is_some());
+        let pagou = dispatch_conversation(1, 22, "+5562982257210", "C", envio, "Oi", "", &[resp("p", envio + 60, "6282257210", "Já paguei ontem")]);
+        let (base_p, tipo_p) = build_dispatch_external("", "silencio", &pagou);
+        let reg_p = conversa_para_ia(&pagou);
+        assert_eq!(dispatch_external_problem(&base_p, tipo_p, &reg_p,
+            "Em 26/11/2026, enviamos mensagem pelo WhatsApp ao telefone (62) 98225-7210. O devedor respondeu informando que já efetuou o pagamento."), None);
+        // Sem resposta: só o envio e que aguardamos.
+        let so = dispatch_conversation(1, 22, "+5562982257210", "C", envio, "Oi", "", &[]);
+        let (base_s, tipo_s) = build_dispatch_external("", "silencio", &so);
+        assert_eq!(tipo_s, TIPO_EM_COBRANCA);
+        assert_eq!(dispatch_external_problem(&base_s, tipo_s, &conversa_para_ia(&so),
+            "Em 26/11/2026, enviamos mensagem pelo WhatsApp ao telefone (62) 98225-7210 para dar andamento à regularização do débito. Aguardamos o retorno do devedor."), None);
     }
 
     #[test]
