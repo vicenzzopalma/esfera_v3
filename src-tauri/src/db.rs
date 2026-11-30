@@ -1394,6 +1394,16 @@ impl Database {
             CreatedAt TEXT NOT NULL DEFAULT (datetime('now'))
         ); CREATE INDEX IF NOT EXISTS idx_device_outbox_pending ON ESF_DeviceOutbox(Delivered,CreatedAt);")?;
         let _ = self.conn().execute("ALTER TABLE ESF_DeviceOutbox ADD COLUMN NextAt TEXT NOT NULL DEFAULT '1970-01-01'", []);
+        // Item 124: resposta do retorno_ia (VPS) ao cliente que respondeu no aparelho do disparo. Sai só pelo
+        // MESMO aparelho, pacote e usuário que disparou para o número; desligada até o dono aprovar (Live=0).
+        self.conn().execute_batch("CREATE TABLE IF NOT EXISTS ESF_AutoReply (
+            ActionId INTEGER PRIMARY KEY, CompanyId INTEGER NOT NULL, EventId TEXT NOT NULL, DeviceId INTEGER NOT NULL,
+            Package TEXT NOT NULL, User INTEGER NOT NULL, Phone TEXT NOT NULL, Text TEXT NOT NULL,
+            Status TEXT NOT NULL DEFAULT 'pendente', Error TEXT NOT NULL DEFAULT '',
+            CreatedAt TEXT NOT NULL DEFAULT (datetime('now')), FinishedAt TEXT
+        ); CREATE INDEX IF NOT EXISTS idx_auto_reply_status ON ESF_AutoReply(Status,ActionId);
+        CREATE TABLE IF NOT EXISTS ESF_AutoReplyConfig (Id INTEGER PRIMARY KEY CHECK(Id=1), Live INTEGER NOT NULL DEFAULT 0);
+        INSERT OR IGNORE INTO ESF_AutoReplyConfig(Id,Live) VALUES(1,0);")?;
         // Campos adicionados ao banco já existente sem recriar a fila nem alterar seus registros.
         let _ = self.conn().execute("ALTER TABLE ESF_OptOutConfirm ADD COLUMN CampaignId INTEGER", []);
         let _ = self.conn().execute("ALTER TABLE ESF_OptOutConfirm ADD COLUMN ConfirmationText TEXT NOT NULL DEFAULT ''", []);
@@ -4539,6 +4549,99 @@ impl Database {
 
     pub fn acknowledge_device_message(&self, id: &str) -> Result<(), String> {
         self.conn().execute("UPDATE ESF_DeviceOutbox SET Delivered=1,Line='' WHERE EventId=?1", params![id]).map(|_| ()).map_err(|e|e.to_string())
+    }
+
+    /// Item 124: chave geral das respostas do retorno_ia pelos aparelhos (desligada até o dono aprovar).
+    pub fn auto_reply_live(&self) -> bool {
+        self.conn().query_row("SELECT Live FROM ESF_AutoReplyConfig WHERE Id=1", [], |r| r.get::<_, i64>(0)).unwrap_or(0) == 1
+    }
+
+    pub fn set_auto_reply_live(&self, live: bool) -> Result<(), String> {
+        self.conn().execute("UPDATE ESF_AutoReplyConfig SET Live=?1 WHERE Id=1", params![live as i64]).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// Item 124: põe na fila a resposta do retorno_ia a um cliente que respondeu no aparelho. Só aceita o canal que
+    /// disparou: o evento existe neste aparelho, pacote e usuário, o número é o da resposta e houve disparo de
+    /// campanha desse canal para esse número antes dela. Idempotente pelo ActionId (devolve o estado atual).
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_auto_reply(&self, company: i32, action_id: i64, event_id: &str, device: &str, package: &str, user: u32, phone: &str, text: &str) -> Result<String, String> {
+        if let Some((status, _)) = self.auto_reply_status(company, action_id) { return Ok(status); }
+        if !self.auto_reply_live() { return Err("desligado".into()); }
+        let text = text.trim();
+        if action_id <= 0 || text.is_empty() || text.chars().count() > 1000 || text.to_lowercase().contains("http") {
+            return Err("texto_invalido".into());
+        }
+        if !crate::adb_manager::AdbManager::WHATSAPP_PACKAGES.contains(&package) { return Err("pacote_invalido".into()); }
+        let key = Self::reply_phone_key(phone).ok_or("telefone_invalido")?;
+        let target = normalize_brazil_phone(phone).ok_or("telefone_invalido")?;
+        if self.auto_reply_opted_out(company, phone) { return Err("descadastrado".into()); }
+        let conn = self.conn();
+        let device_id: i64 = conn.query_row(
+            "SELECT rowid FROM ESF_Device WHERE CompanyId=?1 AND (EsferaDeviceId=?2 OR AdbDeviceId=?2) LIMIT 1",
+            params![company, device], |r| r.get(0)).map_err(|_| "aparelho_desconhecido".to_string())?;
+        let same_channel: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ESF_ReplyInbound r WHERE r.EventId=?1 AND r.DeviceId=?2 AND r.Package=?3 AND r.User=?4
+               AND r.PhoneDigits=?5 AND EXISTS(SELECT 1 FROM ESF_ChipAttempt a WHERE a.PhoneDigits=r.PhoneDigits
+                 AND a.SourceDeviceId=r.DeviceId AND (CASE WHEN a.SourcePackage='' THEN 'com.whatsapp' ELSE a.SourcePackage END)=r.Package
+                 AND a.SourceUser=r.User AND a.Purpose='campaign' AND a.Outcome='enviado' AND a.CreatedAt<r.ReceivedAt))",
+            params![event_id, device_id, package, user, key], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if !same_channel { return Err("canal_diferente_do_disparo".into()); }
+        conn.execute("INSERT OR IGNORE INTO ESF_AutoReply(ActionId,CompanyId,EventId,DeviceId,Package,User,Phone,Text) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![action_id, company, event_id, device_id, package, user, target, text]).map_err(|e| e.to_string())?;
+        Ok("pendente".into())
+    }
+
+    pub fn auto_reply_status(&self, company: i32, action_id: i64) -> Option<(String, String)> {
+        self.conn().query_row("SELECT Status,Error FROM ESF_AutoReply WHERE ActionId=?1 AND CompanyId=?2",
+            params![action_id, company], |r| Ok((r.get(0)?, r.get(1)?))).ok()
+    }
+
+    fn auto_reply_opted_out(&self, company: i32, phone: &str) -> bool {
+        self.conn().query_row("SELECT EXISTS(SELECT 1 FROM ESF_OptOut WHERE CompanyId=?1 AND PhoneDigits=?2)",
+            params![company, Self::opt_out_key(phone)], |r| r.get::<_, bool>(0)).unwrap_or(true)
+    }
+
+    /// Respostas prontas para sair. Com a chave desligada, nenhuma; pendente com mais de 30 min expira (a conversa
+    /// andou) e número descadastrado depois da fila é bloqueado.
+    pub fn pending_auto_replies(&self) -> Result<Vec<AutoReply>, String> {
+        if !self.auto_reply_live() { return Ok(Vec::new()); }
+        let conn = self.conn();
+        conn.execute("UPDATE ESF_AutoReply SET Status='expirada',Error='resposta velha não é enviada',FinishedAt=datetime('now')
+                      WHERE Status='pendente' AND CreatedAt<datetime('now','-30 minutes')", []).map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare("SELECT ActionId,CompanyId,DeviceId,Package,User,Phone,Text FROM ESF_AutoReply
+                                     WHERE Status='pendente' ORDER BY ActionId LIMIT 20").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| Ok(AutoReply {
+            action_id: r.get(0)?, company_id: r.get(1)?, device_id: r.get(2)?, package: r.get(3)?, user: r.get(4)?,
+            phone: r.get(5)?, text: r.get(6)?,
+        })).map_err(|e| e.to_string())?;
+        let all = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+        drop(stmt);
+        drop(conn);
+        let mut out = Vec::new();
+        for r in all {
+            if self.auto_reply_opted_out(r.company_id, &r.phone) {
+                let _ = self.finish_auto_reply(r.action_id, "bloqueada", "descadastrado depois da fila");
+            } else {
+                out.push(r);
+            }
+        }
+        Ok(out)
+    }
+
+    /// pendente -> enviando, uma vez só (outra rodada não pega a mesma resposta).
+    pub fn claim_auto_reply(&self, action_id: i64) -> Result<bool, String> {
+        self.conn().execute("UPDATE ESF_AutoReply SET Status='enviando' WHERE ActionId=?1 AND Status='pendente'", params![action_id])
+            .map(|n| n == 1).map_err(|e| e.to_string())
+    }
+
+    pub fn finish_auto_reply(&self, action_id: i64, status: &str, error: &str) -> Result<(), String> {
+        self.conn().execute("UPDATE ESF_AutoReply SET Status=?2,Error=?3,FinishedAt=datetime('now') WHERE ActionId=?1",
+            params![action_id, status, error.chars().take(200).collect::<String>()]).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// Resposta ao cliente: conta nos limites do chip e no teto da rede, fora da amostra da campanha.
+    pub fn reserve_auto_reply_attempt(&self, chip: &Chip, company_id: i32, phone: &str) -> Result<i64, String> {
+        self.reserve_attempt(chip, company_id, 0, phone, "resposta", chrono::Utc::now())
     }
 
     /// Guarda a origem antes de enviar ao VEXOR; assim uma revisão posterior volta ao aparelho certo.
@@ -7790,6 +7893,13 @@ impl Database {
 // Detector do WhatsApp do disparo: respostas de quem o MESMO WhatsApp disparou (fase 1, só mostra)
 // ------------------------------------------------------------------
 
+/// Item 124: resposta do retorno_ia na fila, presa ao canal (aparelho, pacote, usuário) que disparou.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AutoReply {
+    pub action_id: i64, pub company_id: i32, pub device_id: i32, pub package: String, pub user: u32,
+    pub phone: String, pub text: String,
+}
+
 /// Resposta de um devedor a um disparo de campanha feito pelo mesmo WhatsApp (aparelho, pacote e
 /// usuário Android) que recebeu a resposta. Sai em snake_case: é como a aba Aparelhos lê.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -7962,6 +8072,50 @@ mod retorno_db_tests {
         fx.db.conn().execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Outcome,CreatedAt,SourceNumber,SourceDeviceId,TargetNumber,CompletedAt)
             VALUES(?1,1,?2,?3,'enviado',?4,?5,?6,?7,?4)",
             params![chip, campaign, Database::opt_out_key(phone), at, source, device, normalize_brazil_phone(phone).unwrap()]).unwrap();
+    }
+
+    /// Item 124: resposta do retorno_ia só pelo canal (aparelho, pacote, usuário) que disparou para o número.
+    #[test]
+    fn resposta_automatica_so_pelo_canal_do_disparo_e_com_a_chave_ligada() {
+        let fx = fixture("auto_reply");
+        let db = &fx.db;
+        db.remember_reply("e1", 1, "usb22", "Esfera 5527999990001", "2026-11-11 12:27:23", "Manda o boleto").unwrap();
+        let enfileira = |id: i64, ev: &str, dev: &str, pkg: &str, user: u32, text: &str|
+            db.enqueue_auto_reply(1, id, ev, dev, pkg, user, "5527999990001", text);
+        // Desligada por padrão: nada entra na fila.
+        assert_eq!(enfileira(1, "e1", "ESF-22", "com.whatsapp", 0, "Bom dia!"), Err("desligado".into()));
+        assert!(db.auto_reply_status(1, 1).is_none());
+        db.set_auto_reply_live(true).unwrap();
+        // Outro pacote, outro usuário, outro aparelho ou evento inexistente: nunca por outro número.
+        assert_eq!(enfileira(2, "e1", "ESF-22", "com.whatsapp.w4b", 0, "Bom dia!"), Err("canal_diferente_do_disparo".into()));
+        assert_eq!(enfileira(3, "e1", "ESF-22", "com.whatsapp", 10, "Bom dia!"), Err("canal_diferente_do_disparo".into()));
+        assert_eq!(enfileira(4, "e1", "ESF-11", "com.whatsapp", 0, "Bom dia!"), Err("canal_diferente_do_disparo".into()));
+        assert_eq!(enfileira(5, "nao-existe", "ESF-22", "com.whatsapp", 0, "Bom dia!"), Err("canal_diferente_do_disparo".into()));
+        assert_eq!(enfileira(6, "e1", "ESF-22", "com.whatsapp", 0, "veja http://x"), Err("texto_invalido".into()));
+        // Canal certo: entra uma vez (idempotente pelo ActionId) e sai uma vez.
+        assert_eq!(enfileira(7, "e1", "ESF-22", "com.whatsapp", 0, "Bom dia!"), Ok("pendente".into()));
+        assert_eq!(enfileira(7, "e1", "ESF-22", "com.whatsapp", 0, "outro texto"), Ok("pendente".into()));
+        let p = db.pending_auto_replies().unwrap();
+        assert_eq!(p, vec![AutoReply { action_id: 7, company_id: 1, device_id: fx.dev22, package: "com.whatsapp".into(), user: 0,
+            phone: "5527999990001".into(), text: "Bom dia!".into() }]);
+        assert!(db.claim_auto_reply(7).unwrap());
+        assert!(!db.claim_auto_reply(7).unwrap());
+        db.finish_auto_reply(7, "enviado", "").unwrap();
+        assert_eq!(db.auto_reply_status(1, 7), Some(("enviado".into(), String::new())));
+        // Chave desligada depois da fila: nada sai.
+        assert_eq!(enfileira(8, "e1", "ESF-22", "com.whatsapp", 0, "Mais uma"), Ok("pendente".into()));
+        db.set_auto_reply_live(false).unwrap();
+        assert!(db.pending_auto_replies().unwrap().is_empty());
+        db.set_auto_reply_live(true).unwrap();
+        // Velha (30 min) expira; descadastrado depois da fila é bloqueado.
+        db.conn().execute("UPDATE ESF_AutoReply SET CreatedAt=datetime('now','-31 minutes') WHERE ActionId=8", []).unwrap();
+        assert!(db.pending_auto_replies().unwrap().is_empty());
+        assert_eq!(db.auto_reply_status(1, 8).unwrap().0, "expirada");
+        assert_eq!(enfileira(9, "e1", "ESF-22", "com.whatsapp", 0, "Outra"), Ok("pendente".into()));
+        db.conn().execute("INSERT INTO ESF_OptOut(CompanyId,PhoneDigits) VALUES(1,?1)", params![Database::opt_out_key("5527999990001")]).unwrap();
+        assert!(db.pending_auto_replies().unwrap().is_empty());
+        assert_eq!(db.auto_reply_status(1, 9).unwrap().0, "bloqueada");
+        assert_eq!(enfileira(10, "e1", "ESF-22", "com.whatsapp", 0, "Oi"), Err("descadastrado".into()));
     }
 
     #[test]
