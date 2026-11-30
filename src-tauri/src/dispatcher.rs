@@ -1061,7 +1061,7 @@ fn schedule_ai_pool(db: Arc<Database>, campaign: crate::db::Campaign) {
             Ok(chain) => chain,
             Err(_) => return,
         };
-        let total_timeout_secs = if chain.iter().any(|c| c.provider.eq_ignore_ascii_case("gemini_web") || c.provider.eq_ignore_ascii_case("vps_ia")) { 180 } else { 45 };
+        let total_timeout_secs = if chain.iter().any(|c| ["gemini_web", "vps_ia", "fila_vps"].iter().any(|p| c.provider.eq_ignore_ascii_case(p))) { 180 } else { 45 };
         // Numero finito de tentativas mesmo se a IA sempre devolver texto repetido.
         for _ in 0..AI_VARIANTS_PER_PART {
             let needs_more = AI_POOL_WORKERS.lock().map(|workers| {
@@ -1268,7 +1268,35 @@ pub fn build_ai_fallback_chain(
         auto.model = "openrouter/free".to_string();
         chain.insert(pos + 1, auto);
     }
+    // 30/11 (Item 72, dono): as IAs de assinatura da VPS vêm primeiro em todo o sistema. Com a fila configurada
+    // (ESF_AiProviderKey 'fila_vps': token do consumidor "disparo" + endereço HTTPS; Modelo = "agy,luna,terra"),
+    // a ordem fica fila (agy Hydrogen -> Luna -> Terra) -> Groq -> Cloudflare -> IA própria da VPS (Ollama) -> demais.
+    if let Some((key, ep, model)) = db.get_ai_provider_key(company_id, "fila_vps") {
+        if !key.trim().is_empty() && !ep.trim().is_empty() {
+            if !chain.iter().any(|c| c.provider.eq_ignore_ascii_case("fila_vps")) {
+                let mut fila = config.clone();
+                fila.provider = "fila_vps".to_string();
+                fila.api_key = key;
+                fila.endpoint = ep;
+                fila.model = model;
+                chain.insert(0, fila);
+            }
+            chain.sort_by_key(|c| ordem_com_fila(&c.provider));
+        }
+    }
     chain
+}
+
+/// Posição de cada provedor quando a fila das IAs de assinatura está ligada (ordenação estável: dentro do
+/// mesmo grupo, Groq 120b -> 20b e OpenRouter -> openrouter/free continuam na ordem).
+fn ordem_com_fila(provider: &str) -> u8 {
+    match provider.to_lowercase().as_str() {
+        "fila_vps" => 0,
+        "groq" => 1,
+        "cloudflare" => 2,
+        "vps_ia" => 3,
+        _ => 4,
+    }
 }
 
 /// Monta o texto do contato: saudação + corpo + despedida, Spintax e reescrita por IA (com fallback).
@@ -3492,6 +3520,54 @@ mod variant_pool_tests {
         db.save_ai_provider_key(1, "gemini_web", "", "", "").unwrap();
         let chain_disconnected = super::build_ai_fallback_chain(&db, 1, &primary);
         assert!(!chain_disconnected.iter().any(|c| c.provider == "gemini_web"));
+
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    /// Item 72 (30/11): com a fila das IAs de assinatura configurada, agy/Luna vêm antes de tudo e Groq,
+    /// Cloudflare e a IA própria da VPS (Ollama) viram reserva, nesta ordem; sem a fila nada muda.
+    #[test]
+    fn cadeia_com_fila_vps_poe_assinatura_primeiro() {
+        let tmp = std::env::temp_dir().join(format!(
+            "esfera_chain_fila_vps_test_{}_{}.db",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let db = crate::db::Database::init(tmp.to_str().unwrap()).expect("db temp");
+        db.save_ai_provider_key(1, "groq", "gsk_test", "", "openai/gpt-oss-120b").unwrap();
+        db.save_ai_provider_key(1, "cloudflare", "cf_test", "https://api.cloudflare.com/client/v4/accounts/x/ai/v1", "@cf/meta/llama").unwrap();
+        db.save_ai_provider_key(1, "openrouter", "sk-or-test", "", "meta-llama/llama-3.3-70b-instruct:free").unwrap();
+        db.save_ai_provider_key(1, "vps_ia", "teste", "https://localhost/v1/chat/completions", "qwen3:4b-instruct").unwrap();
+        // Como a empresa 1 está hoje: IA própria da VPS como principal.
+        let primary = crate::db::AiConfig {
+            company_id: 1,
+            provider: "vps_ia".to_string(),
+            model: "qwen3:4b-instruct".to_string(),
+            temperature: 0.7,
+            system_prompt: "prompt da campanha".to_string(),
+            api_key: String::new(),
+            endpoint: String::new(),
+        };
+        let nomes = |chain: &[crate::db::AiConfig]| chain.iter().map(|c| c.provider.clone()).collect::<Vec<_>>();
+
+        let sem_fila = super::build_ai_fallback_chain(&db, 1, &primary);
+        assert_eq!(nomes(&sem_fila), vec!["vps_ia", "groq", "groq", "openrouter", "openrouter", "cloudflare"]);
+
+        let token = "t".repeat(24);
+        db.save_ai_provider_key(1, "fila_vps", &token, "https://fila.exemplo", "agy,luna,terra").unwrap();
+        let com_fila = super::build_ai_fallback_chain(&db, 1, &primary);
+        assert_eq!(nomes(&com_fila), vec!["fila_vps", "groq", "groq", "cloudflare", "vps_ia", "openrouter", "openrouter"]);
+        assert_eq!(com_fila[0].api_key, token);
+        assert_eq!(com_fila[0].endpoint, "https://fila.exemplo");
+        assert_eq!(com_fila[0].model, "agy,luna,terra");
+        assert_eq!(com_fila[0].system_prompt, "prompt da campanha");
+        assert_eq!(com_fila[1].model, "openai/gpt-oss-120b");
+        assert_eq!(com_fila[2].model, "openai/gpt-oss-20b");
+        assert_eq!(com_fila[6].model, "openrouter/free");
+
+        // Token apagado: a fila sai e a cadeia volta a ser a de antes.
+        db.save_ai_provider_key(1, "fila_vps", "", "https://fila.exemplo", "").unwrap();
+        assert_eq!(nomes(&super::build_ai_fallback_chain(&db, 1, &primary)), nomes(&sem_fila));
 
         let _ = std::fs::remove_file(tmp);
     }
