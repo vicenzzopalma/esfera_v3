@@ -219,6 +219,12 @@ pub fn build_dispatch_history_texts(enviado: chrono::NaiveDateTime, phone: &str,
     (sem_emoji(&interno.join("\n")), sem_emoji(&externo))
 }
 
+/// Interno do disparo sem a mensagem enviada: quando o telefone é de mais de um devedor, a
+/// mensagem (que traz o nome de um deles) não vai para o processo do outro.
+pub fn interno_sem_mensagem(interno: &str) -> String {
+    interno.split("\n\nMensagem enviada:").next().unwrap_or(interno).trim_end().to_string()
+}
+
 /// Problema que impede gravar o texto (None = pode gravar): vazio, "None", grande demais ou
 /// palavra proibida (robô, IA, inteligência artificial, taxa de emissão).
 pub fn history_text_problem(texto: &str) -> Option<String> {
@@ -557,7 +563,7 @@ fn write_dispatch_history(db: &Database, h: &KonfiansaHistoryRow) -> (String, St
     let usuario: String = cfg.konfiansa_logon.trim().to_uppercase().chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')).collect();
     let usuario = if usuario.is_empty() { "AUTOMACAO".to_string() } else { usuario };
-    let interno = sem_emoji(&h.texto);
+    let interno = sem_emoji(&if alvo.len() > 1 { interno_sem_mensagem(&h.texto) } else { h.texto.clone() });
     let externo = sem_emoji(&h.texto_externo);
     let mut feitos: Vec<String> = Vec::new();
     for p in alvo {
@@ -1037,6 +1043,9 @@ mod cadence_history_tests {
         // Sem a mensagem, o interno fica só com a linha do envio.
         let (so_linha, _) = build_dispatch_history_texts(enviado, "5521999998811", "  ");
         assert!(!so_linha.contains("Mensagem enviada"));
+        // Telefone de mais de um devedor: o nome da mensagem não vai para o processo do outro.
+        assert_eq!(interno_sem_mensagem(&interno), so_linha);
+        assert!(!interno_sem_mensagem(&interno).contains("Lopes"));
     }
 
     #[test]
