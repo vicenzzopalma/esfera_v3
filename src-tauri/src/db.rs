@@ -6949,6 +6949,23 @@ pub struct KonfiansaHistoryRow {
     pub tipo_externo: i32,
 }
 
+/// Envio confirmado do disparo e o aparelho/WhatsApp que enviou (histórico do disparo no Konfiansa).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SentDispatch {
+    pub contact_id: i64,
+    pub campaign_id: i32,
+    pub phone: String,
+    pub sent_ts: i64,
+    pub message: String,
+    pub name: String,
+    /// rowid do ESF_Device que enviou (0 = desconhecido: conversa só com o envio).
+    pub device_id: i64,
+    pub package: String,
+    pub user: i64,
+    /// Número do chip que enviou ('' = desconhecido).
+    pub origem: String,
+}
+
 /// Contato já disparado: campanha mais recente, nome, telefone e primeiro envio (unix).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DispatchedContact {
@@ -7110,15 +7127,46 @@ impl Database {
         stmt.query_map(params![campaign_id, limit], |r| r.get::<_, String>(0)).map(|rows| rows.filter_map(|r| r.ok()).collect()).unwrap_or_default()
     }
 
-    /// Disparos confirmados (sent/replied) enviados entre `desde` (UTC, como SentAt) e `ate_ts` (unix):
-    /// (ContactId, CampaignId, telefone, envio unix, mensagem enviada). Envio incerto (partial) fica de fora.
-    pub fn sent_dispatches_between(&self, desde: &str, ate_ts: i64) -> Result<Vec<(i64, i32, String, i64, String)>, String> {
+    /// Disparos confirmados (sent/replied) enviados entre `desde` (UTC, como SentAt) e `ate_ts` (unix),
+    /// com o aparelho e o WhatsApp que enviaram (para ler as respostas só daquela conversa).
+    /// Envio incerto (partial) fica de fora.
+    pub fn sent_dispatches_between(&self, desde: &str, ate_ts: i64) -> Result<Vec<SentDispatch>, String> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT ContactId, CampaignId, Phone, CAST(strftime('%s', SentAt) AS INTEGER), COALESCE(SentMessage,'') FROM ESF_Contact
+            "SELECT ContactId, CampaignId, Phone, CAST(strftime('%s', SentAt) AS INTEGER), COALESCE(SentMessage,''), COALESCE(ContactName,'') FROM ESF_Contact
              WHERE ExcluidoEm IS NULL AND SentAt IS NOT NULL AND Status IN ('sent','replied') AND SentAt >= ?1
                AND CAST(strftime('%s', SentAt) AS INTEGER) <= ?2 ORDER BY SentAt, ContactId").map_err(|e| e.to_string())?;
-        let rows = stmt.query_map(params![desde, ate_ts], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        let rows = stmt.query_map(params![desde, ate_ts], |r| Ok(SentDispatch {
+            contact_id: r.get(0)?, campaign_id: r.get(1)?, phone: r.get(2)?, sent_ts: r.get(3)?, message: r.get(4)?, name: r.get(5)?,
+            device_id: 0, package: String::new(), user: 0, origem: String::new(),
+        })).map_err(|e| e.to_string())?;
+        let mut out = rows.collect::<Result<Vec<_>>>().map_err(|e| e.to_string())?;
+        let mut origem = conn.prepare(
+            "SELECT a.SourceDeviceId, a.SourcePackage, a.SourceUser, COALESCE(NULLIF(a.SourceNumber,''), c.PhoneNumber, '')
+             FROM ESF_ChipAttempt a LEFT JOIN ESF_Chip c ON c.ChipId=a.ChipId
+             WHERE a.CampaignId=?1 AND a.PhoneDigits=?2 AND a.Outcome='enviado' AND a.SourceDeviceId IS NOT NULL
+             ORDER BY a.AttemptId DESC LIMIT 1").map_err(|e| e.to_string())?;
+        for e in out.iter_mut() {
+            let key = Self::opt_out_key(&e.phone);
+            if let Ok((dev, pkg, user, num)) = origem.query_row(params![e.campaign_id, key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))) {
+                e.device_id = dev;
+                e.package = pkg;
+                e.user = user;
+                e.origem = num;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Respostas capturadas no aparelho `device_id`, no WhatsApp (pacote e usuário Android) que
+    /// enviou, SÓ do telefone `phone_key`, a partir de `since_ts` (unix): (EventId, unix, chave, texto, tipo).
+    pub fn device_replies(&self, device_id: i64, package: &str, user: i64, phone_key: &str, since_ts: i64) -> Result<Vec<(String, i64, String, String, String)>, String> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT EventId, CAST(strftime('%s', ReceivedAt) AS INTEGER), PhoneDigits, Text, Kind FROM ESF_ReplyInbound
+             WHERE DeviceId=?1 AND Package=?2 AND User=?3 AND PhoneDigits=?4 AND CAST(strftime('%s', ReceivedAt) AS INTEGER) >= ?5
+             ORDER BY ReceivedAt, EventId").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![device_id, package, user, phone_key, since_ts], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>>>().map_err(|e| e.to_string())
     }
@@ -7344,12 +7392,27 @@ mod historico_konfiansa_db_tests {
                 conn.execute("INSERT INTO ESF_Contact(CampaignId,ContactName,Phone,Status,SentAt,SentMessage) VALUES(22,'X',?1,?2,?3,'Oi')",
                     params![fone, status, quando]).unwrap();
             }
-            conn.execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Outcome,SourceNumber) VALUES(1,1,22,'21999990001','enviado','5547996271722')", []).unwrap();
+            conn.execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Outcome,SourceNumber,SourceDeviceId,SourcePackage,SourceUser) VALUES(1,1,22,'2199990001','enviado','5547996271722',7,'com.whatsapp.w4b',0)", []).unwrap();
+            // Respostas no aparelho 7: só a do mesmo telefone, no mesmo WhatsApp, depois do envio entra.
+            for (ev, fone, quando, pacote) in [
+                ("r1", "2199990001", "2026-11-27 14:03:00", "com.whatsapp.w4b"),
+                ("r2", "2199990009", "2026-11-27 14:04:00", "com.whatsapp.w4b"),  // outro devedor
+                ("r3", "2199990001", "2026-11-27 14:05:00", "com.whatsapp"),      // outro WhatsApp do aparelho
+                ("r4", "2199990001", "2026-11-27 13:00:00", "com.whatsapp.w4b"),  // antes do envio
+            ] {
+                conn.execute("INSERT INTO ESF_ReplyInbound(EventId,DeviceId,PhoneDigits,ReceivedAt,Text,Package,User,Kind) VALUES(?1,7,?2,?3,'Quem fala?',?4,0,'text')",
+                    params![ev, fone, quando, pacote]).unwrap();
+            }
         }
         let ate = chrono::NaiveDate::from_ymd_opt(2026, 11, 28).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
         let envios = db.sent_dispatches_between("2026-11-26 00:00:00", ate).unwrap();
-        let fones: Vec<&str> = envios.iter().map(|e| e.2.as_str()).collect();
+        let fones: Vec<&str> = envios.iter().map(|e| e.phone.as_str()).collect();
         assert_eq!(fones, vec!["+5521999990001", "+5521999990005"]);
+        let e = &envios[0];
+        assert_eq!((e.device_id, e.package.as_str(), e.user, e.origem.as_str(), e.message.as_str()), (7, "com.whatsapp.w4b", 0, "5547996271722", "Oi"));
+        assert_eq!(envios[1].device_id, 0, "sem tentativa registrada: aparelho desconhecido");
+        let r = db.device_replies(e.device_id, &e.package, e.user, &Database::opt_out_key(&e.phone), e.sent_ts - 60).unwrap();
+        assert_eq!(r.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["r1"]);
         assert!(db.team_phone_keys().contains(&Database::opt_out_key("5547996271722")));
         let key = Database::opt_out_key("+5521999990001");
         assert!(db.create_dispatch_history(&key, "+5521999990001", 22, 1, "interno", "externo", 63).unwrap().is_some());

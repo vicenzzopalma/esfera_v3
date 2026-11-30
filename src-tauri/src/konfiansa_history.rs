@@ -125,7 +125,7 @@ e sem a palavra fatos. Conte o que de fato aconteceu neste caso: o que o devedor
 esclarecido ou encaminhado (ex.: 'Na data de hoje, entramos em contato com o devedor por meio do WhatsApp ..., \
 esclarecemos que o débito se refere a ... e o devedor solicitou ...'); isso é só um exemplo do tom, não um modelo: \
 adapte ao caso. Inclua exatamente a data, os números de telefone, o canal WhatsApp e o resultado. O contato é por \
-mensagem: nunca diga ligação, chamada, telefonema nem ligando. Não acrescente fatos, valores, prazos ou promessas.";
+mensagem: nunca diga ligação, chamada, telefonema nem ligando. Não acrescente fatos, valores, prazos ou promessas. Não mencione robô, IA, automação nem sistema automático, nem taxa de emissão; não fale de valores em dinheiro. Se o devedor não respondeu, registre só o envio da mensagem e que aguardamos o retorno.";
 
 /// Resposta da IA serve para o histórico externo? Mantém data, telefones e o resultado.
 pub fn external_ok(base: &str, tipo: i32, texto: &str) -> bool {
@@ -143,7 +143,9 @@ pub fn external_ok(base: &str, tipo: i32, texto: &str) -> bool {
     let sem_rotulo = !t.contains("fatos") && !t.contains("resultado:") && !t.contains("finalidade:");
     // Dono (19/11): a IA escreveu "chamada telefônica"/"ligando" num contato que foi por mensagem.
     let sem_ligacao = !["chamada", "ligação", "ligações", "ligando", "ligamos", "telefonema"].iter().any(|p| t.contains(p));
+    // Mesmas proibições do externo do PAFIXA (robô, IA, automação, taxa de emissão, valores).
     dados_ok && resultado_ok && sem_rotulo && sem_ligacao && !t.contains("r$") && texto.chars().count() <= 1200
+        && history_text_problem(texto).is_none()
 }
 
 /// Escreve o histórico externo com IA, um provedor depois do outro até um acertar.
@@ -189,73 +191,95 @@ pub fn closing_reason(now: i64, last_ts: i64, opted_out: bool) -> Option<&'stati
 // Histórico do próprio disparo (dono, 30/11: TODO disparo com histórico)
 // ------------------------------------------------------------------
 //
-// A conversa só chega pela Evolution (números 1722/4632). Disparo feito pelos aparelhos e chips
+// A conversa só chegava pela Evolution (números 1722/4632). Disparo feito pelos aparelhos e chips
 // do Esfera nunca aparece lá, então nunca fechava conversa nem virava histórico (campanha 22:
-// 249 envios, 3 históricos). Agora cada envio confirmado vira um histórico próprio, de modelo
-// fixo (a IA nunca escreve), 1 hora depois do envio: se a conversa aparecer na Evolution nesse
-// tempo, quem grava é ela. Um por (telefone, campanha), nunca o tipo 41.
+// 251 envios, 3 históricos). Agora a conversa do disparo é montada no próprio Esfera: a mensagem
+// enviada (ESF_Contact) + as respostas que o aparelho capturou (ESF_ReplyInbound) SÓ daquele
+// contato, no mesmo aparelho e no mesmo WhatsApp que enviou. Formato do dono (30/11):
+// INTERNO = cópia da conversa (como a da Evolution), sem censura de nomes e números;
+// EXTERNO = resumo escrito pela IA a partir da conversa (sem resposta = resumo do envio),
+// conferido antes de gravar. Fecha como a da Evolution: 1 h parada ou logo após o SAIR.
+// Um por (telefone, campanha). Telefone de 2+ devedores: interno (a conversa) em cada processo
+// e externo neutro, de modelo fixo.
 
 /// Motivo do histórico de um envio do disparo.
 pub const MOTIVO_DISPARO: &str = "disparo";
-/// Espera depois do envio antes de virar histórico (quarentena e vez da conversa da Evolution).
-pub const DISPATCH_HISTORY_DELAY_SECS: i64 = SILENCE_SECS;
-/// Limite de tamanho do histórico (a mensagem do disparo vai junto no interno).
-pub const HISTORY_MAX_CHARS: usize = 4000;
+/// Limite do externo (o interno é a conversa inteira).
+pub const HISTORY_MAX_CHARS: usize = 1500;
+/// Limite do interno (conversa).
+pub const INTERNO_MAX_CHARS: usize = 30000;
 
-/// Textos interno e externo do envio (modelo fixo): quando, para qual telefone do devedor e,
-/// no interno, a mensagem enviada. Nunca cita número nosso.
-pub fn build_dispatch_history_texts(enviado: chrono::NaiveDateTime, phone: &str, mensagem: &str) -> (String, String) {
-    let data = enviado.format("%d/%m/%Y").to_string();
-    let fone = fmt_phone(phone);
-    let mut interno = vec![format!("ENVIO REALESS - mensagem de cobrança enviada por WhatsApp em {} às {} para {} (devedor).",
-        data, enviado.format("%H:%M"), fone)];
-    let msg = sem_emoji(mensagem.trim());
-    if !msg.trim().is_empty() {
-        interno.push(String::new());
-        interno.push("Mensagem enviada:".to_string());
-        interno.push(msg.trim().to_string());
+/// Resposta capturada no aparelho: (EventId, unix, chave do telefone, texto, tipo text|media).
+pub type ReplyRow = (String, i64, String, String, String);
+
+/// Conversa do disparo: a mensagem enviada e as respostas SÓ deste contato (lição do item 104:
+/// nunca mensagem de outro número). Resposta de outro telefone ou de antes do envio fica de fora.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_conversation(contact_id: i64, campaign_id: i32, phone: &str, nome: &str, sent_ts: i64, mensagem: &str,
+                             origem: &str, respostas: &[ReplyRow]) -> Vec<WaMessageRow> {
+    let key = Database::opt_out_key(phone);
+    let mut out = vec![WaMessageRow {
+        msg_id: format!("disparo:{}", contact_id), ts: sent_ts, phone_key: key.clone(), phone: phone.to_string(), from_me: true,
+        push_name: String::new(), text: mensagem.to_string(), campaign_id, owner: origem.to_string(),
+    }];
+    let mut vistos = std::collections::HashSet::new();
+    let mut respostas: Vec<&ReplyRow> = respostas.iter()
+        .filter(|(id, ts, fone, _, _)| Database::opt_out_key(fone) == key && *ts >= sent_ts - 60 && vistos.insert(id.clone()))
+        .collect();
+    respostas.sort_by_key(|r| (r.1, r.0.clone()));
+    for (id, ts, _, texto, tipo) in respostas {
+        let texto = if texto.trim().is_empty() && tipo == "media" { "[mídia]".to_string() } else { texto.clone() };
+        if texto.trim().is_empty() { continue; }
+        out.push(WaMessageRow {
+            msg_id: id.clone(), ts: *ts, phone_key: key.clone(), phone: phone.to_string(), from_me: false,
+            push_name: nome.trim().to_string(), text: texto, campaign_id, owner: origem.to_string(),
+        });
     }
-    let externo = format!("Em {}, enviamos mensagem pelo WhatsApp ao telefone do devedor {}, para dar andamento à regularização do débito.", data, fone);
-    (sem_emoji(&interno.join("\n")), sem_emoji(&externo))
+    out
 }
 
-/// Interno do disparo sem a mensagem enviada: quando o telefone é de mais de um devedor, a
-/// mensagem (que traz o nome de um deles) não vai para o processo do outro.
-pub fn interno_sem_mensagem(interno: &str) -> String {
-    interno.split("\n\nMensagem enviada:").next().unwrap_or(interno).trim_end().to_string()
+/// Externo neutro (telefone de mais de um devedor): só o envio, sem nada do que foi conversado.
+pub fn neutral_external(enviado: chrono::NaiveDate, phone: &str) -> String {
+    format!("Em {}, enviamos mensagem pelo WhatsApp ao telefone {}, para dar andamento à regularização do débito.",
+        enviado.format("%d/%m/%Y"), fmt_phone(phone))
 }
 
-/// Problema que impede gravar o texto (None = pode gravar): vazio, "None", grande demais ou
-/// palavra proibida (robô, IA, inteligência artificial, taxa de emissão).
+/// Problema que impede gravar o EXTERNO (None = pode gravar): vazio, "None", grande demais,
+/// fora do Latin-1 ou palavra proibida (robô, bot, IA, automação, inteligência artificial,
+/// taxa de emissão, valores).
 pub fn history_text_problem(texto: &str) -> Option<String> {
     if texto.trim().is_empty() { return Some("texto vazio".into()); }
     if texto.split(|c: char| !c.is_alphanumeric()).any(|w| w == "None" || w == "null") { return Some("campo vazio (None/null)".into()); }
     if texto.chars().count() > HISTORY_MAX_CHARS { return Some(format!("texto com mais de {} caracteres", HISTORY_MAX_CHARS)); }
+    if texto.chars().any(|c| c as u32 > 0xFF) { return Some("caractere fora do Latin-1 (emoji?)".into()); }
     let t = texto.to_lowercase();
     let palavras: Vec<&str> = t.split(|c: char| !c.is_alphanumeric()).collect();
-    if palavras.iter().any(|w| matches!(*w, "robô" | "robo" | "robôs" | "robos" | "bot")) { return Some("palavra proibida: robô".into()); }
-    if texto.split(|c: char| !c.is_alphanumeric()).any(|w| w == "IA" || w == "AI") || t.contains("inteligência artificial") || t.contains("inteligencia artificial") {
+    if palavras.iter().any(|w| matches!(*w, "robô" | "robo" | "robôs" | "robos" | "bot" | "chatbot") || w.starts_with("automa")) {
+        return Some("palavra proibida: robô/automação".into());
+    }
+    if texto.split(|c: char| !c.is_alphanumeric()).any(|w| w == "IA" || w == "AI" || w == "ia") || t.contains("i.a.")
+        || t.contains("inteligência artificial") || t.contains("inteligencia artificial") {
         return Some("palavra proibida: IA".into());
     }
     if t.contains("taxa de emissão") || t.contains("taxa de emissao") { return Some("palavra proibida: taxa de emissão".into()); }
+    if t.contains("r$") || palavras.iter().any(|w| matches!(*w, "reais" | "centavos")) { return Some("fala de valores".into()); }
     None
 }
 
-/// Envios que viram histórico agora: confirmados, com telefone válido do devedor (nunca nosso),
-/// sem histórico da mesma campanha e sem conversa da Evolution ainda aberta (ela grava a conversa).
+/// Envios que entram na rodada: telefone válido do devedor (nunca nosso), sem histórico da mesma
+/// campanha e sem conversa da Evolution ainda aberta (ela grava a conversa). Um por (telefone, campanha).
 pub fn dispatches_to_record(
-    envios: &[(i64, i32, String, i64, String)],
+    envios: &[crate::db::SentDispatch],
     ja_tem: &std::collections::HashSet<(String, i32)>,
     conversa_aberta: &std::collections::HashSet<String>,
     nossos: &std::collections::HashSet<String>,
-) -> Vec<(String, i32, String, i64, String)> {
+) -> Vec<crate::db::SentDispatch> {
     let mut vistos = std::collections::HashSet::new();
-    envios.iter().filter_map(|(_, campanha, phone, ts, msg)| {
-        let key = Database::opt_out_key(phone);
-        if key.len() < 10 || nossos.contains(&key) || conversa_aberta.contains(&key) { return None; }
-        if ja_tem.contains(&(key.clone(), *campanha)) || !vistos.insert((key.clone(), *campanha)) { return None; }
-        Some((key, *campanha, phone.clone(), *ts, msg.clone()))
-    }).collect()
+    envios.iter().filter(|e| {
+        let key = Database::opt_out_key(&e.phone);
+        key.len() >= 10 && !nossos.contains(&key) && !conversa_aberta.contains(&key)
+            && !ja_tem.contains(&(key.clone(), e.campaign_id)) && vistos.insert((key, e.campaign_id))
+    }).cloned().collect()
 }
 
 /// Literal SQL só com ASCII (acentos viram NCHAR, quebras CHAR(13)+CHAR(10)): o texto passa
@@ -529,8 +553,9 @@ fn confer_history(processo: i64, numero: i64, aprovado: &str) -> Result<(), Stri
 /// gravação de disparo até o Esfera reabrir (o dono vê "bloqueado" no registro e no log).
 static DISJUNTOR_DISPARO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Grava o histórico de um envio do disparo: valida, grava interno e externo no mesmo tipo
-/// (63 em cobrança, 100 fora; nunca 41) e confere cada um. Devolve (status, processos, erro).
+/// Grava o histórico de um envio do disparo: valida, grava o interno (a conversa, tipo 63 em
+/// cobrança e 100 fora; nunca 41) e o externo (tipo do resultado: 85/99/100) e confere cada um.
+/// Telefone de 2+ devedores: a conversa em cada processo e o externo neutro. Devolve (status, processos, erro).
 fn write_dispatch_history(db: &Database, h: &KonfiansaHistoryRow) -> (String, String, String) {
     use std::sync::atomic::Ordering;
     if DISJUNTOR_DISPARO.load(Ordering::SeqCst) {
@@ -545,13 +570,15 @@ fn write_dispatch_history(db: &Database, h: &KonfiansaHistoryRow) -> (String, St
     if key.len() < 10 || db.team_phone_keys().contains(&key) {
         return bloquear(format!("Telefone {} não é de devedor (vazio ou número nosso).", fmt_phone(&h.phone)));
     }
-    for t in [&h.texto, &h.texto_externo] {
-        if let Some(p) = history_text_problem(t) { return bloquear(format!("Texto barrado: {}.", p)); }
+    let interno = sem_emoji(&h.texto);
+    if interno.trim().is_empty() || interno.chars().count() > INTERNO_MAX_CHARS {
+        return bloquear("Interno vazio ou grande demais.".into());
     }
     let digitos = |s: &str| s.chars().filter(|c| c.is_ascii_digit()).collect::<String>();
     let fone_txt = digitos(&fmt_phone(&h.phone));
-    if !digitos(&h.texto_externo).contains(&fone_txt) || !digitos(&h.texto).contains(&fone_txt) {
-        return bloquear("Texto não cita o telefone do devedor deste envio.".into());
+    // Título da conversa: "ENVIO REALESS ... para <telefone deste devedor> (devedor)".
+    if !digitos(interno.lines().next().unwrap_or("")).ends_with(&fone_txt) {
+        return bloquear("Interno não é a conversa deste telefone.".into());
     }
     let credor = match campaign_credor(db, h.campaign_id) { Ok(c) => c, Err(e) => return ("erro".into(), h.processos.clone(), e) };
     let rows = match processes_for(&[h.phone.clone()], Some(credor)) { Ok(r) => r, Err(e) => return ("erro".into(), h.processos.clone(), e) };
@@ -559,17 +586,21 @@ fn write_dispatch_history(db: &Database, h: &KonfiansaHistoryRow) -> (String, St
     if alvo.is_empty() {
         return ("sem_processo".into(), String::new(), format!("Telefone {} sem processo do credor {} no Konfiansa.", fmt_phone(&h.phone), credor));
     }
+    let dia = chrono::DateTime::from_timestamp(h.first_ts, 0).unwrap_or_default().with_timezone(&chrono::Local).date_naive();
+    let neutro = alvo.len() > 1;
+    let externo = if neutro { neutral_external(dia, &h.phone) } else { sem_emoji(&h.texto_externo) };
+    if let Some(p) = history_text_problem(&externo) { return bloquear(format!("Externo barrado: {}.", p)); }
+    if !digitos(&externo).contains(&fone_txt) { return bloquear("Externo não cita o telefone do devedor deste envio.".into()); }
     let cfg = crate::config::load_config();
     let usuario: String = cfg.konfiansa_logon.trim().to_uppercase().chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')).collect();
     let usuario = if usuario.is_empty() { "AUTOMACAO".to_string() } else { usuario };
-    let interno = sem_emoji(&if alvo.len() > 1 { interno_sem_mensagem(&h.texto) } else { h.texto.clone() });
-    let externo = sem_emoji(&h.texto_externo);
     let mut feitos: Vec<String> = Vec::new();
     for p in alvo {
-        let tipo = match process_situation(p.processo) { Ok(s) => cadence_history_type(s), Err(e) => return ("erro".into(), feitos.join(";"), e) };
+        let tipo_interno = match process_situation(p.processo) { Ok(s) => cadence_history_type(s), Err(e) => return ("erro".into(), feitos.join(";"), e) };
+        let tipo_externo = if neutro || h.tipo_externo <= 0 { tipo_interno } else { h.tipo_externo };
         let mut item = format!("{}", p.processo);
-        for (externo_flag, texto) in [(false, &interno), (true, &externo)] {
+        for (externo_flag, tipo, texto) in [(false, tipo_interno, &interno), (true, tipo_externo, &externo)] {
             let n = match insert_once(p.processo, tipo, externo_flag, &sql_text(texto), &usuario) {
                 Ok(n) => n,
                 Err(e) => return ("erro".into(), feitos.join(";"), e),
@@ -585,21 +616,32 @@ fn write_dispatch_history(db: &Database, h: &KonfiansaHistoryRow) -> (String, St
     ("gravado".into(), feitos.join(";"), String::new())
 }
 
-/// Põe na fila os envios do disparo que ainda não têm histórico (a partir de `konfiansa_disparo_desde`).
-fn enqueue_dispatch_histories(db: &Database, now: i64) -> Result<usize, String> {
+/// Fecha as conversas do disparo prontas (a partir de `konfiansa_disparo_desde`): interno = a
+/// conversa, externo = resumo da IA (sem IA que acerte, tenta de novo no próximo minuto).
+async fn enqueue_dispatch_histories(db: &Arc<Database>, now: i64) -> Result<usize, String> {
     let desde = crate::config::load_config().konfiansa_disparo_desde.trim().to_string();
     if desde.is_empty() { return Ok(0); }
-    let envios = db.sent_dispatches_between(&desde, now - DISPATCH_HISTORY_DELAY_SECS)?;
+    let envios = db.sent_dispatches_between(&desde, now - OPT_OUT_GRACE_SECS)?;
     if envios.is_empty() { return Ok(0); }
     let ja_tem = db.konfiansa_history_keys()?;
     let abertas: std::collections::HashSet<String> = db.open_wa_conversations()?.into_iter().map(|c| c.0).collect();
     let nossos = db.team_phone_keys();
     let mut n = 0;
-    for (key, campanha, phone, ts, msg) in dispatches_to_record(&envios, &ja_tem, &abertas, &nossos) {
-        let enviado = chrono::DateTime::from_timestamp(ts, 0).unwrap_or_default().with_timezone(&chrono::Local).naive_local();
-        let (interno, externo) = build_dispatch_history_texts(enviado, &phone, &msg);
-        if let Some(id) = db.create_dispatch_history(&key, &phone, campanha, ts, &interno, &externo, TIPO_REGUA_COBRANCA)? {
-            println!("[KONFIANSA] Disparo para {} (campanha {}): histórico {} pendente.", fmt_phone(&phone), campanha, id);
+    for e in dispatches_to_record(&envios, &ja_tem, &abertas, &nossos) {
+        let key = Database::opt_out_key(&e.phone);
+        let respostas = if e.device_id > 0 { db.device_replies(e.device_id, &e.package, e.user, &key, e.sent_ts - 60)? } else { Vec::new() };
+        let conversa = dispatch_conversation(e.contact_id, e.campaign_id, &e.phone, &e.name, e.sent_ts, &e.message, &e.origem, &respostas);
+        let last = conversa.iter().map(|m| m.ts).max().unwrap_or(e.sent_ts);
+        let opted = db.opted_out_since(&key, e.sent_ts - 300);
+        let Some(motivo) = closing_reason(now, last, opted) else { continue };
+        let (base, tipo) = build_external(&e.origem, motivo, &conversa);
+        let externo = match external_by_ai(db, e.campaign_id, &base, tipo, &conversa_para_ia(&conversa)).await {
+            Ok(t) => t,
+            Err(err) => { eprintln!("[KONFIANSA] disparo {}: {}", fmt_phone(&e.phone), err); continue; }
+        };
+        let interno = build_text(&e.origem, &conversa);
+        if let Some(id) = db.create_dispatch_history(&key, &e.phone, e.campaign_id, e.sent_ts, &interno, &externo, tipo)? {
+            println!("[KONFIANSA] Disparo para {} (campanha {}, {}): histórico {} pendente.", fmt_phone(&e.phone), e.campaign_id, motivo, id);
             n += 1;
         }
     }
@@ -752,7 +794,7 @@ async fn tick(db: &Arc<Database>) -> Result<(), String> {
     }
 
     // Envio pelos aparelhos (sem conversa na Evolution) também vira histórico.
-    if let Err(e) = enqueue_dispatch_histories(db, now) { eprintln!("[KONFIANSA] fila do disparo: {}", e); }
+    if let Err(e) = enqueue_dispatch_histories(db, now).await { eprintln!("[KONFIANSA] fila do disparo: {}", e); }
 
     for h in db.konfiansa_histories_due()? {
         let db2 = db.clone();
@@ -1027,42 +1069,70 @@ mod cadence_history_tests {
         assert!(cadence_history_plan_on(dia, 48, "45d", "5575988052539", &titulos()).is_empty(), "estágio desconhecido não grava");
     }
 
-    // ---- Histórico do disparo (campanha 22: 249 envios, só 3 históricos) ----
+    // ---- Histórico do disparo (campanha 22: 251 envios, só 3 históricos) ----
 
-    #[test]
-    fn historico_do_disparo_modelo_fixo_com_telefone_do_devedor_e_mensagem() {
-        let enviado = chrono::NaiveDate::from_ymd_opt(2026, 11, 27).unwrap().and_hms_opt(14, 5, 0).unwrap();
-        let (interno, externo) = build_dispatch_history_texts(enviado, "+5521999998811",
-            "Oi A L Lopes, tudo bem? \u{1F44B}\n\nTemos uma opção disponível para você hoje!");
-        assert!(interno.starts_with("ENVIO REALESS - mensagem de cobrança enviada por WhatsApp em 27/11/2026 às 14:05 para (21) 99999-8811 (devedor)."), "{}", interno);
-        assert!(interno.contains("Mensagem enviada:\nOi A L Lopes, tudo bem?"));
-        assert_eq!(sem_emoji(&interno), interno, "sem emoji");
-        assert_eq!(externo, "Em 27/11/2026, enviamos mensagem pelo WhatsApp ao telefone do devedor (21) 99999-8811, para dar andamento à regularização do débito.");
-        assert_eq!(history_text_problem(&interno), None);
-        assert_eq!(history_text_problem(&externo), None);
-        // Sem a mensagem, o interno fica só com a linha do envio.
-        let (so_linha, _) = build_dispatch_history_texts(enviado, "5521999998811", "  ");
-        assert!(!so_linha.contains("Mensagem enviada"));
-        // Telefone de mais de um devedor: o nome da mensagem não vai para o processo do outro.
-        assert_eq!(interno_sem_mensagem(&interno), so_linha);
-        assert!(!interno_sem_mensagem(&interno).contains("Lopes"));
+    fn resp(id: &str, ts: i64, fone: &str, texto: &str) -> ReplyRow {
+        (id.into(), ts, fone.into(), texto.into(), "text".into())
     }
 
     #[test]
-    fn texto_com_palavra_proibida_vazio_ou_none_nao_grava() {
+    fn conversa_do_disparo_so_com_mensagens_deste_contato() {
+        let envio = 1_796_000_000;
+        let respostas = vec![
+            resp("b", envio + 120, "2199998811", "Quem fala?"),
+            resp("x", envio + 130, "2199990000", "Mensagem de OUTRO devedor"),   // item 104: nunca entra
+            resp("a", envio + 60, "2199998811", "Boa tarde"),
+            resp("a", envio + 60, "2199998811", "Boa tarde"),                    // repetida
+            resp("v", envio - 3600, "2199998811", "Conversa antiga"),            // antes do envio
+            ("m".into(), envio + 200, "2199998811".into(), "".into(), "media".into()),
+        ];
+        let c = dispatch_conversation(9, 22, "+5521999998811", "Maria da Silva Lopes", envio, "Oi Maria, tudo bem?", "", &respostas);
+        assert_eq!(c.iter().map(|m| (m.from_me, m.text.as_str())).collect::<Vec<_>>(),
+            vec![(true, "Oi Maria, tudo bem?"), (false, "Boa tarde"), (false, "Quem fala?"), (false, "[mídia]")]);
+        assert!(c.iter().all(|m| m.phone_key == "2199998811" && m.campaign_id == 22));
+        // Interno = cópia da conversa, com nome e telefone completos (dono, 30/11: sem censura).
+        let interno = build_text("", &c);
+        assert!(interno.starts_with("ENVIO REALESS para (21) 99999-8811 (devedor)"), "{}", interno);
+        assert!(interno.contains("Maria da Silva Lopes: Quem fala?") && interno.contains("REALESS: Oi Maria, tudo bem?"));
+        assert!(!interno.contains("OUTRO devedor"));
+        // Sem resposta: fatos do envio para a IA, tipo EM COBRANÇA.
+        let so_envio = dispatch_conversation(9, 22, "+5521999998811", "Maria", envio, "Oi", "", &[]);
+        let (fatos, tipo) = build_external("", "silencio", &so_envio);
+        assert_eq!(tipo, TIPO_EM_COBRANCA);
+        assert!(fatos.contains("(21) 99999-8811") && fatos.contains("não respondeu"));
+        let (_, tipo_resp) = build_external("", "silencio", &c);
+        assert_eq!(tipo_resp, TIPO_CONTATO_EFETIVO);
+    }
+
+    #[test]
+    fn externo_neutro_para_telefone_de_mais_de_um_devedor() {
+        let dia = chrono::NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        let t = neutral_external(dia, "+5521999998811");
+        assert_eq!(t, "Em 27/11/2026, enviamos mensagem pelo WhatsApp ao telefone (21) 99999-8811, para dar andamento à regularização do débito.");
+        assert_eq!(history_text_problem(&t), None);
+    }
+
+    #[test]
+    fn externo_com_palavra_proibida_vazio_ou_none_nao_grava() {
         let longo = "x".repeat(HISTORY_MAX_CHARS + 1);
         for ruim in ["", "   ", "Mensagem enviada pelo robô da Realess", "Atendimento feito por IA.", "resposta da inteligência artificial",
-                     "cobramos a taxa de emissão do boleto", "telefone None", longo.as_str()] {
+                     "cobramos a taxa de emissão do boleto", "telefone None", "envio automático", "débito de R$ 100,00",
+                     "Contato feito \u{2705}", longo.as_str()] {
             assert!(history_text_problem(ruim).is_some(), "devia barrar: {:?}", ruim.chars().take(40).collect::<String>());
         }
         // "dia", "iniciativa" e "via" não são a palavra IA.
         assert_eq!(history_text_problem("Na data de hoje, via WhatsApp, por iniciativa do credor, dia 27."), None);
+        // A conferência da resposta da IA usa as mesmas proibições.
+        let (base, tipo) = build_external("", "silencio", &[m(1_796_000_000, true, "R", "Oi")]);
+        assert!(!external_ok(&base, tipo, "Enviamos pelo robô mensagem ao (47) 99683-4632; aguardamos o retorno."));
     }
 
     #[test]
     fn so_envio_de_devedor_sem_historico_nem_conversa_aberta_e_sem_repetir() {
         use std::collections::HashSet;
-        let e = |id: i64, camp: i32, fone: &str| (id, camp, fone.to_string(), 1000 + id, "Oi".to_string());
+        let e = |id: i64, camp: i32, fone: &str| crate::db::SentDispatch {
+            contact_id: id, campaign_id: camp, phone: fone.into(), sent_ts: 1000 + id, message: "Oi".into(), name: String::new(),
+            device_id: 0, package: String::new(), user: 0, origem: String::new() };
         let envios = vec![
             e(1, 22, "+5521999990001"),  // bom
             e(2, 22, "+5547996271722"),  // número nosso (1722): nunca
@@ -1076,7 +1146,7 @@ mod cadence_history_tests {
         let abertas: HashSet<String> = [Database::opt_out_key("+5521999990004")].into_iter().collect();
         let nossos: HashSet<String> = [Database::opt_out_key("5547996271722")].into_iter().collect();
         let fila = dispatches_to_record(&envios, &ja_tem, &abertas, &nossos);
-        assert_eq!(fila.iter().map(|f| (f.2.as_str(), f.1)).collect::<Vec<_>>(), vec![("+5521999990001", 22), ("+5521999990001", 23)]);
+        assert_eq!(fila.iter().map(|f| (f.phone.as_str(), f.campaign_id)).collect::<Vec<_>>(), vec![("+5521999990001", 22), ("+5521999990001", 23)]);
     }
 
     #[test]
