@@ -24,6 +24,7 @@ pub mod presence_server;
 pub mod protocol;
 pub mod scrcpy_manager;
 mod session;
+mod single_instance;
 pub mod session_manager;
 mod spintax;
 mod tunnel_server;
@@ -78,6 +79,11 @@ pub fn run() {
         diag(&format!("PANIC DETECTADO: {:?}", info));
         commands::log_connect(&format!("[CONNECT] PANIC DETECTADO NO PROCESSO: {:?}", info));
     }));
+    // Antes do banco e dos vigias: uma 2ª abertura não pode disparar nem mexer em aparelho (Item 106).
+    let Some(instancia) = single_instance::adquirir(single_instance::PORTA) else {
+        diag("Esfera já aberto: janela existente chamada; encerrando esta abertura.");
+        return;
+    };
     diag("ETAPA [1] main/run iniciado");
     let db_path = get_db_path();
     let db = match Database::init(&db_path) {
@@ -127,6 +133,15 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
             diag("ETAPA [4] setup iniciado");
+            let janela = app.handle().clone();
+            instancia.ao_reabrir(move || {
+                use tauri::Manager;
+                if let Some(w) = janela.get_webview_window("main") {
+                    let _ = w.unminimize();
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            });
             let caps = adb_manager::AdbManager::get_hardware_capabilities();
             let hwid = adb_manager::AdbManager::get_hardware_uuid();
             println!("[Esfera v3 HPC Engine] HWID: {}", hwid);
