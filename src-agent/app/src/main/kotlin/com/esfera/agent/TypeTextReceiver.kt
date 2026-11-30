@@ -17,7 +17,7 @@ import com.esfera.agent.accessibility.EsferaAccessibilityService
  *
  * Responde pelo código de resultado do broadcast ordenado (o `am broadcast` imprime
  * "Broadcast completed: result=N"): 1 aceito, 2 acessibilidade inativa, 3 sem campo editável,
- * 4 argumentos inválidos, 5 ocupado digitando outro pedido, 6 conversa errada (extra `expect` com o número
+ * 4 argumentos inválidos, 5 ocupado digitando outro pedido, 7 sem conversa na tela, 6 conversa errada (extra `expect` com o número
  * alvo e o cabeçalho do WhatsApp não prova esse número: grupo, outro número, contato com nome).
  * O fim da digitação é anunciado no logcat (tag EsferaTyping): "TYPED <id> OK" ou "TYPED <id> FAIL <motivo>".
  */
@@ -95,7 +95,8 @@ class TypeTextReceiver : BroadcastReceiver() {
             // Nunca digitar numa conversa que não seja a do alvo (incidente de 30/11).
             val motivo = try { service.conversationMismatch(expect) } catch (e: Exception) { "erro_leitura" }
             if (motivo != null) {
-                resultCode = 6
+                // 7 = sem conversa na tela (não pausa como "errada"); 6 = conversa errada provada.
+                resultCode = if (motivo in setOf("tela_ilegivel", "cabecalho_ausente")) 7 else 6
                 Log.w(TAG, "TYPED $id FAIL conversa_errada $motivo")
                 return
             }

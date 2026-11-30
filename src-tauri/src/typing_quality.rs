@@ -105,18 +105,20 @@ impl Database {
         });
         let mut connection = self.pooled_conn()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let _ = tx.execute("ALTER TABLE ESF_TypingEvent ADD COLUMN Detail TEXT", []);  // diagnóstico (30/11)
+        let detail: Option<String> = (!details.trim().is_empty()).then(|| details.chars().take(300).collect());
         let added = tx.execute(
             "INSERT INTO ESF_TypingEvent
-             (DeviceKey, OperationId, Stage, Outcome, Ime, Cleanup, Graphemes, Touches, Corrections, Fallbacks, Invalidations)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             (DeviceKey, OperationId, Stage, Outcome, Ime, Cleanup, Graphemes, Touches, Corrections, Fallbacks, Invalidations, Detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(DeviceKey, OperationId) DO UPDATE SET
                 RecordedAt = excluded.RecordedAt, Outcome = excluded.Outcome, Ime = excluded.Ime,
                 Cleanup = excluded.Cleanup, Graphemes = excluded.Graphemes, Touches = excluded.Touches,
                 Corrections = excluded.Corrections, Fallbacks = excluded.Fallbacks,
-                Invalidations = excluded.Invalidations
+                Invalidations = excluded.Invalidations, Detail = excluded.Detail
              WHERE ESF_TypingEvent.Outcome = 'START'",
             params![key, id, stage, outcome, ime, cleanup, number("grafemas"), number("toques"),
-                number("correcoes"), number("fallbacks"), number("invalidacoes")],
+                number("correcoes"), number("fallbacks"), number("invalidacoes"), detail],
         )?;
         let mut paused = None;
         if added != 0 {
@@ -148,6 +150,33 @@ mod trava_conversa_tests {
         let path = std::env::temp_dir().join(format!("esfera_trava_conversa_{}_{}.db", tag, std::process::id()));
         let _ = std::fs::remove_file(&path);
         Database::init(path.to_string_lossy().as_ref()).expect("db")
+    }
+
+    /// Ap3, 30/11: "sem conversa na tela" não é conversa errada; só 3 seguidas pausam, e o detalhe fica gravado.
+    #[test]
+    fn sem_conversa_pausa_so_na_terceira_e_grava_o_detalhe() {
+        let db = temp_db("nochat");
+        let key = "1:hardware:ESF-NOCHAT";
+        assert_eq!(db.record_typing_event(key, "n1", "chat", "NOCHAT", "momento=antes_de_enviar cabecalho=- tela=w4b/HomeActivity").unwrap(), None);
+        assert_eq!(db.record_typing_event(key, "n2", "chat", "NOCHAT", "").unwrap(), None);
+        assert!(db.typing_block_reason(key).unwrap().is_none(), "duas sem conversa não pausam mais");
+        let pausa = db.record_typing_event(key, "n3", "chat", "NOCHAT", "").unwrap().expect("terceira pausa");
+        assert!(pausa.contains("sem a conversa aberta"), "{}", pausa);
+        let detalhe: Option<String> = db.pooled_conn().unwrap().query_row(
+            "SELECT Detail FROM ESF_TypingEvent WHERE OperationId='n1'", [], |r| r.get(0)).unwrap();
+        assert!(detalhe.unwrap().contains("HomeActivity"));
+    }
+
+    #[test]
+    fn sem_conversa_no_meio_nao_completa_duas_erradas() {
+        let db = temp_db("misto");
+        let key = "1:hardware:ESF-MISTO";
+        db.record_typing_event(key, "m1", "chat", "FAIL", "").unwrap();
+        db.record_typing_event(key, "m2", "chat", "NOCHAT", "").unwrap();
+        assert!(db.typing_block_reason(key).unwrap().is_none());
+        db.record_typing_event(key, "m3", "chat", "FAIL", "").unwrap();
+        assert!(db.typing_block_reason(key).unwrap().is_none());
+        assert!(db.record_typing_event(key, "m4", "chat", "FAIL", "").unwrap().is_some());
     }
 
     /// Duas conversas erradas seguidas pausam o aparelho; uma certa no meio zera a sequência.

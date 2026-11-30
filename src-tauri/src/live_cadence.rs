@@ -1205,7 +1205,7 @@ pub async fn send_approved_items(db: Arc<Database>) -> Result<usize, String> {
             }
             // Nada foi digitado (vez na rede, teto, descanso, limite, freio, aparelho ocupado): o item
             // continua aprovado e só este aparelho sai da vez; o próximo item vai por outro.
-            Err(e) if e.starts_with(crate::dispatcher::CADENCE_WAIT_PREFIX) => {
+            Err(e) if e.starts_with(crate::dispatcher::CADENCE_WAIT_PREFIX) || e.starts_with("APARELHO:") => {
                 crate::dispatcher::cadence_bench_device(&serial, 120);
                 db.live_cadence_log("info", "aparelho_espera", &format!("processo {}: {} {}", item.processo, device.name, e));
             }

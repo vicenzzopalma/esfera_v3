@@ -14,6 +14,10 @@ WITH recent AS (
 SELECT CASE
     WHEN (SELECT COUNT(*) FROM streak WHERE Outcome = 'FAIL') = 2 AND ?2 = 'chat'
         THEN 'duas conversas erradas seguidas: o WhatsApp abriu conversa que não era a do número'
+    WHEN ?2 = 'chat' AND (SELECT COUNT(*) FROM (
+            SELECT Outcome FROM recent WHERE Stage = 'chat' AND Outcome <> 'START' ORDER BY EventId DESC LIMIT 3
+        ) WHERE Outcome = 'NOCHAT') = 3
+        THEN 'três vezes seguidas sem a conversa aberta na tela (a busca não abre a conversa)'
     WHEN (SELECT COUNT(*) FROM streak WHERE Outcome = 'FAIL') = 2
         THEN 'duas falhas consecutivas'
     WHEN (SELECT SUM(Invalidations) FROM recent WHERE RecordedAt >= strftime('%s','now') - 600) >= 3

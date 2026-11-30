@@ -1622,6 +1622,7 @@ impl AdbManager {
             5 => Err("O agente ainda está digitando outra mensagem neste aparelho".to_string()),
             6 => Err(format!("{} {} o agente viu outra conversa aberta (grupo, outro número ou contato com nome); nada foi digitado",
                 Self::DIGITACAO_FAIL_PREFIX, Self::CONVERSA_ERRADA)),
+            7 => Err(format!("{} o agente não viu a conversa aberta na tela; nada foi digitado", Self::SEM_CONVERSA)),
             _ => {
                 println!(
                     "[DIGITACAO] Agente sem receptor de digitação em {} (APK antigo?): {}",
@@ -1887,7 +1888,12 @@ impl AdbManager {
             // Conversa errada vista pelo agente: nada foi digitado e não há contorno por ADB.
             Err(e) if e.contains(Self::CONVERSA_ERRADA) => {
                 Self::persist_typing(typing, &id, stage, "FAIL", "")?;
-                Self::persist_typing(typing, &format!("{}c", id), "chat", "FAIL", "")?;
+                Self::persist_typing(typing, &format!("{}c", id), "chat", "FAIL", "momento=agente")?;
+                return Err(e);
+            }
+            Err(e) if e.starts_with(Self::SEM_CONVERSA) => {
+                Self::persist_typing(typing, &id, stage, "NOCHAT", "")?;
+                Self::persist_typing(typing, &format!("{}c", id), "chat", "NOCHAT", "momento=agente")?;
                 return Err(e);
             }
             Err(e) if typing.is_none() => return Err(e),
@@ -5621,6 +5627,14 @@ impl AdbManager {
         if parts.is_empty() {
             return Err("Mensagem vazia".to_string());
         }
+        // Ap2, 30/11: com a tela de bloqueio cada tentativa falhava (e o uiautomator derrubava o agente).
+        // Tela bloqueada = o aparelho sai da vez e o contato continua pendente; ninguém conta falha dele.
+        if Self::keyguard_locked(serial) {
+            if let Some(typing) = typing {
+                crate::typing_quality::notify(typing.device, "tela bloqueada no aparelho: desbloqueie para voltar ao disparo");
+            }
+            return Err(format!("{} tela bloqueada no aparelho {}; desbloqueie para ele voltar ao disparo", Self::TELA_BLOQUEADA, serial));
+        }
         let tail = digits[digits.len() - 8..].to_string();
         let (pkg, user_id) = match package {
             Some(p) => (p, Self::active_whatsapp_user_for_pkg(serial, p)),
@@ -5961,7 +5975,7 @@ impl AdbManager {
 
         // Trava 1: antes de tocar no campo e digitar, a conversa aberta tem de ser a do número.
         let initial = Self::ui_dump(serial);
-        Self::guard_target_chat(&initial, digits, typing, "antes de digitar")?;
+        Self::guard_target_chat(serial, &initial, digits, typing, "antes de digitar")?;
         if text.trim().is_empty() || text.chars().count() > 1500 {
             return Err("A mensagem deve conter entre 1 e 1500 caracteres".into());
         }
@@ -5991,7 +6005,7 @@ impl AdbManager {
             if ready(&again) { before = again; }
         }
         // Trava 2: a mesma árvore que mostra o texto e o botão prova o destinatário antes de Enviar.
-        Self::guard_target_chat(&before, digits, typing, "antes de enviar")?;
+        Self::guard_target_chat(serial, &before, digits, typing, "antes de enviar")?;
         let nodes = Self::ui_nodes(&before);
         let draft = nodes.iter().find(|n| Self::whatsapp_node(n) && Self::wa_rid(n, "entry"))
             .ok_or("O campo da mensagem não está disponível; envio cancelado")?;
@@ -6239,7 +6253,23 @@ impl AdbManager {
                 Self::soft_tap(serial, x, y)?;
                 let d = Self::calculate_gaussian_delay(1100, 1600);
                 std::thread::sleep(Duration::from_millis(d as u64));
-                Ok(true)
+                // Ap3 (w4b), 30/11: a busca dizia OK e a tela ficava na lista de conversas. Só é OK com a
+                // conversa aberta (cabeçalho ou campo de mensagem, sem o campo da busca); senão, um 2º toque.
+                for tentativa in 0..2 {
+                    let deadline = Instant::now() + Duration::from_secs(4);
+                    while Instant::now() < deadline {
+                        if Self::conversation_opened(&Self::ui_dump(serial), pkg) { return Ok(true); }
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
+                    if tentativa == 0 {
+                        println!("[BUSCA] Toquei no resultado de {} e a conversa não abriu; tocando de novo.", digits);
+                        Self::soft_tap(serial, x, y)?;
+                        std::thread::sleep(Duration::from_millis(Self::calculate_gaussian_delay(1100, 1600) as u64));
+                    }
+                }
+                println!("[BUSCA] A conversa de {} não abriu depois de tocar no resultado.", digits);
+                Self::wa_close_search(serial, pkg);
+                Ok(false)
             }
             None => {
                 println!("[BUSCA] {} não apareceu na busca do WhatsApp em 20 s.", digits);
@@ -6247,6 +6277,13 @@ impl AdbManager {
                 Ok(false)
             }
         }
+    }
+
+    /// A tela é uma conversa aberta do `pkg`: cabeçalho de conversa, ou campo de mensagem sem a busca aberta.
+    fn conversation_opened(xml: &str, pkg: &str) -> bool {
+        let nodes = Self::ui_nodes(xml);
+        let tem = |id: &str| nodes.iter().any(|n| n.rid == format!("{}:id/{}", pkg, id));
+        tem("conversation_contact_name") || tem("conversation_name") || (tem("entry") && !tem("search_input"))
     }
 
     /// Tela realmente em primeiro plano. O `dumpsys window` do Multilaser F Pro 2 repete uma janela
@@ -6449,7 +6486,7 @@ impl AdbManager {
 
     fn ui_dump_uiautomator_until(serial: &str, deadline: Instant) -> String {
         let budget = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(12));
-        if budget.is_zero() { return String::new(); }
+        if budget.is_zero() || Self::uiautomator_unsafe(serial) { return String::new(); }
         Self::execute_shell_for(serial,
             "rm -f /sdcard/esf_ui.xml; uiautomator dump /sdcard/esf_ui.xml >/dev/null 2>&1; cat /sdcard/esf_ui.xml 2>/dev/null", budget).unwrap_or_default()
     }
@@ -6574,6 +6611,51 @@ impl AdbManager {
     }
 
     pub(crate) const CONVERSA_ERRADA: &'static str = "CONVERSA_ERRADA:";
+    /// Prefixo de "aparelho indisponível" que o dispatcher e a Régua já tratam sem culpar o contato.
+    pub(crate) const TELA_BLOQUEADA: &'static str = "APARELHO: TELA_BLOQUEADA:";
+
+    /// Tela de bloqueio visível: `dumpsys window policy` (KeyguardServiceDelegate showingAndNotOccluded no
+    /// Android 8+, mShowingLockscreen nos antigos). Leitura que falha não bloqueia (o resto do fluxo decide).
+    fn keyguard_locked(serial: &str) -> bool {
+        Self::execute_shell(serial,
+            "dumpsys window policy | grep -E 'showingAndNotOccluded=|mShowingLockscreen=|isStatusBarKeyguard='", 6)
+            .map(|o| Self::keyguard_locked_from(&o)).unwrap_or(false)
+    }
+
+    fn keyguard_locked_from(policy: &str) -> bool {
+        let linhas: Vec<&str> = policy.lines().map(str::trim).collect();
+        if let Some(l) = linhas.iter().find(|l| l.starts_with("showingAndNotOccluded=")) {
+            return l.ends_with("=true");
+        }
+        linhas.iter().any(|l| l.contains("mShowingLockscreen=true") || l.contains("isStatusBarKeyguard=true"))
+    }
+
+    /// Android 8.x (SDK 26/27): o `uiautomator dump` do PC derruba o serviço de acessibilidade do agente
+    /// (memória 27/11; Ap2 30/11 a cada tentativa). Nesses aparelhos a leitura fica só pelo agente.
+    fn uiautomator_unsafe(serial: &str) -> bool {
+        static SDK: std::sync::LazyLock<std::sync::Mutex<HashMap<String, u32>>> =
+            std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+        if let Some(sdk) = SDK.lock().unwrap_or_else(|e| e.into_inner()).get(serial).copied() {
+            return Self::sdk_breaks_accessibility(sdk);
+        }
+        let sdk = Self::execute_shell(serial, "getprop ro.build.version.sdk", 4).ok()
+            .and_then(|v| v.trim().parse::<u32>().ok());
+        if let Some(sdk) = sdk {
+            SDK.lock().unwrap_or_else(|e| e.into_inner()).insert(serial.to_string(), sdk);
+            if Self::sdk_breaks_accessibility(sdk) {
+                println!("[TELA] {} é Android 8 (SDK {}): sem uiautomator dump, leitura só pelo agente", serial, sdk);
+            }
+            return Self::sdk_breaks_accessibility(sdk);
+        }
+        false
+    }
+
+    fn sdk_breaks_accessibility(sdk: u32) -> bool {
+        matches!(sdk, 26 | 27)
+    }
+    /// Nenhuma conversa na tela (lista de conversas, busca, tela ilegível): não é conversa errada. Falha comum
+    /// do contato; o aparelho só pausa depois de 3 seguidas (Ap3, 30/11: duas destas o pausavam como "errada").
+    pub(crate) const SEM_CONVERSA: &'static str = "SEM_CONVERSA:";
 
     /// Trava antes de digitar e antes de apertar Enviar (incidente de 30/11): só segue com PROVA
     /// positiva de que a conversa aberta é a do número alvo. O cabeçalho tem de mostrar o próprio
@@ -6582,8 +6664,10 @@ impl AdbManager {
     fn prove_target_chat(xml: &str, phone: &str) -> Result<(), String> {
         let nodes = Self::ui_nodes(xml);
         let fail = |motivo: String| Err(format!("{} {} {}", Self::DIGITACAO_FAIL_PREFIX, Self::CONVERSA_ERRADA, motivo));
+        let sem_conversa = |motivo: &str| Err(format!("{} a conversa com {} não está na tela ({}); nada foi digitado nem enviado",
+            Self::SEM_CONVERSA, phone, motivo));
         if nodes.is_empty() {
-            return fail("tela ilegível; nada foi digitado".into());
+            return sem_conversa("tela ilegível");
         }
         if Self::shows_group(&nodes) {
             return fail("a conversa aberta é um grupo; nada foi digitado".into());
@@ -6593,7 +6677,7 @@ impl AdbManager {
                 (Self::wa_rid(n, "conversation_contact_name") || Self::wa_rid(n, "conversation_name")))
             .collect();
         if headers.is_empty() {
-            return fail("o cabeçalho da conversa não pôde ser lido; nada foi digitado".into());
+            return sem_conversa("sem cabeçalho de conversa: lista de conversas, busca ou outra tela");
         }
         let wanted = crate::db::Database::opt_out_key(phone);
         for header in headers {
@@ -6610,16 +6694,43 @@ impl AdbManager {
     /// Aplica a trava e registra o resultado na saúde da digitação (etapa "chat"): duas conversas
     /// erradas seguidas pausam o aparelho pelo mesmo freio da digitação instável.
     fn guard_target_chat(
-        xml: &str, phone: &str, typing: Option<&crate::typing_quality::TypingOperation<'_>>, momento: &str,
+        serial: &str, xml: &str, phone: &str, typing: Option<&crate::typing_quality::TypingOperation<'_>>, momento: &str,
     ) -> Result<(), String> {
         let result = Self::prove_target_chat(xml, phone);
         if let Some(typing) = typing {
             let seq = TYPING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
             let id = format!("c{:x}{:x}", nanos & 0xffff_ffff_ffff, seq);
-            Self::persist_typing(Some(typing), &id, "chat", if result.is_ok() { "OK" } else { "FAIL" }, "")?;
+            let outcome = Self::chat_outcome(&result);
+            // Diagnóstico (30/11): o que estava no cabeçalho e qual tela, só quando a trava recusou.
+            let detalhe = if result.is_ok() { String::new() } else {
+                format!("momento={} cabecalho={} tela={}", momento.replace(' ', "_"),
+                    Self::chat_header_text(xml).replace(' ', "_"),
+                    Self::wa_focus(serial).split_whitespace().find(|t| t.contains('/'))
+                        .map(|t| t.trim_end_matches('}').to_string()).unwrap_or_else(|| "?".into()))
+            };
+            Self::persist_typing(Some(typing), &id, "chat", outcome, &detalhe)?;
         }
         result.map_err(|e| { eprintln!("[TRAVA CONVERSA] {} ({})", e, momento); e })
+    }
+
+    /// OK, FAIL (conversa errada provada: conta para a pausa de 2 seguidas) ou NOCHAT (sem conversa: 3 seguidas).
+    fn chat_outcome(result: &Result<(), String>) -> &'static str {
+        match result {
+            Ok(()) => "OK",
+            Err(e) if e.starts_with(Self::SEM_CONVERSA) => "NOCHAT",
+            Err(_) => "FAIL",
+        }
+    }
+
+    /// Texto do cabeçalho da conversa (ou "-"), sem marcas invisíveis, para o registro de diagnóstico.
+    fn chat_header_text(xml: &str) -> String {
+        let nodes = Self::ui_nodes(xml);
+        let t = nodes.iter()
+            .find(|n| Self::whatsapp_node(n) && (Self::wa_rid(n, "conversation_contact_name") || Self::wa_rid(n, "conversation_name")))
+            .map(|n| Self::strip_format_chars(&Self::decode_xml_numeric(&n.text)).trim().to_string())
+            .unwrap_or_default();
+        if t.is_empty() { "-".into() } else { t.chars().take(60).collect() }
     }
 
     /// Campo de mensagem vazio: sem texto (só espaços/marcas invisíveis) ou mostrando a dica.
@@ -8498,6 +8609,51 @@ mod send_safety_tests {
         assert!(AdbManager::prove_target_chat(&dialog("Não foi possível conectar"), PHONE).is_err());
         // A conferência pós-envio continua tolerante (não vira INCERTO por leitura ruim).
         assert!(AdbManager::verify_chat_identity("", PHONE).is_ok());
+    }
+
+    /// Ap3/Ap2, 30/11: sem conversa na tela não é "conversa errada"; tela bloqueada; Android 8 sem uiautomator.
+    #[test]
+    fn sem_conversa_nao_e_conversa_errada() {
+        let lista = chat(HEADER, &HISTORY, "Mensagem").replace("conversation_contact_name", "contact_title");
+        for xml in [lista.as_str(), ""] {
+            let r = AdbManager::prove_target_chat(xml, PHONE);
+            let e = r.clone().unwrap_err();
+            assert!(e.starts_with(AdbManager::SEM_CONVERSA), "{}", e);
+            assert!(!e.contains(AdbManager::CONVERSA_ERRADA) && !e.starts_with(AdbManager::DIGITACAO_FAIL_PREFIX), "{}", e);
+            assert_eq!(AdbManager::chat_outcome(&r), "NOCHAT");
+        }
+        let grupo = chat("Família", &HISTORY, "Mensagem").replace(r#"content-desc="Voltar""#, r#"content-desc="Dados do grupo""#);
+        assert_eq!(AdbManager::chat_outcome(&AdbManager::prove_target_chat(&grupo, PHONE)), "FAIL");
+        assert_eq!(AdbManager::chat_outcome(&AdbManager::prove_target_chat(&chat("YASMIN BACKOFFICE 8504", &HISTORY, "Mensagem"), PHONE)), "FAIL");
+        assert_eq!(AdbManager::chat_outcome(&AdbManager::prove_target_chat(&chat(HEADER, &HISTORY, "Mensagem"), PHONE)), "OK");
+        assert_eq!(AdbManager::chat_header_text(&chat("Esfera 5575988052539", &HISTORY, "Mensagem")), "Esfera 5575988052539");
+        assert_eq!(AdbManager::chat_header_text(""), "-");
+    }
+
+    #[test]
+    fn tela_bloqueada_pelo_dumpsys_window_policy() {
+        // Ap2 (Samsung Android 8.1), 30/11.
+        let ap2 = "    mStatusBar=Window{a783644 u0 StatusBar} isStatusBarKeyguard=true\n      showing=true\n      showingAndNotOccluded=true\n";
+        assert!(AdbManager::keyguard_locked_from(ap2));
+        // Bloqueio coberto pelo app (occluded) não é tela bloqueada; sem a linha nova, vale a antiga.
+        assert!(!AdbManager::keyguard_locked_from("isStatusBarKeyguard=true\nshowingAndNotOccluded=false"));
+        assert!(AdbManager::keyguard_locked_from("mShowingLockscreen=true mShowingDream=false"));
+        assert!(!AdbManager::keyguard_locked_from("mShowingLockscreen=false"));
+        assert!(!AdbManager::keyguard_locked_from(""));
+        assert!(AdbManager::TELA_BLOQUEADA.starts_with("APARELHO:"));
+    }
+
+    #[test]
+    fn android_8_nao_usa_uiautomator_e_busca_so_ok_com_conversa_aberta() {
+        assert!(AdbManager::sdk_breaks_accessibility(26) && AdbManager::sdk_breaks_accessibility(27));
+        assert!(!AdbManager::sdk_breaks_accessibility(25) && !AdbManager::sdk_breaks_accessibility(28) && !AdbManager::sdk_breaks_accessibility(34));
+        let aberta = chat(HEADER, &HISTORY, "Mensagem");
+        assert!(AdbManager::conversation_opened(&aberta, "com.whatsapp"));
+        assert!(AdbManager::conversation_opened(&business(&aberta), "com.whatsapp.w4b"));
+        assert!(!AdbManager::conversation_opened(&aberta, "com.whatsapp.w4b"), "pacote errado não conta");
+        let lista = aberta.replace("conversation_contact_name", "contact_title").replace("com.whatsapp:id/entry", "com.whatsapp:id/search_input");
+        assert!(!AdbManager::conversation_opened(&lista, "com.whatsapp"));
+        assert!(!AdbManager::conversation_opened("", "com.whatsapp"));
     }
 
     #[test]
