@@ -3064,6 +3064,67 @@ impl Database {
         }
     }
 
+    /// Log de todas as empresas depois de `after_id` (mais antigos primeiro): alimenta o log ao vivo
+    /// da API de controle (control_api.rs).
+    pub fn get_logs_after(&self, after_id: i32, limit: u32) -> Vec<AuditLog> {
+        let conn = self.conn();
+        let Ok(mut stmt) = conn.prepare_cached(
+            "SELECT LogId, Timestamp, LogType, Source, Message, CompanyId
+             FROM ESF_AuditLog WHERE LogId > ?1 AND ExcluidoEm IS NULL ORDER BY LogId ASC LIMIT ?2"
+        ) else { return vec![] };
+        let rows = stmt.query_map(params![after_id, limit.clamp(1, 1000) as i64], |row| Ok(AuditLog {
+            id: row.get(0)?, timestamp: row.get(1)?, log_type: row.get(2)?,
+            source: row.get(3)?, message: row.get(4)?, company_id: row.get(5)?,
+        }));
+        match rows { Ok(iter) => iter.filter_map(|r| r.ok()).collect(), Err(_) => vec![] }
+    }
+
+    /// Maior LogId atual (o log ao vivo começa daqui, sem reenviar o histórico).
+    pub fn max_log_id(&self) -> i32 {
+        self.conn().query_row("SELECT coalesce(max(LogId),0) FROM ESF_AuditLog", [], |r| r.get(0)).unwrap_or(0)
+    }
+
+    /// Auditoria da API de controle: cada escrita com quem, quando, antes e depois.
+    pub fn control_audit_ensure(&self) -> Result<(), String> {
+        self.conn().execute_batch(
+            "CREATE TABLE IF NOT EXISTS ESF_ControlAudit (
+                AuditId INTEGER PRIMARY KEY AUTOINCREMENT,
+                CreatedAt TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                Actor TEXT NOT NULL, Scope TEXT NOT NULL, Action TEXT NOT NULL, Target TEXT NOT NULL,
+                BeforeJson TEXT, AfterJson TEXT, Ok INTEGER NOT NULL, Error TEXT);
+             CREATE INDEX IF NOT EXISTS IX_ControlAudit_Created ON ESF_ControlAudit(AuditId DESC);"
+        ).map_err(|e| e.to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn control_audit_insert(&self, actor: &str, scope: &str, action: &str, target: &str,
+        before: Option<&str>, after: Option<&str>, ok: bool, error: Option<&str>) -> Result<i64, String> {
+        self.control_audit_ensure()?;
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO ESF_ControlAudit(Actor,Scope,Action,Target,BeforeJson,AfterJson,Ok,Error) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![actor, scope, action, target, before, after, ok as i32, error],
+        ).map_err(|e| e.to_string())?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Últimas linhas da auditoria (mais novas primeiro), como JSON pronto para a API.
+    pub fn control_audit_list(&self, limit: u32) -> Vec<serde_json::Value> {
+        if self.control_audit_ensure().is_err() { return vec![]; }
+        let conn = self.conn();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT AuditId,CreatedAt,Actor,Scope,Action,Target,BeforeJson,AfterJson,Ok,Error FROM ESF_ControlAudit ORDER BY AuditId DESC LIMIT ?1"
+        ) else { return vec![] };
+        let parse = |s: Option<String>| s.and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).unwrap_or(serde_json::Value::Null);
+        let rows = stmt.query_map(params![limit.clamp(1, 1000) as i64], |r| Ok(serde_json::json!({
+            "id": r.get::<_, i64>(0)?, "quando": r.get::<_, String>(1)?, "quem": r.get::<_, String>(2)?,
+            "escopo": r.get::<_, String>(3)?, "acao": r.get::<_, String>(4)?, "alvo": r.get::<_, String>(5)?,
+            "antes": parse(r.get(6)?), "depois": parse(r.get(7)?), "ok": r.get::<_, i32>(8)? != 0,
+            "erro": r.get::<_, Option<String>>(9)?,
+        })));
+        match rows { Ok(iter) => iter.filter_map(|r| r.ok()).collect(), Err(_) => vec![] }
+    }
+
     pub fn add_log(&self, company_id: i32, log_type: &str, source: &str, message: &str) -> Result<(), String> {
         self.exec_retry(
             "INSERT INTO ESF_AuditLog (CompanyId, LogType, Source, Message) VALUES (?1, ?2, ?3, ?4);",

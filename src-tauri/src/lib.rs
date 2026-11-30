@@ -10,6 +10,7 @@ mod ai_engine;
 mod body_vars;
 pub mod checkin_server;
 mod commands;
+mod control_api;
 pub mod contact_backup;
 pub mod config;
 pub mod db;
@@ -106,6 +107,8 @@ pub fn run() {
     let db_arc_clone = Arc::clone(&db_arc);
     let sessions = Arc::new(Mutex::new(SessionManager::new()));
     let hub_client: Arc<TokioMutex<Option<Arc<HubClient>>>> = Arc::new(TokioMutex::new(None));
+    // API de controle local (Item 118): o mesmo estado dos comandos IPC, só em 127.0.0.1.
+    let control_state = AppState { db: db_arc.clone(), sessions: sessions.clone(), hub_client: hub_client.clone() };
 
     let app_config = config::load_config();
 
@@ -187,6 +190,7 @@ pub fn run() {
             // Rastreio de toque (`pointer_location`) ligado em todo aparelho enquanto o Esfera estiver aberto; desliga ao fechar.
             adb_manager::AdbManager::start_touch_trace(db_arc_clone.clone());
             adb_manager::AdbManager::start_status_monitor(db_arc_clone);
+            tauri::async_runtime::spawn(control_api::iniciar_real(control_state));
             diag("ETAPA [5] backend/servers iniciados no setup; setup retorna Ok");
             Ok(())
         })
