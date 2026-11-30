@@ -26,6 +26,10 @@ pub struct AppConfig {
     pub konfiansa_win_user: String,
     pub konfiansa_win_pass: String,
     pub konfiansa_logon: String,
+    /// Histórico do próprio disparo (aparelhos e chips que a Evolution não vê): só envios a partir
+    /// deste instante (UTC "AAAA-MM-DD HH:MM:SS", como ESF_Contact.SentAt). Vazio = desligado, para
+    /// o passado nunca entrar em lote sozinho (backfill é à parte, de 5 em 5, com ok do dono).
+    pub konfiansa_disparo_desde: String,
     /// "WhatsApp retorno": resposta ao disparo vai ao negociador (ou ao grupo da equipe, em rodízio)
     /// e vira histórico interno + externo no Konfiansa. Desligado por padrão.
     pub retorno_negociador_enabled: bool,
@@ -74,6 +78,7 @@ impl Default for AppConfig {
             konfiansa_win_user: String::new(),
             konfiansa_win_pass: String::new(),
             konfiansa_logon: String::new(),
+            konfiansa_disparo_desde: String::new(),
             retorno_negociador_enabled: false,
             retorno_desde: String::new(),
             retorno_instancia: String::new(),
