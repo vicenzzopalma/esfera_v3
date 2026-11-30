@@ -139,3 +139,30 @@ impl Database {
         Ok(paused)
     }
 }
+
+#[cfg(test)]
+mod trava_conversa_tests {
+    use crate::db::Database;
+
+    fn temp_db(tag: &str) -> Database {
+        let path = std::env::temp_dir().join(format!("esfera_trava_conversa_{}_{}.db", tag, std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Database::init(path.to_string_lossy().as_ref()).expect("db")
+    }
+
+    /// Duas conversas erradas seguidas pausam o aparelho; uma certa no meio zera a sequência.
+    #[test]
+    fn duas_conversas_erradas_seguidas_pausam_o_aparelho() {
+        let db = temp_db("pausa");
+        let key = "1:hardware:ESF-TESTE";
+        assert_eq!(db.record_typing_event(key, "c1", "chat", "FAIL", "").unwrap(), None);
+        assert_eq!(db.record_typing_event(key, "c2", "chat", "OK", "").unwrap(), None);
+        assert_eq!(db.record_typing_event(key, "c3", "chat", "FAIL", "").unwrap(), None);
+        assert!(db.typing_block_reason(key).unwrap().is_none());
+        let paused = db.record_typing_event(key, "c4", "chat", "FAIL", "").unwrap().expect("pausa");
+        assert!(paused.contains("duas conversas erradas seguidas"), "{}", paused);
+        assert!(db.typing_block_reason(key).unwrap().unwrap().contains("conversas erradas"));
+        // Outro aparelho segue livre.
+        assert!(db.typing_block_reason("1:hardware:ESF-OUTRO").unwrap().is_none());
+    }
+}

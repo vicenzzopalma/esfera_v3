@@ -1581,11 +1581,11 @@ impl AdbManager {
     /// focado, tecla a tecla, respeitando `delays`. O agente responde na hora pelo código de
     /// resultado do broadcast: 1 aceito, 2 acessibilidade inativa, 3 sem campo de texto,
     /// 4 argumentos inválidos, 5 ocupado. Ok(false) = agente indisponível (usar fallback).
-    fn agent_type_text_request(serial: &str, id: &str, text: &str, delays: &[u32], clear: bool) -> Result<bool, String> {
+    fn agent_type_text_request(serial: &str, id: &str, text: &str, delays: &[u32], clear: bool, expect: Option<&str>) -> Result<bool, String> {
         use base64::Engine as _;
         let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
         let csv = delays.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",");
-        let cmd = format!(
+        let mut cmd = format!(
             "am broadcast -a {} -n {} --es id {} --es b64 {} --es delays {} --ez clear {}",
             Self::TYPE_TEXT_ACTION,
             Self::TYPE_TEXT_RECEIVER,
@@ -1594,6 +1594,11 @@ impl AdbManager {
             csv,
             clear
         );
+        // Número alvo: o agente (APK novo) confere o cabeçalho e recusa com o código 6 se a conversa
+        // aberta não for a dele. APK antigo ignora o extra.
+        if let Some(digits) = expect.map(|d| d.chars().filter(|c| c.is_ascii_digit()).collect::<String>()).filter(|d| !d.is_empty()) {
+            cmd.push_str(&format!(" --es expect {}", digits));
+        }
         let out = match Self::execute_shell(serial, &cmd, 15) {
             Ok(o) => o,
             Err(e) => {
@@ -1615,6 +1620,8 @@ impl AdbManager {
             3 => Err("Nenhum campo de texto focado na tela para digitar".to_string()),
             4 => Err("O agente recusou os argumentos da digitação".to_string()),
             5 => Err("O agente ainda está digitando outra mensagem neste aparelho".to_string()),
+            6 => Err(format!("{} {} o agente viu outra conversa aberta (grupo, outro número ou contato com nome); nada foi digitado",
+                Self::DIGITACAO_FAIL_PREFIX, Self::CONVERSA_ERRADA)),
             _ => {
                 println!(
                     "[DIGITACAO] Agente sem receptor de digitação em {} (APK antigo?): {}",
@@ -1851,6 +1858,13 @@ impl AdbManager {
         serial: &str, text: &str, clear: bool, field_empty: bool,
         typing: Option<&crate::typing_quality::TypingOperation<'_>>, stage: &str,
     ) -> Result<(), String> {
+        Self::type_text_observed_expect(serial, text, clear, field_empty, typing, stage, None)
+    }
+
+    fn type_text_observed_expect(
+        serial: &str, text: &str, clear: bool, field_empty: bool,
+        typing: Option<&crate::typing_quality::TypingOperation<'_>>, stage: &str, expect: Option<&str>,
+    ) -> Result<(), String> {
         if text.trim().is_empty() {
             return Ok(());
         }
@@ -1867,9 +1881,15 @@ impl AdbManager {
             typing.db.begin_typing_event(&typing.key, &id, stage)
                 .map_err(|_| format!("{} registro de qualidade indisponível", Self::DIGITACAO_FAIL_PREFIX))?;
         }
-        let request = Self::agent_type_text_request(serial, &id, text, &delays, clear);
+        let request = Self::agent_type_text_request(serial, &id, text, &delays, clear, expect);
         let mut accepted = match request {
             Ok(accepted) => accepted,
+            // Conversa errada vista pelo agente: nada foi digitado e não há contorno por ADB.
+            Err(e) if e.contains(Self::CONVERSA_ERRADA) => {
+                Self::persist_typing(typing, &id, stage, "FAIL", "")?;
+                Self::persist_typing(typing, &format!("{}c", id), "chat", "FAIL", "")?;
+                return Err(e);
+            }
             Err(e) if typing.is_none() => return Err(e),
             Err(_) => false,
         };
@@ -1880,7 +1900,7 @@ impl AdbManager {
         let mut estado = AccessibilityState::Unknown;
         if !accepted {
             estado = Self::ensure_agent_accessibility(serial);
-            accepted = Self::agent_type_text_request(serial, &id, text, &delays, clear)?;
+            accepted = Self::agent_type_text_request(serial, &id, text, &delays, clear, expect)?;
         }
         if accepted {
             println!(
@@ -5910,8 +5930,9 @@ impl AdbManager {
             }
         };
 
+        // Trava 1: antes de tocar no campo e digitar, a conversa aberta tem de ser a do número.
         let initial = Self::ui_dump(serial);
-        Self::verify_chat_identity(&initial, digits)?;
+        Self::guard_target_chat(&initial, digits, typing, "antes de digitar")?;
         if text.trim().is_empty() || text.chars().count() > 1500 {
             return Err("A mensagem deve conter entre 1 e 1500 caracteres".into());
         }
@@ -5924,7 +5945,8 @@ impl AdbManager {
         }
         let empty = Self::entry_empty(&entry.text);
         Self::soft_tap(serial, entry.cx, entry.cy)?;
-        Self::type_text_observed(serial, text, true, empty, typing, "compose")?;
+        // O agente confere de novo o cabeçalho na própria tela antes da 1ª tecla (APK novo).
+        Self::type_text_observed_expect(serial, text, true, empty, typing, "compose", Some(digits))?;
 
         // A mesma árvore confere destinatário, conteúdo e botão imediatamente antes do envio.
         // Se a leitura veio sem o campo ou sem o botão (tela em transição), relê uma vez.
@@ -5939,7 +5961,8 @@ impl AdbManager {
             let again = Self::ui_dump_uiautomator(serial);
             if ready(&again) { before = again; }
         }
-        Self::verify_chat_identity(&before, digits)?;
+        // Trava 2: a mesma árvore que mostra o texto e o botão prova o destinatário antes de Enviar.
+        Self::guard_target_chat(&before, digits, typing, "antes de enviar")?;
         let nodes = Self::ui_nodes(&before);
         let draft = nodes.iter().find(|n| Self::whatsapp_node(n) && Self::wa_rid(n, "entry"))
             .ok_or("O campo da mensagem não está disponível; envio cancelado")?;
@@ -6492,10 +6515,7 @@ impl AdbManager {
     /// número); nesses casos o envio segue, como antes da conferência existir.
     fn verify_chat_identity(xml: &str, phone: &str) -> Result<(), String> {
         let nodes = Self::ui_nodes(xml);
-        if nodes.iter().any(|n| Self::whatsapp_node(n) &&
-            (n.rid.ends_with("/group_participants") || n.rid.ends_with("/group_info") ||
-             ["group info", "dados do grupo", "info. del grupo", "información del grupo"]
-                .contains(&n.description.to_lowercase().as_str()))) {
+        if Self::shows_group(&nodes) {
             return Err("Envio cancelado: a conversa é um grupo".into());
         }
         // Mesma equivalência da busca: DDD + 8 dígitos, com ou sem DDI e nono dígito.
@@ -6507,6 +6527,70 @@ impl AdbManager {
             .any(|digits| crate::db::Database::opt_out_key(&digits) != wanted);
         if other { return Err("Envio cancelado: o número da conversa não confere com o destinatário".into()); }
         Ok(())
+    }
+
+    /// Sinais de grupo/comunidade na conversa aberta: ids e descrições do cabeçalho ou o subtítulo
+    /// "toque para dados do grupo".
+    fn shows_group(nodes: &[UiNode]) -> bool {
+        nodes.iter().any(|n| Self::whatsapp_node(n) && {
+            let desc = n.description.to_lowercase();
+            let text = n.text.to_lowercase();
+            n.rid.ends_with("/group_participants") || n.rid.ends_with("/group_info")
+                || n.rid.ends_with("/community_name") || n.rid.ends_with("/parent_group_name")
+                || ["group info", "dados do grupo", "info. del grupo", "información del grupo"].contains(&desc.as_str())
+                || (!Self::wa_rid(n, "message_text")
+                    && ["dados do grupo", "group info", "info. del grupo", "información del grupo"]
+                        .iter().any(|s| text.contains(&format!("para {}", s)) || text.contains(&format!("for {}", s))))
+        })
+    }
+
+    pub(crate) const CONVERSA_ERRADA: &'static str = "CONVERSA_ERRADA:";
+
+    /// Trava antes de digitar e antes de apertar Enviar (incidente de 30/11): só segue com PROVA
+    /// positiva de que a conversa aberta é a do número alvo. O cabeçalho tem de mostrar o próprio
+    /// número ou o contato temporário "Esfera <número>". Grupo, outro número, contato com nome,
+    /// cabeçalho ausente ou tela ilegível abortam sem digitar; nada é "presumido certo".
+    fn prove_target_chat(xml: &str, phone: &str) -> Result<(), String> {
+        let nodes = Self::ui_nodes(xml);
+        let fail = |motivo: String| Err(format!("{} {} {}", Self::DIGITACAO_FAIL_PREFIX, Self::CONVERSA_ERRADA, motivo));
+        if nodes.is_empty() {
+            return fail("tela ilegível; nada foi digitado".into());
+        }
+        if Self::shows_group(&nodes) {
+            return fail("a conversa aberta é um grupo; nada foi digitado".into());
+        }
+        let headers: Vec<&UiNode> = nodes.iter()
+            .filter(|n| Self::whatsapp_node(n) &&
+                (Self::wa_rid(n, "conversation_contact_name") || Self::wa_rid(n, "conversation_name")))
+            .collect();
+        if headers.is_empty() {
+            return fail("o cabeçalho da conversa não pôde ser lido; nada foi digitado".into());
+        }
+        let wanted = crate::db::Database::opt_out_key(phone);
+        for header in headers {
+            let shown = Self::strip_format_chars(&Self::decode_xml_numeric(&header.text)).trim().to_string();
+            match Self::header_number(&header.text) {
+                Some(digits) if crate::db::Database::opt_out_key(&digits) == wanted && !wanted.is_empty() => {}
+                Some(_) => return fail(format!("a conversa aberta é de outro número ({}); nada foi digitado", shown)),
+                None => return fail(format!("a conversa aberta é \"{}\", não o número {}; nada foi digitado", shown, phone)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Aplica a trava e registra o resultado na saúde da digitação (etapa "chat"): duas conversas
+    /// erradas seguidas pausam o aparelho pelo mesmo freio da digitação instável.
+    fn guard_target_chat(
+        xml: &str, phone: &str, typing: Option<&crate::typing_quality::TypingOperation<'_>>, momento: &str,
+    ) -> Result<(), String> {
+        let result = Self::prove_target_chat(xml, phone);
+        if let Some(typing) = typing {
+            let seq = TYPING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let id = format!("c{:x}{:x}", nanos & 0xffff_ffff_ffff, seq);
+            Self::persist_typing(Some(typing), &id, "chat", if result.is_ok() { "OK" } else { "FAIL" }, "")?;
+        }
+        result.map_err(|e| { eprintln!("[TRAVA CONVERSA] {} ({})", e, momento); e })
     }
 
     /// Campo de mensagem vazio: sem texto (só espaços/marcas invisíveis) ou mostrando a dica.
@@ -8329,6 +8413,62 @@ mod send_safety_tests {
         // DDD 55 (Santa Maria/RS) e DDI 55 juntos.
         assert!(AdbManager::verify_chat_identity(&screen("\u{202A}+55 55 99999-8888\u{202C}"), "55999998888").is_ok());
         assert!(AdbManager::verify_chat_identity(&screen("Esfera 5555999998888"), "55999998888").is_ok());
+    }
+
+    /// Trava de 30/11: antes de digitar e antes de Enviar só passa com PROVA de que a conversa
+    /// aberta é a do número. Grupo, outra conversa e busca que não abriu nada abortam.
+    #[test]
+    fn trava_conversa_alvo_aceita_so_o_numero_provado() {
+        let screen = |header: &str| chat(header, &HISTORY, "Mensagem");
+        assert!(AdbManager::prove_target_chat(&screen(HEADER), PHONE).is_ok());
+        assert!(AdbManager::prove_target_chat(&screen("\u{200E}+55 75 8805-2539\u{200E}"), PHONE).is_ok());
+        assert!(AdbManager::prove_target_chat(&screen("Esfera 75988052539"), PHONE).is_ok());
+        assert!(AdbManager::prove_target_chat(&screen("Esfera 5575988052539"), PHONE).is_ok());
+        assert!(AdbManager::prove_target_chat(&business(&screen("Esfera 5575988052539")), PHONE).is_ok());
+        assert!(AdbManager::prove_target_chat(&screen("\u{202A}+55 55 99999-8888\u{202C}"), "55999998888").is_ok());
+    }
+
+    #[test]
+    fn trava_conversa_alvo_grupo_aberto_aborta_sem_digitar() {
+        let screen = |header: &str| chat(header, &HISTORY, "Mensagem");
+        // Grupo do incidente: cabeçalho com nome, subtítulo "toque aqui para dados do grupo".
+        let grupo = screen("Tecnoponto x Realess Cobrança Geral")
+            .replace(r#"text="online""#, r#"text="toque aqui para dados do grupo""#);
+        let e = AdbManager::prove_target_chat(&grupo, PHONE).unwrap_err();
+        assert!(e.starts_with(AdbManager::DIGITACAO_FAIL_PREFIX) && e.contains(AdbManager::CONVERSA_ERRADA) && e.contains("grupo"), "{}", e);
+        // Grupo só pelo nome (sem id nem subtítulo conhecidos): nome não prova o número.
+        assert!(AdbManager::prove_target_chat(&screen("Tecnoponto x Realess Cobrança Geral"), PHONE).is_err());
+        // Grupo pela descrição do cabeçalho e no Business.
+        let desc = screen("Família").replace(r#"content-desc="Voltar""#, r#"content-desc="Dados do grupo""#);
+        assert!(AdbManager::prove_target_chat(&desc, PHONE).is_err());
+        assert!(AdbManager::prove_target_chat(&business(&grupo), PHONE).is_err());
+        // Grupo cujo nome é um número (CNPJ, telefone) continua grupo.
+        let grupo_numero = screen("\u{202A}+55 75 98805-2539\u{202C}").replace(r#"text="online""#, r#"text="toque aqui para dados do grupo""#);
+        assert!(AdbManager::prove_target_chat(&grupo_numero, PHONE).is_err());
+    }
+
+    #[test]
+    fn trava_conversa_alvo_outra_conversa_aberta_aborta() {
+        let screen = |header: &str| chat(header, &HISTORY, "Mensagem");
+        // Contato da equipe (caso Yasmin no Ap10) e devedor salvo com nome: nome não prova número.
+        let e = AdbManager::prove_target_chat(&screen("YASMIN BACKOFFICE 8504"), PHONE).unwrap_err();
+        assert!(e.contains("YASMIN BACKOFFICE 8504"), "{}", e);
+        assert!(AdbManager::prove_target_chat(&screen("João Silva"), PHONE).is_err());
+        // Outro número, com ou sem o contato temporário.
+        assert!(AdbManager::prove_target_chat(&screen("\u{202A}+55 11 98805-2539\u{202C}"), PHONE).is_err());
+        assert!(AdbManager::prove_target_chat(&screen("Esfera 5511988052539"), PHONE).is_err());
+        assert!(AdbManager::prove_target_chat(&business(&screen("Esfera 5511988052539")), PHONE).is_err());
+    }
+
+    #[test]
+    fn trava_conversa_alvo_busca_que_falha_aborta() {
+        // A busca não abriu a conversa: lista de conversas/tela sem cabeçalho, tela ilegível ou vazia.
+        let sem_cabecalho = chat(HEADER, &HISTORY, "Mensagem").replace("conversation_contact_name", "contact_title");
+        assert!(AdbManager::prove_target_chat(&sem_cabecalho, PHONE).is_err());
+        assert!(AdbManager::prove_target_chat("", PHONE).is_err());
+        assert!(AdbManager::prove_target_chat(&dialog("Não foi possível conectar"), PHONE).is_err());
+        // A conferência pós-envio continua tolerante (não vira INCERTO por leitura ruim).
+        assert!(AdbManager::verify_chat_identity("", PHONE).is_ok());
     }
 
     #[test]

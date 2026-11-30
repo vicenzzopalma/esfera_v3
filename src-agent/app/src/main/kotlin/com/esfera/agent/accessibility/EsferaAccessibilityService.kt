@@ -20,6 +20,7 @@ import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import com.esfera.agent.typing.ChatGuard
 import com.esfera.agent.typing.IntRect
 import com.esfera.agent.typing.KeyNodeInfo
 import com.esfera.agent.typing.NativeKeyboardTyper
@@ -533,6 +534,28 @@ class EsferaAccessibilityService : AccessibilityService() {
      * text, bounds...). O Desktop usa isto no lugar do uiautomator, que leva ~5 s em aparelhos
      * fracos; aqui sai em fração de segundo. Devolve null sem janela ativa.
      */
+    /**
+     * Trava da conversa: lê o WhatsApp da tela ativa e diz se a conversa aberta é a do número
+     * [expect]. null = provada; senão o motivo (grupo, outro_numero, contato_com_nome...).
+     */
+    fun conversationMismatch(expect: String): String? {
+        val root = rootInActiveWindow ?: return "tela_ilegivel"
+        val nodes = ArrayList<ChatGuard.Node>(256)
+        fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 40 || nodes.size > 4000) return
+            if (ChatGuard.isWhatsAppPackage(node.packageName?.toString()) && node.isVisibleToUser) {
+                nodes.add(ChatGuard.Node(
+                    node.viewIdResourceName ?: "",
+                    node.text?.toString() ?: "",
+                    node.contentDescription?.toString() ?: "",
+                ))
+            }
+            for (i in 0 until node.childCount) walk(node.getChild(i), depth + 1)
+        }
+        walk(root, 0)
+        return ChatGuard.check(nodes, expect)
+    }
+
     fun dumpUiXml(): String? {
         val root = rootInActiveWindow ?: return null
         val sb = StringBuilder(32 * 1024)

@@ -8,10 +8,12 @@ WITH recent AS (
     WHERE Stage = 'compose' AND Outcome = 'OK' AND Graphemes > 0 AND Touches IS NOT NULL
     ORDER BY EventId DESC LIMIT 5
 ), streak AS (
-    SELECT Outcome FROM recent WHERE Stage = ?2 AND ?2 IN ('search', 'compose')
+    SELECT Outcome FROM recent WHERE Stage = ?2 AND ?2 IN ('search', 'compose', 'chat')
         AND Outcome <> 'START' ORDER BY EventId DESC LIMIT 2
 )
 SELECT CASE
+    WHEN (SELECT COUNT(*) FROM streak WHERE Outcome = 'FAIL') = 2 AND ?2 = 'chat'
+        THEN 'duas conversas erradas seguidas: o WhatsApp abriu conversa que não era a do número'
     WHEN (SELECT COUNT(*) FROM streak WHERE Outcome = 'FAIL') = 2
         THEN 'duas falhas consecutivas'
     WHEN (SELECT SUM(Invalidations) FROM recent WHERE RecordedAt >= strftime('%s','now') - 600) >= 3
