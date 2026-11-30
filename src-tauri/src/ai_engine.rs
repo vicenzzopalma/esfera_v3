@@ -958,6 +958,18 @@ impl AiEngine {
         json!({ "sistema": sistema, "usuario": usuario, "provedores": lista, "timeout_s": FILA_VPS_PRAZO_S })
     }
 
+    /// Ordem da fila com a Luna (Codex) na frente, para o histórico externo (dono, 30/11). Mantém as demais
+    /// IAs de assinatura na ordem salva; sem a Luna na lista, ela entra primeiro.
+    pub fn fila_vps_luna_primeiro(provedores: &str) -> String {
+        let corpo = Self::fila_vps_corpo("", "", provedores);
+        let mut lista: Vec<String> = corpo["provedores"].as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        lista.retain(|p| p != "luna");
+        lista.insert(0, "luna".to_string());
+        lista.join(",")
+    }
+
     /// (texto, provedor, modelo) da resposta da fila; sem texto, erro com o motivo (teto_consumidor, cota,
     /// fila_cheia, timeout, mascara...) para a cadeia seguir para o próximo provedor.
     pub fn fila_vps_resposta(v: &serde_json::Value) -> Result<(String, String, String), String> {
@@ -2680,6 +2692,14 @@ mod gemini_web_live_tests {
         assert!(c.get("prioridade").is_none(), "a prioridade vem do token do consumidor");
         let padrao = AiEngine::fila_vps_corpo("", "texto", "");
         assert_eq!(padrao["provedores"], serde_json::json!(["agy", "luna", "terra"]));
+    }
+
+    #[test]
+    fn fila_vps_historico_luna_primeiro() {
+        assert_eq!(AiEngine::fila_vps_luna_primeiro("agy,luna,terra"), "luna,agy,terra");
+        assert_eq!(AiEngine::fila_vps_luna_primeiro(""), "luna,agy,terra");
+        assert_eq!(AiEngine::fila_vps_luna_primeiro("agy, groq"), "luna,agy");
+        assert_eq!(AiEngine::fila_vps_luna_primeiro("luna,terra"), "luna,terra");
     }
 
     #[test]
