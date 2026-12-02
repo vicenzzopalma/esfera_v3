@@ -2176,20 +2176,33 @@ export function formatWhen(d: Date, now = new Date()) {
   return `${d.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" })} ${time}`;
 }
 
-// Limites padrão de cada chip no motor (ESF_ChipAttempt): 10 tentativas por hora e até 60 por dia, menos
-// nos primeiros dias (aquecimento: 15 no dia do cadastro, +5 por dia).
-const CHIP_HOURLY = 10;
-const CHIP_DAILY = 60;
+// Limites padrão de cada chip no motor (db.rs `chip_limit_at`): 30 envios por hora e 180 por dia, sem aquecimento.
+const CHIP_HOURLY = 30;
+const CHIP_DAILY = 180;
+// Medido em 02/12/2026 (ESF_ChipAttempt + ESF_TypingEvent): cada contato de 3 partes ocupa o aparelho ~150 s
+// (busca, conferência do número, digitação tecla a tecla), mais o descanso de 3 a 8 min a cada 10 tentativas (~33 s).
+const SEND_WORK_SEC = 150;
+const CHIP_BREAK_SEC = 33;
 
 export interface PaceEstimate {
   perHour: number;
   perDay: number;
-  limit: "intervalo" | "teto" | "chips";
+  limit: "real" | "intervalo" | "teto" | "chips";
   finish: Date | null;
+  /** Aparelhos somados no ritmo real (quando há medição). */
+  activeDevices?: number;
 }
 
-// Ritmo real de UMA campanha: os aparelhos selecionados enviam em paralelo, cada um com a
-// pausa sorteada entre o mínimo e max(máximo, 2× mínimo), o teto da rede contado por parte e o limite dos chips.
+/** Ritmo real medido pelo motor: envios da última hora de cada aparelho ativo, somados. */
+export interface CampaignSendRate {
+  perHour: number;
+  activeDevices: number;
+  devices: { deviceId: number; sent: number; perHour: number; active: boolean }[];
+}
+
+// Ritmo de UMA campanha: os aparelhos enviam em paralelo. Com medição, vale a soma real dos aparelhos ativos;
+// sem ela, cada aparelho faz um contato a cada (pausa média + trabalho do envio). Teto da rede por parte e
+// limite dos chips por cima.
 export function estimatePace(o: {
   pending: number;
   delayMin: number;
@@ -2198,23 +2211,27 @@ export function estimatePace(o: {
   devices: number;
   limits: NetworkLimits | null;
   observedCycleSec?: number;
+  observed?: CampaignSendRate | null;
   now?: Date;
 }): PaceEstimate | null {
   if (!(o.delayMin > 0) || !(o.delayMax > 0)) return null;
   const low = Math.max(1, o.delayMin);
   const high = Math.max(o.delayMax, low * 2);
-  // + ~20 s por contato para preparar e digitar tecla a tecla (estimativa por aparelho).
-  const deviceCount = Math.max(1, o.devices);
+  const measured = o.observed && o.observed.activeDevices > 0 && o.observed.perHour > 0 ? o.observed : null;
+  // Chips: conta os aparelhos que estão enviando de fato; sem medição, os selecionados online.
+  const deviceCount = Math.max(1, measured ? measured.activeDevices : o.devices);
   const parts = Math.max(1, o.parts);
-  const byInterval =
-    o.observedCycleSec && o.observedCycleSec > 0
+  const byInterval = measured
+    ? measured.perHour
+    : o.observedCycleSec && o.observedCycleSec > 0
       ? 3600 / o.observedCycleSec
-      : (3600 / ((low + high) / 2 + 20)) * deviceCount;
+      : (3600 / ((low + high) / 2 + SEND_WORK_SEC + CHIP_BREAK_SEC)) * deviceCount;
   const byCap = o.limits ? o.limits.hourly / parts : Infinity;
-  const byChips = o.devices > 0 ? CHIP_HOURLY * o.devices : Infinity;
+  const byChips = CHIP_HOURLY * deviceCount;
   const perHour = Math.max(0.1, Math.min(byInterval, byCap, byChips));
-  const limit: PaceEstimate["limit"] = perHour === byCap ? "teto" : perHour === byChips ? "chips" : "intervalo";
-  const perDay = Math.min(o.limits ? o.limits.daily / parts : Infinity, o.devices > 0 ? CHIP_DAILY * o.devices : Infinity);
+  const limit: PaceEstimate["limit"] =
+    perHour === byCap ? "teto" : perHour === byChips ? "chips" : measured ? "real" : "intervalo";
+  const perDay = Math.min(o.limits ? o.limits.daily / parts : Infinity, CHIP_DAILY * deviceCount);
   // Término: percorre os dias com janela aberta, respeitando o ritmo por hora e o teto do dia.
   let finish: Date | null = null;
   if (o.pending > 0) {
@@ -2236,13 +2253,15 @@ export function estimatePace(o: {
       else left -= capacity;
     }
   }
-  return { perHour, perDay, limit, finish };
+  return { perHour, perDay, limit, finish, activeDevices: measured?.activeDevices };
 }
 
 export function paceLimitText(p: PaceEstimate, limits: NetworkLimits | null, parts: number) {
-  if (p.limit === "teto" && limits) return `limitado pelo teto da rede (${limits.hourly} mensagens por hora, ${parts} por contato)`;
-  if (p.limit === "chips") return `limitado pelo limite de cada chip (${CHIP_HOURLY} por hora)`;
-  return "limitado pelo intervalo configurado";
+  const daily = limits ? `; por dia, até ${formatNumber(Math.floor(p.perDay))} (teto de ${limits.daily} mensagens e ${CHIP_DAILY} por chip)` : "";
+  if (p.limit === "teto" && limits) return `limitado pelo teto da rede (${limits.hourly} mensagens por hora, ${parts} por contato)${daily}`;
+  if (p.limit === "chips") return `limitado pelo limite de cada chip (${CHIP_HOURLY} por hora)${daily}`;
+  if (p.limit === "real") return `ritmo real da última hora, somando ${p.activeDevices ?? 0} aparelho(s) enviando${daily}`;
+  return `limitado pelo intervalo configurado${daily}`;
 }
 
 const perHourText = (n: number) => (n >= 10 ? formatNumber(Math.round(n)) : n.toLocaleString("pt-BR", { maximumFractionDigits: 1 }));
@@ -5234,6 +5253,7 @@ function CampaignDetail({
   const [contactsFilter, setContactsFilter] = useState<ContactFilter>("all");
   const [confirmations, setConfirmations] = useState<{ pending: number; sent: number; uncertain: number } | null>(null);
   const [network, setNetwork] = useState<(NetworkStatusInfo & { fetchedAt: number }) | null>(null);
+  const [sendRate, setSendRate] = useState<CampaignSendRate | null>(null);
   const [devices, setDevices] = useState<Device[]>([]);
   const [devicesLoading, setDevicesLoading] = useState(true);
   const [devicesError, setDevicesError] = useState("");
@@ -5261,6 +5281,25 @@ function CampaignDetail({
         })
         .catch(() => {
           if (alive) setConfirmations(null);
+        });
+    refresh();
+    const timer = isRunning ? setInterval(refresh, 30_000) : undefined;
+    return () => {
+      alive = false;
+      if (timer) clearInterval(timer);
+    };
+  }, [campaign.id, isRunning]);
+
+  // Ritmo real (envios da última hora somados por aparelho ativo): a cada 30 s com a campanha rodando.
+  useEffect(() => {
+    let alive = true;
+    const refresh = () =>
+      api<CampaignSendRate>("get_campaign_send_rate", { campaignId: campaign.id })
+        .then((v) => {
+          if (alive) setSendRate(v ?? null);
+        })
+        .catch(() => {
+          if (alive) setSendRate(null);
         });
     refresh();
     const timer = isRunning ? setInterval(refresh, 30_000) : undefined;
@@ -5433,6 +5472,7 @@ function CampaignDetail({
     devices: Math.max(1, devStats.selectedOnline || draft.deviceIds.length),
     limits,
     observedCycleSec: observedCycleSeconds(logs),
+    observed: isRunning ? sendRate : null,
     now: new Date(now),
   });
 
@@ -5841,7 +5881,7 @@ function CampaignDetail({
                   hint={
                     pending > 0 && pace ? (
                       <span title={paceLimitText(pace, limits, parts)}>
-                        ≈ {perHourText(pace.perHour)} por hora{isRunning ? "" : " · se iniciar agora"}
+                        ≈ {perHourText(pace.perHour)} por hora{isRunning ? (pace.activeDevices ? ` · ${pace.activeDevices} ${pace.activeDevices === 1 ? "aparelho" : "aparelhos"}` : "") : " · se iniciar agora"}
                       </span>
                     ) : undefined
                   }

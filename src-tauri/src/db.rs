@@ -59,6 +59,38 @@ pub struct NetworkChipStatus { pub chip_id: i32, pub device_id: i32, pub device_
 #[serde(rename_all = "camelCase")]
 pub struct NetworkStatus { pub hourly: i64, pub daily: i64, pub sent_last_hour: i64, pub sent_today: i64, pub attempts_last_hour: i64, pub attempts_today: i64, pub wait_seconds: u64, pub chips: Vec<NetworkChipStatus> }
 
+/// Ritmo real de uma campanha: envios confirmados de cada aparelho na última hora, por hora de
+/// trabalho dele; `per_hour` soma só os aparelhos ativos (tentativa nos últimos 15 min).
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceSendRate { pub device_id: i32, pub sent: i64, pub per_hour: f64, pub active: bool }
+
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CampaignSendRate { pub per_hour: f64, pub active_devices: usize, pub devices: Vec<DeviceSendRate> }
+
+const RATE_WINDOW_SECS: i64 = 3600;
+const RATE_ACTIVE_SECS: i64 = 900;
+/// Aparelho que começou há pouco: a conta usa no mínimo 15 min, para 2 envios em 3 min não virarem 40/h.
+const RATE_MIN_SPAN_SECS: i64 = 900;
+
+/// `rows`: (aparelho, segundos desde a época da tentativa, enviada?) da última hora, de uma campanha.
+pub(crate) fn campaign_send_rate_from(rows: &[(i32, i64, bool)], now: i64) -> CampaignSendRate {
+    let mut by_device: std::collections::BTreeMap<i32, (i64, i64, i64)> = std::collections::BTreeMap::new();
+    for &(device, at, sent) in rows.iter().filter(|r| r.1 > now - RATE_WINDOW_SECS && r.1 <= now) {
+        let entry = by_device.entry(device).or_insert((0, at, at));
+        if sent { entry.0 += 1; }
+        entry.1 = entry.1.min(at);
+        entry.2 = entry.2.max(at);
+    }
+    let devices: Vec<DeviceSendRate> = by_device.into_iter().map(|(device_id, (sent, first, last))| {
+        let span = (now - first).clamp(RATE_MIN_SPAN_SECS, RATE_WINDOW_SECS);
+        DeviceSendRate { device_id, sent, per_hour: sent as f64 * 3600.0 / span as f64, active: now - last <= RATE_ACTIVE_SECS }
+    }).collect();
+    let active: Vec<&DeviceSendRate> = devices.iter().filter(|d| d.active).collect();
+    CampaignSendRate { per_hour: active.iter().map(|d| d.per_hour).sum(), active_devices: active.len(), devices }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkProfile {
@@ -3395,6 +3427,22 @@ impl Database {
         self.reply_status(chip, device)
     }
 
+    /// Ritmo real da campanha na última hora, somando os aparelhos ativos (ver `campaign_send_rate_from`).
+    pub fn campaign_send_rate(&self, campaign_id: i32) -> Result<CampaignSendRate, String> {
+        let now = chrono::Utc::now();
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT coalesce(a.SourceDeviceId,(SELECT c.DeviceId FROM ESF_Chip c WHERE c.ChipId=a.ChipId),0),
+                    CAST(strftime('%s',a.CreatedAt) AS INTEGER), a.Outcome='enviado'
+               FROM ESF_ChipAttempt a
+              WHERE a.CampaignId=?1 AND a.Purpose='campaign' AND a.CreatedAt>=?2").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![campaign_id, sql_utc(now - chrono::TimeDelta::seconds(RATE_WINDOW_SECS))],
+            |r| Ok((r.get::<_, i32>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        Ok(campaign_send_rate_from(&rows, now.timestamp()))
+    }
+
     pub fn network_status(&self, company: Option<i32>) -> Result<NetworkStatus, String> {
         let now = chrono::Utc::now();
         let (hourly,daily) = self.network_limits()?;
@@ -6143,6 +6191,54 @@ impl Database {
 
 
 
+
+#[cfg(test)]
+mod ritmo_real_tests {
+    use super::campaign_send_rate_from;
+
+    #[test]
+    fn soma_os_aparelhos_ativos_e_nao_a_taxa_global() {
+        let now = 1_000_000;
+        // Três aparelhos em paralelo, cada um enviando a cada 3 min a hora toda: 20/h cada, 60/h somados.
+        let mut rows = Vec::new();
+        for device in [12, 21, 25] {
+            for i in 0..20 { rows.push((device, now - 3590 + i * 180, true)); }
+        }
+        let rate = campaign_send_rate_from(&rows, now);
+        assert_eq!(rate.active_devices, 3);
+        assert!((rate.per_hour - 60.0).abs() < 1.0, "{}", rate.per_hour);
+    }
+
+    #[test]
+    fn aparelho_parado_fica_fora_da_soma_e_falha_nao_conta_envio() {
+        let now = 1_000_000;
+        let rows = vec![
+            (12, now - 3000, true), (12, now - 2000, true), (12, now - 60, true),
+            // Só falhas: ativo, mas 0/h.
+            (25, now - 600, false), (25, now - 300, false),
+            // Parou há 40 min: não entra na soma.
+            (20, now - 3500, true), (20, now - 2400, true),
+            // Fora da janela: ignorado.
+            (21, now - 4000, true),
+        ];
+        let rate = campaign_send_rate_from(&rows, now);
+        assert_eq!(rate.active_devices, 2);
+        assert_eq!(rate.devices.len(), 3);
+        let d12 = rate.devices.iter().find(|d| d.device_id == 12).unwrap();
+        assert!((d12.per_hour - 3.0 * 3600.0 / 3000.0).abs() < 0.01);
+        assert_eq!(rate.devices.iter().find(|d| d.device_id == 25).unwrap().per_hour, 0.0);
+        assert!(!rate.devices.iter().find(|d| d.device_id == 20).unwrap().active);
+        assert!((rate.per_hour - d12.per_hour).abs() < 0.01);
+    }
+
+    #[test]
+    fn aparelho_que_acabou_de_entrar_nao_dispara_a_conta() {
+        let now = 1_000_000;
+        let rows = vec![(8, now - 120, true), (8, now - 10, true)];
+        let rate = campaign_send_rate_from(&rows, now);
+        assert!((rate.per_hour - 8.0).abs() < 0.01, "{}", rate.per_hour);
+    }
+}
 
 #[cfg(test)]
 mod opt_out_event_tests {

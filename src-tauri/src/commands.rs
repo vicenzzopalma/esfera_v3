@@ -6850,6 +6850,13 @@ pub fn set_network_limits(state: State<'_, AppState>, token: String, hourly: i64
     state.db.set_network_limits(hourly, daily)
 }
 
+/// Ritmo real da campanha na última hora: soma dos aparelhos ativos (base do "Término estimado").
+#[tauri::command]
+pub fn get_campaign_send_rate(state: State<'_, AppState>, token: String, campaign_id: i32) -> Result<crate::db::CampaignSendRate, String> {
+    authorize_campaign(&state, &token, campaign_id)?;
+    state.db.campaign_send_rate(campaign_id)
+}
+
 #[tauri::command]
 pub fn get_network_status(state: State<'_, AppState>, token: String) -> Result<crate::db::NetworkStatus, String> {
     let session = validate_session(&state.sessions, &token)?;
