@@ -54,6 +54,19 @@ fn chip_limit_seconds(error: &str) -> Option<u64> {
 /// confere de novo (um chip trocado no aparelho volta a enviar sem esperar o prazo do anterior).
 const CHIP_WAIT_RECHECK_SECS: u64 = 300;
 pub(crate) const TYPING_FAIL_REST_SECS: u64 = 15 * 60;
+/// Falha pontual de uma digitação (o agente não concluiu, prazo esgotado, trava viu outra conversa): o número
+/// já vai para outro aparelho e o freio de falhas conta a tentativa; o aparelho só espera a tela assentar.
+/// Dono 02/12: falha de digitação não pausa o aparelho. Medido 02/12: 15 min por falha derrubavam a taxa.
+pub(crate) const TYPING_GLITCH_REST_SECS: u64 = 60;
+
+/// Descanso do aparelho depois de um `DIGITACAO_FAIL`: teclado, agente ou guarda indisponíveis continuam
+/// 15 min (não adianta tentar antes); falha de uma digitação só, 60 s.
+fn typing_fail_rest_secs(error: &str) -> u64 {
+    let glitch = error.contains(AdbManager::CONVERSA_ERRADA)
+        || error.contains("O agente não concluiu a digitação")
+        || error.contains("prazo de confirmação esgotado");
+    if glitch { TYPING_GLITCH_REST_SECS } else { TYPING_FAIL_REST_SECS }
+}
 
 /// Trava do aparelho que não é do chip (respostas não lidas, linha do aparelho, leitura do banco):
 /// ele sai da fila por este tempo e tenta de novo; a campanha não pausa.
@@ -2384,7 +2397,7 @@ async fn dispatch_claimed_contact(
             }
             Ok(Err(e)) => {
                 if e.starts_with(AdbManager::DIGITACAO_FAIL_PREFIX) {
-                    mark_device_unavailable(&failed_serial, TYPING_FAIL_REST_SECS);
+                    mark_device_unavailable(&failed_serial, typing_fail_rest_secs(&e));
                     eprintln!("[DISPATCHER] {}", e);
                     return DispatchStep::Blocked;
                 }
@@ -4065,6 +4078,17 @@ mod rede_tests {
         assert_eq!(reviews.len(), 1);
         assert_eq!(reviews[0].title, "+44 7911 123456");
     }
+    #[test]
+    fn falha_pontual_de_digitacao_descansa_60s_e_teclado_15min() {
+        let p = AdbManager::DIGITACAO_FAIL_PREFIX;
+        assert_eq!(typing_fail_rest_secs(&format!("{} O agente não concluiu a digitação: x", p)), 60);
+        assert_eq!(typing_fail_rest_secs(&format!("{} prazo de confirmação esgotado", p)), 60);
+        assert_eq!(typing_fail_rest_secs(&format!("{} {} outra conversa", p, AdbManager::CONVERSA_ERRADA)), 60);
+        assert_eq!(typing_fail_rest_secs(&format!("{} pausado: teclado diferente do Gboard", p)), 15 * 60);
+        assert_eq!(typing_fail_rest_secs(&format!("{} agente indisponível para digitar", p)), 15 * 60);
+        assert_eq!(typing_fail_rest_secs(&format!("{} guarda da digitação indisponível", p)), 15 * 60);
+    }
+
     #[test]
     fn descanso_do_chip_e_partes_acima_do_teto() {
         assert_eq!(ritmo_seconds(&ritmo_error(42)), Some(42));
