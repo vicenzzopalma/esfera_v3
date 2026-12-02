@@ -22,6 +22,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.esfera.agent.typing.ChatGuard
 import com.esfera.agent.typing.IntRect
+import com.esfera.agent.typing.KeyboardGeometry
 import com.esfera.agent.typing.KeyNodeInfo
 import com.esfera.agent.typing.NativeKeyboardTyper
 import kotlinx.serialization.Serializable
@@ -391,11 +392,18 @@ class EsferaAccessibilityService : AccessibilityService() {
 
     internal fun findKeyboardWindowInfo(): Pair<IntRect, List<KeyNodeInfo>>? {
         val winList = try { windows } catch (_: Exception) { null } ?: return null
+        val systemWindows = winList.filter { it.type == AccessibilityWindowInfo.TYPE_SYSTEM }.map {
+            val sr = Rect()
+            it.getBoundsInScreen(sr)
+            IntRect(sr.left, sr.top, sr.right, sr.bottom)
+        }
         for (win in winList) {
             if (win.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
             val r = Rect()
             win.getBoundsInScreen(r)
-            val kbRect = IntRect(r.left, r.top, r.right, r.bottom)
+            val kbRect = KeyboardGeometry.clipKeyboardAboveNavigation(
+                IntRect(r.left, r.top, r.right, r.bottom), systemWindows, screenBottomPx(), imeNavStripPx()
+            )
             if (kbRect.width < 200 || kbRect.height < 160) continue
             val nodes = mutableListOf<KeyNodeInfo>()
             win.root?.let { rootNode ->
@@ -404,6 +412,32 @@ class EsferaAccessibilityService : AccessibilityService() {
             return kbRect to nodes
         }
         return null
+    }
+
+    /** Fim real da tela (inclui a barra de navegação). */
+    private fun screenBottomPx(): Int = try {
+        val wm = getSystemService(Context.WINDOW_SERVICE) as android.view.WindowManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) wm.maximumWindowMetrics.bounds.bottom
+        else DisplayMetrics().also { @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(it) }.heightPixels
+    } catch (_: Exception) { 0 }
+
+    /**
+     * Navegação por gestos no Android 13+: o teclado desenha a faixa da barra (voltar/esconder) dentro da
+     * própria janela, sem janela de sistema por cima. Altura dessa faixa; 0 nos outros casos.
+     */
+    private fun imeNavStripPx(): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return 0
+        val gestures = try { Settings.Secure.getInt(contentResolver, "navigation_mode", 0) == 2 } catch (_: Exception) { false }
+        if (!gestures) return 0
+        val res = android.content.res.Resources.getSystem()
+        for (name in listOf("navigation_bar_frame_height", "navigation_bar_height")) {
+            val id = res.getIdentifier(name, "dimen", "android")
+            if (id != 0) {
+                val px = try { res.getDimensionPixelSize(id) } catch (_: Exception) { 0 }
+                if (px > 0) return px
+            }
+        }
+        return 0
     }
 
     private fun collectKeyNodes(

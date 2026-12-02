@@ -12,6 +12,29 @@ class KeyboardGeometryTest {
     private val kbBounds720 = IntRect(0, 1020, 720, 1560)
 
     @Test
+    fun teclado_sob_a_barra_de_navegacao_termina_no_topo_da_barra() {
+        // Ap11 (Realme Android 16, 720x1600) 02/12, navegação por 3 botões.
+        val ime = IntRect(0, 936, 720, 1600)
+        val statusBar = IntRect(0, 0, 720, 80)
+        val navBar = IntRect(0, 1504, 720, 1600)
+        assertEquals(IntRect(0, 936, 720, 1504),
+            KeyboardGeometry.clipKeyboardAboveNavigation(ime, listOf(statusBar, navBar), 1600, 0))
+        // Mesmo aparelho em gestos: sem janela da barra; o teclado desenha a faixa de 96 px.
+        assertEquals(IntRect(0, 936, 720, 1504),
+            KeyboardGeometry.clipKeyboardAboveNavigation(ime, listOf(statusBar), 1600, 96))
+        // Android antigo: o teclado já termina acima da barra; nada muda.
+        val old = IntRect(0, 1020, 720, 1504)
+        assertEquals(old, KeyboardGeometry.clipKeyboardAboveNavigation(old, listOf(statusBar, navBar), 1600, 96))
+        // Teclado acima do fim da tela, sem barra por cima: nada muda.
+        assertEquals(kbBounds720, KeyboardGeometry.clipKeyboardAboveNavigation(kbBounds720, emptyList(), 1600, 96))
+        // Janela estreita (bolha, botão flutuante) não corta.
+        assertEquals(ime, KeyboardGeometry.clipKeyboardAboveNavigation(ime, listOf(IntRect(600, 1500, 700, 1600)), 1600, 0))
+        // Corte que deixaria o teclado com menos de 160 px mantém o original.
+        val tiny = IntRect(0, 1450, 720, 1600)
+        assertEquals(tiny, KeyboardGeometry.clipKeyboardAboveNavigation(tiny, listOf(navBar), 1600, 0))
+    }
+
+    @Test
     fun quebra_de_linha_no_whatsapp_entra_pelo_campo_e_nao_vira_espaco() {
         assertTrue(KeyboardGeometry.isLineBreakGrapheme("\n"))
         assertTrue(KeyboardGeometry.isLineBreakGrapheme("\r\n"))

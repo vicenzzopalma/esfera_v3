@@ -3593,6 +3593,16 @@ impl Database {
         Ok(seconds as u64)
     }
 
+    /// Item 78 (02/12): tentativa em que nada saiu do aparelho ("APARELHO:", ex.: tela bloqueada) some do
+    /// registro. Gravada como "falhou", ela entrava no freio do chip (Ap4: 20 "falhas" de trava falsa e
+    /// 30 min de descanso). A reserva de rede da tentativa sai junto.
+    pub fn discard_chip_attempt(&self, attempt_id: i64) -> Result<(), String> {
+        let conn = self.conn();
+        conn.execute("DELETE FROM ESF_NetworkExtra WHERE AttemptId=?1", params![attempt_id]).map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM ESF_ChipAttempt WHERE AttemptId=?1 AND Outcome='iniciado'", params![attempt_id]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn finish_chip_attempt(&self, attempt_id: i64, sent: bool) -> Result<(), String> {
         self.conn().execute("UPDATE ESF_ChipAttempt SET Outcome=?1,CompletedAt=CASE WHEN ?1='enviado' THEN coalesce(CompletedAt,datetime('now')) ELSE CompletedAt END WHERE AttemptId=?2", params![if sent { "enviado" } else { "falhou" }, attempt_id]).map_err(|e| e.to_string())?;
         Ok(())
@@ -6582,6 +6592,31 @@ mod antiban_tests {
         let id = db.reserve_chip_attempt(&chip, 1, 1, "11999990000", false).unwrap();
         db.finish_chip_attempt(id, true).unwrap();
         assert!(db.reserve_chip_attempt(&Chip { status: "banido".into(), ..chip }, 1, 1, "11999990000", false).is_err());
+    }
+
+    #[test]
+    fn tentativa_sem_envio_pelo_aparelho_nao_entra_no_freio() {
+        let path = std::env::temp_dir().join(format!("esfera_descarte_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
+        let chip = Chip { id: 1, device_id: 1, phone_number: "".into(), chip_name: "".into(), status: "livre".into(), restricted_until: None, created_at: "2020-01-01 00:00:00".into() };
+        for i in 0..20 {
+            db.conn().execute("INSERT INTO ESF_ChipAttempt(ChipId, CompanyId, CampaignId, PhoneDigits, Outcome, CreatedAt) VALUES(1, 1, 1, ?1, 'enviado', datetime('now','-2 days'))", params![Database::opt_out_key(&format!("1199999{:04}",i))]).unwrap();
+        }
+        // Ap4 02/12: 20 tentativas paradas por "tela bloqueada" seguidas. Descartadas, o freio não dispara.
+        for _ in 0..20 {
+            let id = db.reserve_chip_attempt(&chip, 1, 1, "11999990000", false).unwrap();
+            db.reserve_network_extra(id, 3).unwrap();
+            db.discard_chip_attempt(id).unwrap();
+            let rest: i64 = db.conn().query_row("SELECT (SELECT count(*) FROM ESF_ChipAttempt WHERE AttemptId=?1)+(SELECT count(*) FROM ESF_NetworkExtra WHERE AttemptId=?1)", params![id], |r| r.get(0)).unwrap();
+            assert_eq!(rest, 0);
+        }
+        let id = db.reserve_chip_attempt(&chip, 1, 1, "11999990000", false).unwrap();
+        // Tentativa já concluída não é apagada pelo descarte.
+        db.finish_chip_attempt(id, true).unwrap();
+        db.discard_chip_attempt(id).unwrap();
+        let outcome: String = db.conn().query_row("SELECT Outcome FROM ESF_ChipAttempt WHERE AttemptId=?1", params![id], |r| r.get(0)).unwrap();
+        assert_eq!(outcome, "enviado");
     }
 }
 

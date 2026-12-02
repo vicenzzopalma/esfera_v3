@@ -6618,12 +6618,18 @@ impl AdbManager {
     /// Android 8+, mShowingLockscreen nos antigos). Leitura que falha não bloqueia (o resto do fluxo decide).
     fn keyguard_locked(serial: &str) -> bool {
         Self::execute_shell(serial,
-            "dumpsys window policy | grep -E 'showingAndNotOccluded=|mShowingLockscreen=|isStatusBarKeyguard='", 6)
+            "dumpsys window policy | grep -E 'showingAndNotOccluded=|mShowingLockscreen=|isStatusBarKeyguard=';              dumpsys activity activities | grep -oE 'mKeyguardShowing=(true|false)' | head -1", 6)
             .map(|o| Self::keyguard_locked_from(&o)).unwrap_or(false)
     }
 
     fn keyguard_locked_from(policy: &str) -> bool {
         let linhas: Vec<&str> = policy.lines().map(str::trim).collect();
+        // Ap4 (Multilaser Android 11) 02/12: destravado no WhatsApp com showingAndNotOccluded=true e sem a
+        // linha da barra. O KeyguardController (`dumpsys activity activities`) e o isKeyguardShowing do
+        // `dumpsys window` dizem o estado real; quando dizem destravado, não é tela bloqueada.
+        if linhas.iter().any(|l| l.contains("mKeyguardShowing=false") || l.contains("isKeyguardShowing=false")) {
+            return false;
+        }
         if let Some(l) = linhas.iter().find(|l| l.starts_with("showingAndNotOccluded=")) {
             // Samsung Android 8 (Ap2, Ap3, Ap7 em 02/12) fica com showingAndNotOccluded=true com a tela
             // destravada no WhatsApp; nesses a barra de status diz isStatusBarKeyguard=false. Quando a
@@ -8647,6 +8653,16 @@ mod send_safety_tests {
         assert!(AdbManager::keyguard_locked_from("mShowingLockscreen=true mShowingDream=false"));
         assert!(!AdbManager::keyguard_locked_from("mShowingLockscreen=false"));
         assert!(!AdbManager::keyguard_locked_from(""));
+        // Ap4 (Multilaser Android 11) 02/12 destravado no WhatsApp: KeyguardController diz falso.
+        assert!(!AdbManager::keyguard_locked_from("      showingAndNotOccluded=true
+mKeyguardShowing=false"));
+        assert!(!AdbManager::keyguard_locked_from("showingAndNotOccluded=true
+ mExpandedPanel=Window{x} isKeyguardShowing=false"));
+        // Ap4 bloqueado de verdade (17:30): todos os sinais dizem bloqueio.
+        assert!(AdbManager::keyguard_locked_from("      showingAndNotOccluded=true
+mKeyguardShowing=true"));
+        // Samsung 8 bloqueado continua bloqueado com a linha nova.
+        assert!(AdbManager::keyguard_locked_from(&format!("{}mKeyguardShowing=true", ap2)));
         assert!(AdbManager::TELA_BLOQUEADA.starts_with("APARELHO:"));
     }
 

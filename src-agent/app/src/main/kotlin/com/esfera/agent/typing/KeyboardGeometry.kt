@@ -178,6 +178,36 @@ object KeyboardGeometry {
         }
     }
 
+    /**
+     * Item 78 (02/12, Ap11 Realme Android 16): a janela do teclado vai até o fim da tela e a barra de
+     * navegação fica por cima dela (1504-1600 de 1600). A grade punha a última fileira em cima da barra:
+     * a vírgula tocava em "recentes" e o espaço em "início". Corta o fim do teclado:
+     * - no topo de uma janela do sistema (barra de navegação) que cobre o fim do teclado;
+     * - sem essa janela (navegação por gestos, o próprio teclado desenha a faixa da barra), quando o
+     *   teclado chega ao fim da tela, desconta `imeNavStripPx` (altura da faixa; 0 = não desconta).
+     * Resultado baixo demais (< 160 px) mantém o original.
+     */
+    fun clipKeyboardAboveNavigation(
+        kb: IntRect,
+        systemWindows: List<IntRect>,
+        screenBottom: Int,
+        imeNavStripPx: Int
+    ): IntRect {
+        if (!kb.isValid()) return kb
+        val navTop = systemWindows
+            .filter { w ->
+                w.isValid() && w.top > kb.top && w.top < kb.bottom && w.bottom >= kb.bottom - 2 &&
+                    min(w.right, kb.right) - maxOf(w.left, kb.left) >= kb.width / 2
+            }
+            .minOfOrNull { it.top }
+        val bottom = when {
+            navTop != null -> navTop
+            imeNavStripPx > 0 && screenBottom > 0 && kb.bottom >= screenBottom - 2 -> kb.bottom - imeNavStripPx
+            else -> return kb
+        }
+        return if (bottom - kb.top >= 160) kb.copy(bottom = bottom) else kb
+    }
+
     fun resolveKeyAreaBounds(
         kbBounds: IntRect,
         nodes: List<KeyNodeInfo>,

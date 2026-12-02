@@ -2382,7 +2382,12 @@ async fn dispatch_claimed_contact(
                     return Err(format!("{} ritmo reduzido: {}", REGISTRO_FALHOU, e));
                 }
             }
-            if let Err(e) = db_last.finish_chip_attempt(attempt, result.is_ok()) {
+            let settled = match &result {
+                // Nada saiu do aparelho (tela bloqueada etc.): não é falha do chip, não entra no freio.
+                Err(e) if e.starts_with("APARELHO:") => db_last.discard_chip_attempt(attempt),
+                _ => db_last.finish_chip_attempt(attempt, result.is_ok()),
+            };
+            if let Err(e) = settled {
                 // A mensagem pode ter saído: não deixe este contato elegível para reenvio.
                 let _ = db_last.update_contact_status(contact_id_for_safety, "partial");
                 return Err(format!("{} tentativa; contato enviado para revisão: {}", REGISTRO_FALHOU, e));
