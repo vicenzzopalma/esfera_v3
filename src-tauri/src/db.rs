@@ -7335,6 +7335,49 @@ impl Database {
         rows.collect::<Result<Vec<_>>>().map_err(|e| e.to_string())
     }
 
+    fn ensure_audio_transcript_table(&self) -> Result<(), String> {
+        self.conn().execute_batch(
+            "CREATE TABLE IF NOT EXISTS ESF_AudioTranscript (EventId TEXT PRIMARY KEY, Texto TEXT NOT NULL,
+               Fonte TEXT NOT NULL DEFAULT '', CreatedAt TEXT NOT NULL DEFAULT (datetime('now')))").map_err(|e| e.to_string())
+    }
+
+    /// Transcrições já feitas das notas de voz (EventId da resposta capturada -> texto).
+    pub fn audio_transcripts(&self, event_ids: &[String]) -> Result<std::collections::HashMap<String, String>, String> {
+        self.ensure_audio_transcript_table()?;
+        let conn = self.conn();
+        let mut out = std::collections::HashMap::new();
+        let mut stmt = conn.prepare("SELECT Texto FROM ESF_AudioTranscript WHERE EventId=?1").map_err(|e| e.to_string())?;
+        for id in event_ids {
+            if let Ok(t) = stmt.query_row(params![id], |r| r.get::<_, String>(0)) { out.insert(id.clone(), t); }
+        }
+        Ok(out)
+    }
+
+    /// Guarda a transcrição de uma nota de voz (uma vez só por EventId).
+    pub fn save_audio_transcript(&self, event_id: &str, texto: &str, fonte: &str) -> Result<(), String> {
+        self.ensure_audio_transcript_table()?;
+        self.conn().execute("INSERT OR IGNORE INTO ESF_AudioTranscript(EventId,Texto,Fonte) VALUES(?1,?2,?3)", params![event_id, texto, fonte])
+            .map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// Notas de voz (de qualquer contato) recebidas no mesmo WhatsApp do aparelho a até `janela_s` do horário:
+    /// (chave do telefone, unix), em ordem de chegada.
+    pub fn voice_replies_near(&self, device_id: i64, package: &str, user: i64, ts: i64, janela_s: i64) -> Vec<(String, i64)> {
+        let conn = self.conn();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT PhoneDigits, CAST(strftime('%s', ReceivedAt) AS INTEGER) FROM ESF_ReplyInbound WHERE DeviceId=?1 AND Package=?2 AND User=?3
+               AND lower(Text) LIKE '%mensagem de voz%' AND abs(CAST(strftime('%s', ReceivedAt) AS INTEGER) - ?4) <= ?5 ORDER BY ReceivedAt, EventId")
+            else { return vec![] };
+        stmt.query_map(params![device_id, package, user, ts, janela_s], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map(|rows| rows.filter_map(|r| r.ok()).collect()).unwrap_or_default()
+    }
+
+    /// Endereço ADB do aparelho (rowid do ESF_Device).
+    pub fn device_serial(&self, device_id: i64) -> Option<String> {
+        self.conn().query_row("SELECT COALESCE(NULLIF(CurrentAdbAddress,''), AdbDeviceId) FROM ESF_Device WHERE rowid=?1",
+            params![device_id], |r| r.get::<_, Option<String>>(0)).ok().flatten().filter(|s| !s.trim().is_empty())
+    }
+
     /// (PhoneKey, CampaignId) que já têm histórico do Konfiansa (de conversa ou de disparo).
     pub fn konfiansa_history_keys(&self) -> Result<std::collections::HashSet<(String, i32)>, String> {
         let conn = self.conn();
@@ -7577,6 +7620,23 @@ mod historico_konfiansa_db_tests {
         assert_eq!(envios[1].device_id, 0, "sem tentativa registrada: aparelho desconhecido");
         let r = db.device_replies(e.device_id, &e.package, e.user, &Database::opt_out_key(&e.phone), e.sent_ts - 60).unwrap();
         assert_eq!(r.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["r1"]);
+        // Transcrição da nota de voz: guardada uma vez só por EventId.
+        assert!(db.audio_transcripts(&["v1".into()]).unwrap().is_empty());
+        db.save_audio_transcript("v1", "Olha, como eu verifiquei", "veritas+midia").unwrap();
+        db.save_audio_transcript("v1", "outro texto", "adb").unwrap();
+        assert_eq!(db.audio_transcripts(&["v1".into(), "v2".into()]).unwrap().get("v1").map(String::as_str), Some("Olha, como eu verifiquei"));
+        // Notas de voz perto do horário no mesmo WhatsApp (de qualquer contato) — prova do arquivo.
+        {
+            let conn = db.conn();
+            for (ev, fone, quando) in [("n1", "2199990001", "2026-11-27 14:10:00"), ("n2", "2199990009", "2026-11-27 14:14:00"), ("n3", "2199990001", "2026-11-27 18:00:00")] {
+                conn.execute("INSERT INTO ESF_ReplyInbound(EventId,DeviceId,PhoneDigits,ReceivedAt,Text,Package,User,Kind) VALUES(?1,7,?2,?3,'\u{1F3A4} Mensagem de voz (0:08)','com.whatsapp.w4b',0,'media')",
+                    params![ev, fone, quando]).unwrap();
+            }
+        }
+        let t = chrono::NaiveDate::from_ymd_opt(2026, 11, 27).unwrap().and_hms_opt(14, 10, 0).unwrap().and_utc().timestamp();
+        let perto = db.voice_replies_near(7, "com.whatsapp.w4b", 0, t, 600);
+        assert_eq!(perto.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["2199990001", "2199990009"], "a do outro devedor 4 min depois aparece");
+        assert_eq!(db.voice_replies_near(7, "com.whatsapp.w4b", 0, t + 4 * 3600 - 600, 600).len(), 1);
         assert!(db.team_phone_keys().contains(&Database::opt_out_key("5547996271722")));
         let key = Database::opt_out_key("+5521999990001");
         assert!(db.create_dispatch_history(&key, "+5521999990001", 22, 1, "interno", "externo", 63).unwrap().is_some());
