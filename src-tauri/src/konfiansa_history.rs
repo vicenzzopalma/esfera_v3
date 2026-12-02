@@ -159,12 +159,16 @@ async fn external_by_ai_with(db: &Arc<Database>, campaign_id: i32, base: &str, c
     // A IA lê os fatos e a conversa (dono, 19/11: o externo conta o que aconteceu); a conferência usa só os fatos.
     let entrada = if conversa.trim().is_empty() { base.to_string() } else { format!("{}\n\nConversa pelo WhatsApp:\n{}", base, conversa) };
     let db2 = db.clone();
-    let chain = tokio::task::spawn_blocking(move || {
+    let mut chain = tokio::task::spawn_blocking(move || {
         let company = db2.get_campaign_company_id(campaign_id).unwrap_or(1);
         let mut cfg = db2.get_ai_config(company).or_else(|| db2.get_ai_config(1)).ok_or("IA não configurada")?;
         cfg.system_prompt = prompt.to_string();
         Ok::<_, String>(crate::dispatcher::build_ai_fallback_chain(&db2, company, &cfg))
     }).await.map_err(|e| e.to_string())??;
+    // Dono (30/11, "use o codex"): no histórico externo a Luna (Codex) vem primeiro dentro da fila da VPS.
+    for cfg in chain.iter_mut().filter(|c| c.provider.eq_ignore_ascii_case("fila_vps")) {
+        cfg.model = crate::ai_engine::AiEngine::fila_vps_luna_primeiro(&cfg.model);
+    }
     let mut erros = Vec::new();
     for cfg in &chain {
         match crate::ai_engine::AiEngine::generate_message_chain(std::slice::from_ref(cfg), &entrada, "").await {
