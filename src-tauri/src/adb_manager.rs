@@ -6625,7 +6625,11 @@ impl AdbManager {
     fn keyguard_locked_from(policy: &str) -> bool {
         let linhas: Vec<&str> = policy.lines().map(str::trim).collect();
         if let Some(l) = linhas.iter().find(|l| l.starts_with("showingAndNotOccluded=")) {
-            return l.ends_with("=true");
+            // Samsung Android 8 (Ap2, Ap3, Ap7 em 02/12) fica com showingAndNotOccluded=true com a tela
+            // destravada no WhatsApp; nesses a barra de status diz isStatusBarKeyguard=false. Quando a
+            // linha da barra existe, ela também precisa dizer bloqueio.
+            let barra_destravada = linhas.iter().any(|l| l.contains("isStatusBarKeyguard=false"));
+            return l.ends_with("=true") && !barra_destravada;
         }
         linhas.iter().any(|l| l.contains("mShowingLockscreen=true") || l.contains("isStatusBarKeyguard=true"))
     }
@@ -8635,6 +8639,9 @@ mod send_safety_tests {
         // Ap2 (Samsung Android 8.1), 30/11.
         let ap2 = "    mStatusBar=Window{a783644 u0 StatusBar} isStatusBarKeyguard=true\n      showing=true\n      showingAndNotOccluded=true\n";
         assert!(AdbManager::keyguard_locked_from(ap2));
+        // Ap7 (Samsung Android 8) 02/12 destravado no WhatsApp: não é tela bloqueada.
+        let ap7 = "    mStatusBar=Window{284981c u0 StatusBar} isStatusBarKeyguard=false\n      showingAndNotOccluded=true\n";
+        assert!(!AdbManager::keyguard_locked_from(ap7));
         // Bloqueio coberto pelo app (occluded) não é tela bloqueada; sem a linha nova, vale a antiga.
         assert!(!AdbManager::keyguard_locked_from("isStatusBarKeyguard=true\nshowingAndNotOccluded=false"));
         assert!(AdbManager::keyguard_locked_from("mShowingLockscreen=true mShowingDream=false"));
