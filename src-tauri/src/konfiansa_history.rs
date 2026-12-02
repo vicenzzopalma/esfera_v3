@@ -503,7 +503,7 @@ pub fn history_text_problem(texto: &str) -> Option<String> {
     if texto.chars().any(|c| c as u32 > 0xFF) { return Some("caractere fora do Latin-1 (emoji?)".into()); }
     let t = texto.to_lowercase();
     let palavras: Vec<&str> = t.split(|c: char| !c.is_alphanumeric()).collect();
-    if palavras.iter().any(|w| matches!(*w, "robô" | "robo" | "robôs" | "robos" | "bot" | "chatbot") || w.starts_with("automa")) {
+    if palavras.iter().any(|w| matches!(*w, "robô" | "robo" | "robôs" | "robos" | "bot" | "chatbot") || w.starts_with("automa") || w.starts_with("automá")) {
         return Some("palavra proibida: robô/automação".into());
     }
     if texto.split(|c: char| !c.is_alphanumeric()).any(|w| w == "IA" || w == "AI" || w == "ia") || t.contains("i.a.")
@@ -1166,7 +1166,7 @@ pub fn start(db: Arc<Database>) {
 mod tests {
     use super::*;
 
-    fn m(ts: i64, from_me: bool, push: &str, text: &str) -> WaMessageRow {
+    pub(super) fn m(ts: i64, from_me: bool, push: &str, text: &str) -> WaMessageRow {
         WaMessageRow { msg_id: ts.to_string(), ts, phone_key: "1191703561".into(), phone: "5511991703561".into(), from_me,
             push_name: push.into(), text: text.into(), campaign_id: 16, owner: String::new() }
     }
@@ -1398,7 +1398,7 @@ mod cadence_history_tests {
         // "dia", "iniciativa" e "via" não são a palavra IA.
         assert_eq!(history_text_problem("Na data de hoje, via WhatsApp, por iniciativa do credor, dia 27."), None);
         // A conferência da resposta da IA usa as mesmas proibições.
-        let (base, tipo) = build_external("", "silencio", &[m(1_796_000_000, true, "R", "Oi")]);
+        let (base, tipo) = build_external("", "silencio", &[super::tests::m(1_796_000_000, true, "R", "Oi")]);
         assert!(!external_ok(&base, tipo, "Enviamos pelo robô mensagem ao (47) 99683-4632; aguardamos o retorno."));
     }
 
