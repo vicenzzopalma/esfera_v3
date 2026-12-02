@@ -23,3 +23,6 @@ CREATE TABLE IF NOT EXISTS ESF_TypingEvent (
 );
 
 CREATE INDEX IF NOT EXISTS idx_typing_event_device ON ESF_TypingEvent(DeviceKey, EventId DESC);
+
+-- Dono 02/12: a pausa por digitação instável saiu; limpa a marca antiga (aparelhos 11 e 12).
+UPDATE ESF_TypingHealth SET Instability = NULL WHERE Instability IS NOT NULL;

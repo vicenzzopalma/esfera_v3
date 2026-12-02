@@ -6696,7 +6696,7 @@ impl AdbManager {
     }
 
     /// Aplica a trava e registra o resultado na saúde da digitação (etapa "chat"): duas conversas
-    /// erradas seguidas pausam o aparelho pelo mesmo freio da digitação instável.
+    /// erradas ficam registradas; desde 02/12 não pausam mais o aparelho (a trava barra só o envio).
     fn guard_target_chat(
         serial: &str, xml: &str, phone: &str, typing: Option<&crate::typing_quality::TypingOperation<'_>>, momento: &str,
     ) -> Result<(), String> {

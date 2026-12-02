@@ -55,13 +55,12 @@ impl Database {
         Ok(())
     }
 
+    /// Só a falta de capacidade (teclado/agente) bloqueia o aparelho. A pausa por digitação instável
+    /// foi retirada a pedido do dono (02/12): o aparelho segue online e enviando; a trava do número
+    /// (conversa provada antes de digitar/enviar) continua em cada envio.
     pub(crate) fn typing_block_reason(&self, key: &str) -> rusqlite::Result<Option<String>> {
         self.pooled_conn()?.query_row(
-            "SELECT CASE WHEN Instability IS NOT NULL AND CapabilityIssue IS NOT NULL
-                    THEN 'pausado: digitação instável (' || Instability || '); ' || CapabilityIssue
-                    WHEN Instability IS NOT NULL THEN 'pausado: digitação instável (' || Instability || ')'
-                    ELSE CapabilityIssue END
-             FROM ESF_TypingHealth WHERE DeviceKey = ?1",
+            "SELECT CapabilityIssue FROM ESF_TypingHealth WHERE DeviceKey = ?1",
             [key], |row| row.get::<_, Option<String>>(0),
         ).optional().map(Option::flatten)
     }
@@ -120,25 +119,13 @@ impl Database {
             params![key, id, stage, outcome, ime, cleanup, number("grafemas"), number("toques"),
                 number("correcoes"), number("fallbacks"), number("invalidacoes"), detail],
         )?;
-        let mut paused = None;
         if added != 0 {
             tx.execute("INSERT OR IGNORE INTO ESF_TypingHealth (DeviceKey) VALUES (?1)", [key])?;
-            let instability = tx.query_row(
-                include_str!("typing_quality_threshold.sql"), params![key, stage],
-                |row| row.get::<_, Option<String>>(0),
-            )?;
-            if let Some(instability) = instability {
-                let changed = tx.execute(
-                    "UPDATE ESF_TypingHealth SET Instability = ?2 WHERE DeviceKey = ?1 AND Instability IS NULL",
-                    params![key, instability],
-                )?;
-                if changed != 0 {
-                    paused = Some(format!("pausado: digitação instável ({})", instability));
-                }
-            }
         }
         tx.commit()?;
-        Ok(paused)
+        // Sem pausa automática do aparelho por falhas de digitação (dono, 02/12): a falha fica
+        // registrada e o número vai para outro aparelho pela regra de reenvio do disparo.
+        Ok(None)
     }
 }
 
@@ -152,46 +139,39 @@ mod trava_conversa_tests {
         Database::init(path.to_string_lossy().as_ref()).expect("db")
     }
 
-    /// Ap3, 30/11: "sem conversa na tela" não é conversa errada; só 3 seguidas pausam, e o detalhe fica gravado.
+    /// Dono, 02/12: falhas de digitação (busca, composição) e conversas erradas não pausam mais o
+    /// aparelho; o detalhe continua gravado para diagnóstico.
     #[test]
-    fn sem_conversa_pausa_so_na_terceira_e_grava_o_detalhe() {
-        let db = temp_db("nochat");
-        let key = "1:hardware:ESF-NOCHAT";
-        assert_eq!(db.record_typing_event(key, "n1", "chat", "NOCHAT", "momento=antes_de_enviar cabecalho=- tela=w4b/HomeActivity").unwrap(), None);
-        assert_eq!(db.record_typing_event(key, "n2", "chat", "NOCHAT", "").unwrap(), None);
-        assert!(db.typing_block_reason(key).unwrap().is_none(), "duas sem conversa não pausam mais");
-        let pausa = db.record_typing_event(key, "n3", "chat", "NOCHAT", "").unwrap().expect("terceira pausa");
-        assert!(pausa.contains("sem a conversa aberta"), "{}", pausa);
+    fn falhas_de_digitacao_nao_pausam_o_aparelho() {
+        let db = temp_db("sem_pausa");
+        let key = "1:hardware:ESF-SEMPAUSA";
+        for (i, (stage, outcome)) in [("search", "FAIL"), ("search", "FAIL"), ("compose", "FAIL"), ("compose", "FAIL"),
+            ("chat", "FAIL"), ("chat", "FAIL"), ("chat", "NOCHAT"), ("chat", "NOCHAT"), ("chat", "NOCHAT")].iter().enumerate() {
+            assert_eq!(db.record_typing_event(key, &format!("e{}", i), stage, outcome, "tela=w4b/HomeActivity").unwrap(), None);
+        }
+        assert!(db.typing_block_reason(key).unwrap().is_none());
+        assert!(db.typing_instability(key).unwrap().is_none());
         let detalhe: Option<String> = db.pooled_conn().unwrap().query_row(
-            "SELECT Detail FROM ESF_TypingEvent WHERE OperationId='n1'", [], |r| r.get(0)).unwrap();
+            "SELECT Detail FROM ESF_TypingEvent WHERE OperationId='e0'", [], |r| r.get(0)).unwrap();
         assert!(detalhe.unwrap().contains("HomeActivity"));
     }
 
+    /// A marca antiga de instabilidade (aparelhos 11 e 12) some ao abrir o banco; a falta de
+    /// capacidade do teclado continua bloqueando.
     #[test]
-    fn sem_conversa_no_meio_nao_completa_duas_erradas() {
-        let db = temp_db("misto");
-        let key = "1:hardware:ESF-MISTO";
-        db.record_typing_event(key, "m1", "chat", "FAIL", "").unwrap();
-        db.record_typing_event(key, "m2", "chat", "NOCHAT", "").unwrap();
+    fn marca_antiga_some_e_capacidade_continua_bloqueando() {
+        let path = std::env::temp_dir().join(format!("esfera_trava_conversa_antiga_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let key = "1:hardware:ESF-ANTIGA";
+        {
+            let db = Database::init(path.to_string_lossy().as_ref()).expect("db");
+            db.pooled_conn().unwrap().execute(
+                "INSERT INTO ESF_TypingHealth (DeviceKey, Instability) VALUES (?1, 'duas falhas consecutivas')", [key]).unwrap();
+        }
+        let db = Database::init(path.to_string_lossy().as_ref()).expect("db");
+        assert!(db.typing_instability(key).unwrap().is_none());
         assert!(db.typing_block_reason(key).unwrap().is_none());
-        db.record_typing_event(key, "m3", "chat", "FAIL", "").unwrap();
-        assert!(db.typing_block_reason(key).unwrap().is_none());
-        assert!(db.record_typing_event(key, "m4", "chat", "FAIL", "").unwrap().is_some());
-    }
-
-    /// Duas conversas erradas seguidas pausam o aparelho; uma certa no meio zera a sequência.
-    #[test]
-    fn duas_conversas_erradas_seguidas_pausam_o_aparelho() {
-        let db = temp_db("pausa");
-        let key = "1:hardware:ESF-TESTE";
-        assert_eq!(db.record_typing_event(key, "c1", "chat", "FAIL", "").unwrap(), None);
-        assert_eq!(db.record_typing_event(key, "c2", "chat", "OK", "").unwrap(), None);
-        assert_eq!(db.record_typing_event(key, "c3", "chat", "FAIL", "").unwrap(), None);
-        assert!(db.typing_block_reason(key).unwrap().is_none());
-        let paused = db.record_typing_event(key, "c4", "chat", "FAIL", "").unwrap().expect("pausa");
-        assert!(paused.contains("duas conversas erradas seguidas"), "{}", paused);
-        assert!(db.typing_block_reason(key).unwrap().unwrap().contains("conversas erradas"));
-        // Outro aparelho segue livre.
-        assert!(db.typing_block_reason("1:hardware:ESF-OUTRO").unwrap().is_none());
+        db.set_typing_capability(key, Some("teclado ausente")).unwrap();
+        assert_eq!(db.typing_block_reason(key).unwrap().as_deref(), Some("teclado ausente"));
     }
 }
