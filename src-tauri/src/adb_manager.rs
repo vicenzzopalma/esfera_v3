@@ -21,6 +21,13 @@ static UI_DUMP_AGENT_DOWN: std::sync::LazyLock<std::sync::Mutex<HashMap<String, 
 /// WhatsApp (pacote, usuário Android) escolhido pelo último envio de cada aparelho (`last_send_target`).
 /// WhatsApp pedindo a senha: o aparelho sai da fila até alguém destravar, sem apertar voltar.
 const WHATSAPP_COM_SENHA: &str = "TRAVA: WhatsApp pedindo a senha ou a digital; destrave no aparelho";
+/// Prefixo do erro de restrição temporária do WhatsApp, seguido dos segundos até acabar ("... 18125 s").
+pub const RESTRITA_TEMPORARIA: &str = "RESTRITA_TEMPORARIA:";
+
+/// Segundos que faltam na restrição temporária (`RESTRITA_TEMPORARIA: 18125 s`).
+pub fn restriction_secs(error: &str) -> Option<u64> {
+    error.strip_prefix(RESTRITA_TEMPORARIA)?.trim().trim_end_matches('s').trim().parse().ok()
+}
 /// Regra do dono (23/11): conversa do WhatsApp nunca abre por link, nem como reserva.
 const WHATSAPP_LINK_BLOQUEADO: &str = "Link do WhatsApp bloqueado: a conversa só abre pela busca dentro do app.";
 
@@ -5671,8 +5678,14 @@ impl AdbManager {
                 // Voltar aqui sairia do WhatsApp. Só quem tem a senha destrava: o aparelho sai da fila.
                 return Err(WHATSAPP_COM_SENHA.to_string());
             }
-            if in_app && Self::shows_restricted_account(&Self::ui_dump(serial)) {
-                return Err("CONTA_RESTRITA: WhatsApp indica conta restrita ou banida".to_string());
+            if in_app {
+                let xml = Self::ui_dump(serial);
+                if Self::shows_restricted_account(&xml) {
+                    return Err("CONTA_RESTRITA: WhatsApp indica conta restrita ou banida".to_string());
+                }
+                if let Some(seconds) = Self::temporary_restriction_secs(&xml) {
+                    return Err(format!("{} {} s", RESTRITA_TEMPORARIA, seconds));
+                }
             }
             if in_app && focus_raw.contains("HomeActivity") {
                 break;
@@ -5915,6 +5928,26 @@ impl AdbManager {
             .iter().any(|s| text.contains(s))
     }
 
+    /// Restrição temporária do WhatsApp ("Sua conta está restringida no momento", com contagem
+    /// regressiva; não pode iniciar conversa nova). Devolve os segundos até acabar, com 5 min de folga;
+    /// sem contagem legível, 1 h. Diferente do banimento (`shows_restricted_account`), passa sozinha.
+    fn temporary_restriction_secs(xml: &str) -> Option<u64> {
+        let text = Self::whatsapp_status_text(xml);
+        let restricted = ["sua conta está restringida", "sua conta está restrita", "conta restringida no momento",
+            "your account is restricted", "account is restricted right now", "tu cuenta está restringida"]
+            .iter().any(|s| text.contains(s));
+        if !restricted { return None; }
+        let countdown = text.split(|c: char| !(c.is_ascii_digit() || c == ':')).find_map(|token| {
+            let parts: Vec<u64> = token.split(':').map(|p| p.parse().ok()).collect::<Option<Vec<u64>>>()?;
+            match parts.as_slice() {
+                [h, m, s] if *m < 60 && *s < 60 => Some(h * 3600 + m * 60 + s),
+                [m, s] if *s < 60 => Some(m * 60 + s),
+                _ => None,
+            }
+        });
+        Some(countdown.map_or(3600, |s| s + 300))
+    }
+
     fn shows_no_whatsapp(xml: &str) -> bool {
         let lower = Self::whatsapp_status_text(xml);
         [
@@ -6043,7 +6076,8 @@ impl AdbManager {
     /// - texto ainda no campo e nenhuma bolha nova: nada saiu, falha comum (o contato volta à fila);
     /// - relógio na bolha nova: pendente de rede, reconfere até o prazo; continua no WhatsApp, que
     ///   entrega sozinho quando a rede voltar, então conta como enviada (reenviar duplicaria);
-    /// - campo vazio sem bolha conferida (ids/estrutura desconhecidos): enviada, como antes;
+    /// - campo vazio sem relógio nem tique conferidos na bolha nova: INCERTO (dono, 03/12: a mensagem
+    ///   das 08:57 do Ap11 ficou com o "!" vermelho e tinha sido contada como enviada);
     /// - INCERTO só com indício de problema: bolha marcada como não enviada, outra conversa na tela,
     ///   campo com outro texto ou tela ilegível até o fim do prazo. INCERTO nunca é reenviado.
     fn confirm_sent(serial: &str, before: &str, digits: &str, text: &str) -> Result<(), String> {
@@ -6071,7 +6105,7 @@ impl AdbManager {
         }
         match state {
             SendCheck::Pending => println!("[ENVIO] Mensagem registrada no WhatsApp de {} e ainda aguardando a rede (relógio); o WhatsApp entrega sozinho.", serial),
-            SendCheck::Emptied => println!("[ENVIO] Campo esvaziou após Enviar em {}; bolha não conferida na tela, contada como enviada.", serial),
+            SendCheck::Emptied => println!("[ENVIO] Campo esvaziou após Enviar em {}, sem relógio nem tique na bolha nova: fica para revisão.", serial),
             _ => {}
         }
         Self::send_outcome(state)
@@ -6080,7 +6114,9 @@ impl AdbManager {
     /// Resultado do envio pelo último estado visto (ver `confirm_sent`).
     fn send_outcome(state: SendCheck) -> Result<(), String> {
         match state {
-            SendCheck::Confirmed | SendCheck::Pending | SendCheck::Emptied => Ok(()),
+            // Só conta como enviada com a prova do WhatsApp na bolha nova: tique ou relógio.
+            SendCheck::Confirmed | SendCheck::Pending => Ok(()),
+            SendCheck::Emptied => Err("INCERTO: o campo esvaziou, mas o WhatsApp não mostrou relógio nem tique na mensagem; confira a conversa no aparelho antes de tentar novamente".into()),
             SendCheck::StillInField => Err("O botão Enviar não respondeu: a mensagem continua no campo".into()),
             SendCheck::Failed => Err("INCERTO: o WhatsApp marcou a mensagem como não enviada; confira a conversa no aparelho antes de tentar novamente".into()),
             SendCheck::WrongChat => Err("INCERTO: outra conversa apareceu na tela depois do toque em Enviar; confira no aparelho antes de tentar novamente".into()),
@@ -6282,6 +6318,11 @@ impl AdbManager {
                     }
                 }
                 println!("[BUSCA] A conversa de {} não abriu depois de tocar no resultado.", digits);
+                // Ap2, 03/12: o toque abriu o aviso de conta restringida (não inicia conversa nova).
+                if let Some(seconds) = Self::temporary_restriction_secs(&Self::ui_dump(serial)) {
+                    Self::wa_key_without_leaving(serial, pkg, 4, true);
+                    return Err(format!("{} {} s", RESTRITA_TEMPORARIA, seconds));
+                }
                 Self::wa_close_search(serial, pkg);
                 Ok(false)
             }
@@ -8750,7 +8791,7 @@ mKeyguardShowing=true"));
     }
 
     #[test]
-    fn campo_vazio_com_estrutura_desconhecida_conta_como_enviado() {
+    fn campo_vazio_com_estrutura_desconhecida_nao_prova_o_envio() {
         let typed = "Olá Maria, tudo bem?";
         let before = chat_with(HEADER, &HISTORY, typed, "com.whatsapp:id/conversation_text_row");
         // Ids da bolha mudaram nesta versão do WhatsApp: só o campo vazio fala.
@@ -8802,13 +8843,14 @@ mKeyguardShowing=true"));
 
     #[test]
     fn so_campo_cheio_e_reenviado_e_incerto_exige_indicio() {
-        for ok in [SendCheck::Confirmed, SendCheck::Pending, SendCheck::Emptied] {
+        // Só tique ou relógio na bolha nova contam como enviada.
+        for ok in [SendCheck::Confirmed, SendCheck::Pending] {
             assert_eq!(AdbManager::send_outcome(ok), Ok(()), "{:?}", ok);
         }
         // Nada saiu: falha comum, sem o prefixo INCERTO (o dispatcher tenta de novo).
         let full = AdbManager::send_outcome(SendCheck::StillInField).unwrap_err();
         assert!(!full.starts_with("INCERTO:"), "{}", full);
-        for doubtful in [SendCheck::Failed, SendCheck::WrongChat, SendCheck::OtherText, SendCheck::Unreadable] {
+        for doubtful in [SendCheck::Emptied, SendCheck::Failed, SendCheck::WrongChat, SendCheck::OtherText, SendCheck::Unreadable] {
             assert!(AdbManager::send_outcome(doubtful).unwrap_err().starts_with("INCERTO:"), "{:?}", doubtful);
         }
     }
@@ -9889,6 +9931,20 @@ mod no_whatsapp_tests {
 
     fn dialog(text: &str) -> String {
         format!(r#"<node package="com.whatsapp" resource-id="com.whatsapp:id/alert_root"><node package="com.whatsapp" resource-id="android:id/message" text="{}" /></node>"#, text)
+    }
+
+    #[test]
+    fn restricao_temporaria_le_a_contagem_e_nao_e_banimento() {
+        // Ap2, 03/12 09:45: folha "Sua conta está restringida no momento" com 5:02:05 na contagem.
+        let sheet = r#"<node package="com.whatsapp"><node package="com.whatsapp" text="5:02:05" /><node package="com.whatsapp" text="Sua conta está restringida no momento" /><node package="com.whatsapp" text="No momento, não será possível iniciar novas conversas nem usar alguns outros recursos." /><node package="com.whatsapp" text="Fechar" /></node>"#;
+        assert_eq!(AdbManager::temporary_restriction_secs(sheet), Some(5 * 3600 + 2 * 60 + 5 + 300));
+        assert!(!AdbManager::shows_restricted_account(sheet));
+        let sem_contagem = dialog("Sua conta está restringida no momento");
+        assert_eq!(AdbManager::temporary_restriction_secs(&sem_contagem), Some(3600));
+        assert_eq!(AdbManager::temporary_restriction_secs(&dialog("Iniciando conversa...")), None);
+        let erro = format!("{} {} s", super::RESTRITA_TEMPORARIA, 18425);
+        assert_eq!(super::restriction_secs(&erro), Some(18425));
+        assert_eq!(super::restriction_secs("A conversa não abriu"), None);
     }
 
     #[test]

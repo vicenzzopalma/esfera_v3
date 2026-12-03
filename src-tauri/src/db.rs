@@ -1216,6 +1216,8 @@ impl Database {
         // Sem backfill: envio antigo fica ''/0.
         let _ = self.conn().execute("ALTER TABLE ESF_ChipAttempt ADD COLUMN SourcePackage TEXT NOT NULL DEFAULT ''", []);
         let _ = self.conn().execute("ALTER TABLE ESF_ChipAttempt ADD COLUMN SourceUser INTEGER NOT NULL DEFAULT 0", []);
+        // Motivo da falha que condena o número (ex.: 'conversa_nao_abriu'); vazio nas demais.
+        let _ = self.conn().execute("ALTER TABLE ESF_ChipAttempt ADD COLUMN FailReason TEXT NOT NULL DEFAULT ''", []);
         // A tela de respostas detectadas consulta a cada 30 s por aparelho, telefone e horário.
         let _ = self.conn().execute("CREATE INDEX IF NOT EXISTS idx_chip_attempt_detector ON ESF_ChipAttempt(SourceDeviceId, PhoneDigits, CreatedAt)", []);
         self.conn().execute_batch("CREATE TABLE IF NOT EXISTS ESF_NetworkLimits (
@@ -3589,6 +3591,17 @@ impl Database {
         }
     }
 
+    /// WhatsApp com restrição temporária (contagem na tela, Ap2 03/12): o chip descansa até ela acabar,
+    /// sem contar uma vez do freio. Um descanso maior já em curso fica como está.
+    pub fn rest_chip_for_restriction(&self, chip_id: i32, seconds: u64) -> Result<(), String> {
+        let now = chrono::Utc::now();
+        let day = now.with_timezone(&chrono::Local).date_naive().format("%Y-%m-%d").to_string();
+        let until = sql_utc(now + chrono::TimeDelta::try_seconds(seconds as i64).unwrap_or_default());
+        self.conn().execute("INSERT INTO ESF_ChipBrakeRest(ChipId,Day,Count,UntilAt,Released) VALUES(?1,?2,0,?3,0)
+             ON CONFLICT(ChipId,Day) DO UPDATE SET UntilAt=CASE WHEN Released=0 AND UntilAt>excluded.UntilAt THEN UntilAt ELSE excluded.UntilAt END,Released=0",
+            params![chip_id, day, until]).map(|_| ()).map_err(|e| e.to_string())
+    }
+
     pub fn extend_chip_cooldown(&self, chip_id: i32, seconds: u64) -> Result<(), String> {
         self.conn().execute("INSERT INTO ESF_ChipCooldown(ChipId,NextAt) VALUES(?1,datetime('now',?2)) ON CONFLICT(ChipId) DO UPDATE SET NextAt=max(NextAt,excluded.NextAt)", params![chip_id,format!("+{} seconds",seconds)]).map(|_| ()).map_err(|e|e.to_string())
     }
@@ -3608,6 +3621,28 @@ impl Database {
         // dos limites do chip, do teto da rede e do descanso a cada N tentativas.
         conn.execute("UPDATE ESF_ChipAttempt SET Outcome='descartado', CompletedAt=datetime('now') WHERE AttemptId=?1 AND Outcome='iniciado'", params![attempt_id]).map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Grava o motivo da falha da tentativa (ver `devices_where_chat_never_opened`).
+    pub fn set_chip_attempt_fail_reason(&self, attempt_id: i64, reason: &str) -> Result<(), String> {
+        self.conn().execute("UPDATE ESF_ChipAttempt SET FailReason=?2 WHERE AttemptId=?1", params![attempt_id, reason])
+            .map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// Quantos aparelhos saudáveis diferentes falharam com o número pelo `reason` nos últimos 7 dias.
+    /// Saudável = o mesmo aparelho enviou a pelo menos 2 OUTROS números até 90 min antes ou depois da
+    /// falha: aparelho que não abre conversa nenhuma (Ap2 e Ap11, 03/12) não condena o número.
+    pub fn devices_where_chat_never_opened(&self, company_id: i32, phone: &str, reason: &str) -> Result<i64, String> {
+        let key = Self::opt_out_key(phone);
+        if key.is_empty() || reason.is_empty() { return Ok(0); }
+        self.conn().query_row(
+            "SELECT COUNT(DISTINCT a.SourceDeviceId) FROM ESF_ChipAttempt a
+             WHERE a.CompanyId=?1 AND a.PhoneDigits=?2 AND a.FailReason=?3 AND a.SourceDeviceId IS NOT NULL
+               AND a.CreatedAt >= datetime('now','-7 days')
+               AND (SELECT COUNT(*) FROM ESF_ChipAttempt b WHERE b.SourceDeviceId=a.SourceDeviceId AND b.Outcome='enviado'
+                    AND b.PhoneDigits<>a.PhoneDigits
+                    AND b.CreatedAt BETWEEN datetime(a.CreatedAt,'-90 minutes') AND datetime(a.CreatedAt,'+90 minutes')) >= 2",
+            params![company_id, key, reason], |r| r.get(0)).map_err(|e| e.to_string())
     }
 
     pub fn finish_chip_attempt(&self, attempt_id: i64, sent: bool) -> Result<(), String> {
@@ -6624,6 +6659,56 @@ mod antiban_tests {
         db.discard_chip_attempt(id).unwrap();
         let outcome: String = db.conn().query_row("SELECT Outcome FROM ESF_ChipAttempt WHERE AttemptId=?1", params![id], |r| r.get(0)).unwrap();
         assert_eq!(outcome, "enviado");
+    }
+
+    #[test]
+    fn restricao_temporaria_descansa_o_chip_ate_acabar() {
+        let path = std::env::temp_dir().join(format!("esfera_restrita_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
+        db.rest_chip_for_restriction(8, 5 * 3600).unwrap();
+        let rest = db.chip_brake_rest(8).unwrap().expect("chip descansando");
+        assert!(rest.seconds > 5 * 3600 - 60 && rest.seconds <= 5 * 3600, "{}", rest.seconds);
+        // Uma leitura com menos tempo não encurta o descanso.
+        db.rest_chip_for_restriction(8, 600).unwrap();
+        assert!(db.chip_brake_rest(8).unwrap().unwrap().seconds > 5 * 3600 - 60);
+        // Não conta uma vez do freio.
+        let count: i64 = db.conn().query_row("SELECT Count FROM ESF_ChipBrakeRest WHERE ChipId=8", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn numero_so_e_condenado_por_aparelhos_saudaveis_diferentes() {
+        let path = std::env::temp_dir().join(format!("esfera_conversa_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
+        let chip = |id: i32| Chip { id, device_id: id, phone_number: "".into(), chip_name: "".into(), status: "livre".into(), restricted_until: None, created_at: "2020-01-01 00:00:00".into() };
+        let alvo = "+5547988441745";
+        let falha = |aparelho: i32| {
+            let id = db.reserve_chip_attempt(&chip(aparelho), 1, 24, alvo, false).unwrap();
+            db.finish_chip_attempt(id, false).unwrap();
+            db.set_chip_attempt_fail_reason(id, "conversa_nao_abriu").unwrap();
+        };
+        let envios = |aparelho: i32, n: i32| for i in 0..n {
+            db.conn().execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Outcome,SourceDeviceId,CreatedAt) VALUES(?1,1,24,?2,'enviado',?1,datetime('now','-10 minutes'))",
+                params![aparelho, format!("11977{:06}", aparelho * 100 + i)]).unwrap();
+        };
+        // Ap2 e Ap11 (03/12): falham com todo mundo, não contam.
+        falha(20); falha(8);
+        assert_eq!(db.devices_where_chat_never_opened(1, alvo, "conversa_nao_abriu").unwrap(), 0);
+        // Aparelho com só 1 envio confirmado no período ainda não é prova.
+        envios(25, 1); falha(25);
+        assert_eq!(db.devices_where_chat_never_opened(1, alvo, "conversa_nao_abriu").unwrap(), 0);
+        envios(25, 1); envios(21, 2); envios(12, 3);
+        falha(25); falha(21);
+        assert_eq!(db.devices_where_chat_never_opened(1, alvo, "conversa_nao_abriu").unwrap(), 2);
+        falha(12);
+        assert_eq!(db.devices_where_chat_never_opened(1, alvo, "conversa_nao_abriu").unwrap(), 3);
+        // Outra empresa ou outro motivo não somam.
+        assert_eq!(db.devices_where_chat_never_opened(2, alvo, "conversa_nao_abriu").unwrap(), 0);
+        assert_eq!(db.devices_where_chat_never_opened(1, alvo, "outro").unwrap(), 0);
+        // Envio ao próprio número não prova que o aparelho está saudável.
+        assert_eq!(db.devices_where_chat_never_opened(1, "+5511900000000", "conversa_nao_abriu").unwrap(), 0);
     }
 }
 

@@ -369,6 +369,19 @@ fn device_side_miss(error: &str) -> bool {
     !error.starts_with("PARCIAL:") && !error.starts_with("INCERTO:") && SINAIS.iter().any(|s| error.contains(s))
 }
 
+/// Motivo gravado na tentativa quando a conversa com o número não abre (busca sem o número,
+/// toque no resultado sem abrir, aviso de número sem WhatsApp não lido).
+pub(crate) const CONVERSA_NAO_ABRIU: &str = "conversa_nao_abriu";
+/// Dono (03/12): com a conversa sem abrir em tantos aparelhos saudáveis diferentes, o número sai
+/// da fila como inválido (lista "não disparar") e para de queimar tentativas.
+pub(crate) const NUMBER_MISS_DEVICES: i64 = 3;
+
+/// A falha é do número, não do aparelho: a conversa não abriu. Alerta de rede lenta é do aparelho.
+fn number_side_miss(error: &str) -> bool {
+    !error.starts_with("PARCIAL:") && !error.starts_with("INCERTO:") && !error.starts_with("APARELHO:")
+        && error.contains("não abriu") && !error.contains("rede lenta")
+}
+
 /// Tira o aparelho da rodada por alguns segundos; o contato continua pendente para outro aparelho.
 fn mark_device_unavailable(serial: &str, seconds: u64) {
     if let Ok(mut unavailable) = DEVICE_UNAVAILABLE_UNTIL.lock() {
@@ -2424,6 +2437,9 @@ async fn dispatch_claimed_contact(
                 if e.starts_with("CONTA_RESTRITA:") {
                     let _ = db_last.set_chip_restriction(chip.id, "banido", "9999-12-31 23:59:59");
                 }
+                if let Some(seconds) = crate::adb_manager::restriction_secs(e) {
+                    let _ = db_last.rest_chip_for_restriction(chip.id, seconds);
+                }
             }
             if ritmo_reduzido {
                 let seconds = (base_delay_ms as u64 * 2 + 999) / 1000;
@@ -2438,6 +2454,11 @@ async fn dispatch_claimed_contact(
                 Err(e) if attempt_typed_nothing(e, AdbManager::compose_touched(&serial)) => db_last.discard_chip_attempt(attempt),
                 _ => db_last.finish_chip_attempt(attempt, result.is_ok()),
             };
+            if let Err(e) = &result {
+                if number_side_miss(e) {
+                    let _ = db_last.set_chip_attempt_fail_reason(attempt, CONVERSA_NAO_ABRIU);
+                }
+            }
             if let Err(e) = settled {
                 // A mensagem pode ter saído: não deixe este contato elegível para reenvio.
                 let _ = db_last.update_contact_status(contact_id_for_safety, "partial");
@@ -2465,6 +2486,14 @@ async fn dispatch_claimed_contact(
                 if e.starts_with(AdbManager::DIGITACAO_FAIL_PREFIX) {
                     mark_device_unavailable(&failed_serial, typing_fail_rest_secs(&e));
                     eprintln!("[DISPATCHER] {}", e);
+                    return DispatchStep::Blocked;
+                }
+                if let Some(seconds) = crate::adb_manager::restriction_secs(&e) {
+                    // O chip já descansa no banco até a restrição acabar (ver acima); o contato volta à fila.
+                    mark_device_unavailable(&failed_serial, seconds.min(CHIP_WAIT_RECHECK_SECS));
+                    db_arc.queue_add_log(campaign.company_id, "warning", "Disparador", &format!(
+                        "Campanha \"{}\": aparelho {} fora da fila por {} min; o WhatsApp está com restrição temporária (não inicia conversa nova). Volta sozinho quando ela acabar.",
+                        campaign.name, target_device.name, (seconds + 59) / 60));
                     return DispatchStep::Blocked;
                 }
                 if e.starts_with("APARELHO:") {
@@ -2617,11 +2646,26 @@ async fn dispatch_claimed_contact(
             let reason = format!("aviso do WhatsApp na campanha {}", campaign.id);
             let _ = spawn_blocking(move || db_nowa.add_no_whatsapp(company_id, &phone_nowa, &reason)).await;
         }
-        SendOutcome::SendFailed(_) => {
+        SendOutcome::SendFailed(ref e) => {
             let db_failure = db_arc.clone();
             let campaign_id = campaign.id;
+            let company_id = campaign.company_id;
             let contact_id = next_contact.id;
-            let _ = spawn_blocking(move || db_failure.record_contact_send_failure(campaign_id, contact_id)).await;
+            let phone_failure = phone.clone();
+            let number_miss = number_side_miss(e);
+            let _ = spawn_blocking(move || {
+                let devices = if number_miss {
+                    db_failure.devices_where_chat_never_opened(company_id, &phone_failure, CONVERSA_NAO_ABRIU).unwrap_or(0)
+                } else { 0 };
+                if devices >= NUMBER_MISS_DEVICES {
+                    let reason = format!("a conversa não abriu em {} aparelhos diferentes (campanha {})", devices, campaign_id);
+                    if db_failure.add_no_whatsapp(company_id, &phone_failure, &reason).is_ok() {
+                        println!("[DISPATCHER] {} saiu da fila: {}.", phone_failure, reason);
+                        return;
+                    }
+                }
+                let _ = db_failure.record_contact_send_failure(campaign_id, contact_id);
+            }).await;
         }
         SendOutcome::SkippedDuplicate | SendOutcome::NoOnlineDevice => {
             // não contabiliza como enviado; mantém contato pendente para próxima rodada
@@ -3589,6 +3633,16 @@ mod variant_pool_tests {
         assert!(!super::device_side_miss("PARCIAL: 1/2 partes enviadas; parte 2 falhou: A conversa não abriu"));
         assert!(!super::device_side_miss("INCERTO: o campo de mensagem mudou"));
         assert!(!super::device_side_miss("SEM_WHATSAPP: número sem conta"));
+    }
+
+    #[test]
+    fn so_conversa_que_nao_abre_conta_contra_o_numero() {
+        assert!(super::number_side_miss("A conversa com 5511 não abriu: o número não apareceu na busca do WhatsApp"));
+        assert!(super::number_side_miss("A conversa com 5511 não abriu (o número pode não ter WhatsApp)"));
+        assert!(!super::number_side_miss("A conversa com 5511 não abriu (alerta de rede lenta no WhatsApp)"));
+        assert!(!super::number_side_miss("Nenhum campo de texto focado na tela para digitar"));
+        assert!(!super::number_side_miss("PARCIAL: 1/2 partes enviadas; parte 2 falhou: A conversa não abriu"));
+        assert!(!super::number_side_miss("APARELHO: TELA_BLOQUEADA a conversa não abriu"));
     }
 
     #[test]
