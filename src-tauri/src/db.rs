@@ -3495,7 +3495,7 @@ impl Database {
             let (count, failed, optouts): (i64, i64, i64) = conn.query_row(
                 "SELECT count(*), coalesce(sum(CASE WHEN a.Outcome != 'enviado' THEN 1 ELSE 0 END),0),
                         coalesce(sum(CASE WHEN EXISTS(SELECT 1 FROM ESF_OptOut o WHERE o.CompanyId=a.CompanyId AND o.PhoneDigits=a.PhoneDigits) THEN 1 ELSE 0 END),0)
-                 FROM (SELECT CompanyId,PhoneDigits,Outcome FROM ESF_ChipAttempt WHERE ChipId=?1 AND Purpose='campaign'
+                 FROM (SELECT CompanyId,PhoneDigits,Outcome FROM ESF_ChipAttempt WHERE ChipId=?1 AND Purpose='campaign' AND Outcome<>'descartado'
                          AND AttemptId > coalesce((SELECT AfterAttemptId FROM ESF_ChipBrakeReset WHERE ChipId=?1),0)
                        ORDER BY AttemptId DESC LIMIT 20) a",
                 params![chip.id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e| e.to_string())?;
@@ -3505,7 +3505,7 @@ impl Database {
             conn.execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Purpose,SourceNumber,SourceDeviceId,TargetNumber) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![chip.id,company_id,campaign_id,Self::opt_out_key(phone),purpose,normalize_brazil_phone(&chip.phone_number).unwrap_or_default(),chip.device_id,normalize_brazil_phone(phone).unwrap_or_default()]).map_err(|e| e.to_string())?;
             let id = conn.last_insert_rowid();
             let n = chip_config(chip.id, "BREAK_EVERY", 10);
-            let total: i64 = conn.query_row("SELECT count(*) FROM ESF_ChipAttempt WHERE ChipId=?1", params![chip.id], |r| r.get(0)).map_err(|e| e.to_string())?;
+            let total: i64 = conn.query_row("SELECT count(*) FROM ESF_ChipAttempt WHERE ChipId=?1 AND Outcome<>'descartado'", params![chip.id], |r| r.get(0)).map_err(|e| e.to_string())?;
             if total % n == 0 {
                 use rand::Rng;
                 let seconds = rand::thread_rng().gen_range(180..=480);
@@ -3604,12 +3604,14 @@ impl Database {
     pub fn discard_chip_attempt(&self, attempt_id: i64) -> Result<(), String> {
         let conn = self.conn();
         conn.execute("DELETE FROM ESF_NetworkExtra WHERE AttemptId=?1", params![attempt_id]).map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM ESF_ChipAttempt WHERE AttemptId=?1 AND Outcome='iniciado'", params![attempt_id]).map_err(|e| e.to_string())?;
+        // 03/12: fica no registro como "descartado" (a medição por aparelho enxerga), fora do freio,
+        // dos limites do chip, do teto da rede e do descanso a cada N tentativas.
+        conn.execute("UPDATE ESF_ChipAttempt SET Outcome='descartado', CompletedAt=datetime('now') WHERE AttemptId=?1 AND Outcome='iniciado'", params![attempt_id]).map_err(|e| e.to_string())?;
         Ok(())
     }
 
     pub fn finish_chip_attempt(&self, attempt_id: i64, sent: bool) -> Result<(), String> {
-        self.conn().execute("UPDATE ESF_ChipAttempt SET Outcome=?1,CompletedAt=CASE WHEN ?1='enviado' THEN coalesce(CompletedAt,datetime('now')) ELSE CompletedAt END WHERE AttemptId=?2", params![if sent { "enviado" } else { "falhou" }, attempt_id]).map_err(|e| e.to_string())?;
+        self.conn().execute("UPDATE ESF_ChipAttempt SET Outcome=?1,CompletedAt=coalesce(CompletedAt,datetime('now')) WHERE AttemptId=?2", params![if sent { "enviado" } else { "falhou" }, attempt_id]).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -6613,7 +6615,7 @@ mod antiban_tests {
             let id = db.reserve_chip_attempt(&chip, 1, 1, "11999990000", false).unwrap();
             db.reserve_network_extra(id, 3).unwrap();
             db.discard_chip_attempt(id).unwrap();
-            let rest: i64 = db.conn().query_row("SELECT (SELECT count(*) FROM ESF_ChipAttempt WHERE AttemptId=?1)+(SELECT count(*) FROM ESF_NetworkExtra WHERE AttemptId=?1)", params![id], |r| r.get(0)).unwrap();
+            let rest: i64 = db.conn().query_row("SELECT (SELECT count(*) FROM ESF_ChipAttempt WHERE AttemptId=?1 AND Outcome<>'descartado')+(SELECT count(*) FROM ESF_NetworkExtra WHERE AttemptId=?1)", params![id], |r| r.get(0)).unwrap();
             assert_eq!(rest, 0);
         }
         let id = db.reserve_chip_attempt(&chip, 1, 1, "11999990000", false).unwrap();

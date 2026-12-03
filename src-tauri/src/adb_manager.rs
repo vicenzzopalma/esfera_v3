@@ -26,6 +26,10 @@ const WHATSAPP_LINK_BLOQUEADO: &str = "Link do WhatsApp bloqueado: a conversa s�
 
 static LAST_SEND_TARGET: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (&'static str, u32)>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+/// Aparelhos cujo envio atual já tocou no campo da mensagem (a partir daí algo pode ter sido digitado).
+/// Dono 03/12: tentativa que falhou antes disso não entra no freio de falhas do chip.
+static COMPOSE_TOUCHED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
 /// Sequência das digitações pedidas ao agente (compõe o id de cada pedido).
 static TYPING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -5496,6 +5500,12 @@ impl AdbManager {
     /// WhatsApp (pacote, usuário Android) que o último `send_whatsapp_parts` deste aparelho escolheu,
     /// guardado antes de tocar na tela: vale também para o envio que falhou depois. None quando o
     /// último envio parou antes de escolher (número, mensagem ou pacote inválido) ou não houve envio.
+    /// O envio atual deste aparelho chegou a tocar no campo da mensagem? `false` = nada foi digitado
+    /// na conversa (falhou na tela bloqueada, na busca, na trava da conversa...).
+    pub fn compose_touched(serial: &str) -> bool {
+        COMPOSE_TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).contains(serial)
+    }
+
     pub fn last_send_target(serial: &str) -> Option<(&'static str, u32)> {
         LAST_SEND_TARGET.lock().unwrap_or_else(|e| e.into_inner()).get(serial).copied()
     }
@@ -5558,6 +5568,7 @@ impl AdbManager {
         phone: &str, parts: &[String], should_continue: &dyn Fn() -> bool,
     ) -> Result<(), String> {
         LAST_SEND_TARGET.lock().unwrap_or_else(|e| e.into_inner()).remove(serial);
+        COMPOSE_TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).remove(serial);
         let pause = |reason: String| format!("{} {}", Self::DIGITACAO_FAIL_PREFIX, reason);
         if let Some(reason) = Self::refresh_typing_capability(db, device, serial).map_err(pause)? {
             return Err(pause(reason));
@@ -5581,6 +5592,7 @@ impl AdbManager {
         phone: &str, parts: &[String], should_continue: &dyn Fn() -> bool, package: &str, user: u32,
     ) -> Result<(), String> {
         LAST_SEND_TARGET.lock().unwrap_or_else(|e| e.into_inner()).remove(serial);
+        COMPOSE_TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).remove(serial);
         if !Self::WHATSAPP_PACKAGES.contains(&package) {
             return Err("Envio permitido somente no WhatsApp (com.whatsapp ou com.whatsapp.w4b)".into());
         }
@@ -5611,6 +5623,7 @@ impl AdbManager {
     ) -> Result<(), String> {
         // Enquanto esta chamada não escolhe o WhatsApp, não fica o alvo de um envio anterior.
         LAST_SEND_TARGET.lock().unwrap_or_else(|e| e.into_inner()).remove(serial);
+        COMPOSE_TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).remove(serial);
         // Pacote explícito só pode ser um dos WhatsApp (fica o nome da lista, que vive o programa
         // todo); sem pacote, segue o que estiver aberto.
         let package = match package {
@@ -5987,6 +6000,7 @@ impl AdbManager {
             }
         }
         let empty = Self::entry_empty(&entry.text);
+        COMPOSE_TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).insert(serial.to_string());
         Self::soft_tap(serial, entry.cx, entry.cy)?;
         // O agente confere de novo o cabeçalho na própria tela antes da 1ª tecla (APK novo).
         Self::type_text_observed_expect(serial, text, true, empty, typing, "compose", Some(digits))?;

@@ -54,6 +54,15 @@ fn chip_limit_seconds(error: &str) -> Option<u64> {
 /// confere de novo (um chip trocado no aparelho volta a enviar sem esperar o prazo do anterior).
 const CHIP_WAIT_RECHECK_SECS: u64 = 300;
 pub(crate) const TYPING_FAIL_REST_SECS: u64 = 15 * 60;
+/// Tentativa que falhou sem tocar no campo da mensagem: nada foi digitado na conversa. Conta restrita
+/// (o WhatsApp avisou do chip) continua contando como falha.
+fn attempt_typed_nothing(error: &str, compose_touched: bool) -> bool {
+    if error.starts_with("CONTA_RESTRITA:") || error.starts_with("PARCIAL:") || error.starts_with("INCERTO:") {
+        return false;
+    }
+    error.starts_with("APARELHO:") || !compose_touched
+}
+
 /// Falha pontual de uma digitação (o agente não concluiu, prazo esgotado, trava viu outra conversa): o número
 /// já vai para outro aparelho e o freio de falhas conta a tentativa; o aparelho só espera a tela assentar.
 /// Dono 02/12: falha de digitação não pausa o aparelho. Medido 02/12: 15 min por falha derrubavam a taxa.
@@ -303,8 +312,49 @@ static OPT_OUT_IMPORT_LOCKS: std::sync::LazyLock<Mutex<HashMap<String, Arc<Mutex
 static DEVICE_UNAVAILABLE_UNTIL: std::sync::LazyLock<Mutex<HashMap<String, Instant>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Descanso do aparelho que não conseguiu abrir a conversa ou achar o campo (nada foi enviado).
-pub(crate) const DEVICE_MISS_REST_SECS: u64 = 120;
+/// Por quanto tempo um aparelho que falhou com um número deixa esse número para os outros.
+/// 03/12: antes o aparelho inteiro ficava 120 s parado com fila pendente só para outro pegar o número.
+pub(crate) const DEVICE_MISS_SKIP_SECS: u64 = 30 * 60;
+
+/// Contatos que cada aparelho deixa para os outros: (aparelho) -> (campanha, contato) -> quando falhou.
+static DEVICE_MISSES: std::sync::LazyLock<Mutex<HashMap<i32, HashMap<(i32, i32), Instant>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Falhas seguidas sem digitar nada, por aparelho. Fora do freio do chip (dono 03/12), mas um aparelho
+/// que só falha não pode queimar a fila: na 3ª seguida ele sai 5 min.
+static DEVICE_DRY_FAILS: std::sync::LazyLock<Mutex<HashMap<i32, u32>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+const DRY_FAILS_LIMIT: u32 = 3;
+const DRY_FAILS_REST_SECS: u64 = 300;
+
+/// Conta (ou zera) as falhas seguidas sem digitar; devolve true quando o aparelho deve sair da vez.
+fn note_dry_attempt(device_id: i32, typed_nothing_failure: bool) -> bool {
+    let mut fails = DEVICE_DRY_FAILS.lock().unwrap_or_else(|e| e.into_inner());
+    if !typed_nothing_failure {
+        fails.remove(&device_id);
+        return false;
+    }
+    let n = fails.entry(device_id).or_insert(0);
+    *n += 1;
+    if *n >= DRY_FAILS_LIMIT { fails.remove(&device_id); true } else { false }
+}
+
+fn note_device_miss(device_id: i32, campaign_id: i32, contact_id: i32) {
+    let mut misses = DEVICE_MISSES.lock().unwrap_or_else(|e| e.into_inner());
+    let mine = misses.entry(device_id).or_default();
+    mine.retain(|_, at| at.elapsed() < Duration::from_secs(DEVICE_MISS_SKIP_SECS));
+    mine.insert((campaign_id, contact_id), Instant::now());
+}
+
+/// Tira da lista os contatos que este aparelho já falhou há pouco: ele pega o próximo na hora e o
+/// número fica para outro aparelho (ordem do dono, 27/11).
+fn skip_device_misses(device_id: i32, contacts: &mut Vec<crate::db::Contact>) {
+    let misses = DEVICE_MISSES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(mine) = misses.get(&device_id) {
+        contacts.retain(|c| mine.get(&(c.campaign_id, c.id))
+            .map_or(true, |at| at.elapsed() >= Duration::from_secs(DEVICE_MISS_SKIP_SECS)));
+    }
+}
 
 /// Erros do próprio aparelho antes de qualquer envio: número fora da busca, conversa que não abriu,
 /// campo não achado ou texto que não confere. O contato vai para outro aparelho.
@@ -2383,8 +2433,9 @@ async fn dispatch_claimed_contact(
                 }
             }
             let settled = match &result {
-                // Nada saiu do aparelho (tela bloqueada etc.): não é falha do chip, não entra no freio.
-                Err(e) if e.starts_with("APARELHO:") => db_last.discard_chip_attempt(attempt),
+                // Nada foi digitado na conversa (tela bloqueada, busca, trava da conversa...): não é falha
+                // do chip, não entra no freio nem no teto (dono 03/12). Conta restrita segue como falha.
+                Err(e) if attempt_typed_nothing(e, AdbManager::compose_touched(&serial)) => db_last.discard_chip_attempt(attempt),
                 _ => db_last.finish_chip_attempt(attempt, result.is_ok()),
             };
             if let Err(e) = settled {
@@ -2395,6 +2446,16 @@ async fn dispatch_claimed_contact(
             result
         }).await;
 
+        // Falhas seguidas sem digitar nada tiram só este aparelho da vez por 5 min.
+        let typed_nothing = matches!(&send_res, Ok(Err(e)) if !e.starts_with("PARADA:") && !e.starts_with("RITMO:")
+            && !e.starts_with("LIMITE_CHIP:") && !e.starts_with("REDE:") && !e.starts_with("FREIO:")
+            && attempt_typed_nothing(e, AdbManager::compose_touched(&failed_serial)));
+        if note_dry_attempt(target_device.id, typed_nothing) {
+            mark_device_unavailable(&failed_serial, DRY_FAILS_REST_SECS);
+            db_arc.queue_add_log(campaign.company_id, "warning", "Disparador", &format!(
+                "Campanha \"{}\": aparelho {} falhou {} vezes seguidas antes de digitar; fora da vez por {} min.",
+                campaign.name, target_device.name, DRY_FAILS_LIMIT, DRY_FAILS_REST_SECS / 60));
+        }
         match send_res {
             Ok(Ok(_)) => {
                 println!("[DISPATCHER] Mensagem enviada com sucesso para {} via navegacao nativa!", phone);
@@ -2419,7 +2480,7 @@ async fn dispatch_claimed_contact(
                 } else if device_side_miss(&e) {
                     // Ordem do dono (27/11): falhou com um número neste aparelho, tenta por outro.
                     // Nada saiu: o contato continua pendente (conta a tentativa) e este aparelho sai da vez.
-                    mark_device_unavailable(&failed_serial, DEVICE_MISS_REST_SECS);
+                    note_device_miss(target_device.id, campaign.id, next_contact.id);
                 }
                 eprintln!("[DISPATCHER] Erro no envio para {}: {}", phone, e);
                 SendOutcome::SendFailed(e)
@@ -2599,7 +2660,7 @@ async fn attempt_campaign_for_device(
 ) -> DispatchStep {
     let db1 = db_arc.clone();
     let campaign_id = campaign.id;
-    let pending = match spawn_blocking(move || db1.try_get_pending_contacts(campaign_id, 64)).await {
+    let mut pending = match spawn_blocking(move || db1.try_get_pending_contacts(campaign_id, 64)).await {
         Ok(Ok(v)) => v,
         Ok(Err(error)) => {
             eprintln!("[DISPATCHER DB] Falha ao buscar contato da campanha {}: {}", campaign.id, error);
@@ -2618,6 +2679,7 @@ async fn attempt_campaign_for_device(
         }
         return DispatchStep::NoFreeContact;
     }
+    skip_device_misses(device.id, &mut pending);
     let Some((contact, claim)) = ClaimRegistry::claim_first_free(&CONTACT_CLAIMS, campaign.company_id, &pending) else {
         return DispatchStep::NoFreeContact;
     };
@@ -4083,6 +4145,41 @@ mod rede_tests {
         assert_eq!(reviews.len(), 1);
         assert_eq!(reviews[0].title, "+44 7911 123456");
     }
+    #[test]
+    fn tres_falhas_seguidas_sem_digitar_tiram_o_aparelho() {
+        assert!(!note_dry_attempt(950, true));
+        assert!(!note_dry_attempt(950, true));
+        assert!(note_dry_attempt(950, true));
+        // Zera depois de sair e com qualquer tentativa que digitou.
+        assert!(!note_dry_attempt(950, true));
+        assert!(!note_dry_attempt(950, false));
+        assert!(!note_dry_attempt(950, true));
+        assert!(!note_dry_attempt(950, true));
+    }
+
+    #[test]
+    fn aparelho_que_falhou_pula_o_numero_e_pega_o_proximo() {
+        let contact = |id: i32| crate::db::Contact { id, campaign_id: 7, contact_name: String::new(), phone: format!("1199999{:04}", id), status: "pending".into(), sent_at: None, extra_fields: Default::default() };
+        note_device_miss(900, 7, 1);
+        let mut list = vec![contact(1), contact(2)];
+        skip_device_misses(900, &mut list);
+        assert_eq!(list.iter().map(|c| c.id).collect::<Vec<_>>(), vec![2]);
+        // Outro aparelho continua vendo o número.
+        let mut other = vec![contact(1), contact(2)];
+        skip_device_misses(901, &mut other);
+        assert_eq!(other.len(), 2);
+    }
+
+    #[test]
+    fn falha_antes_de_digitar_fica_fora_do_freio() {
+        assert!(attempt_typed_nothing("APARELHO: tela bloqueada", true));
+        assert!(attempt_typed_nothing("A conversa com 11 não abriu: o número não apareceu na busca", false));
+        assert!(attempt_typed_nothing("SEM_CONVERSA: a conversa não está na tela", false));
+        assert!(!attempt_typed_nothing("O botão Enviar não respondeu: a mensagem continua no campo", true));
+        assert!(!attempt_typed_nothing("CONTA_RESTRITA: WhatsApp indica conta restrita", false));
+        assert!(!attempt_typed_nothing("PARCIAL: 1/3 partes enviadas", false));
+    }
+
     #[test]
     fn falha_pontual_de_digitacao_descansa_60s_e_teclado_15min() {
         let p = AdbManager::DIGITACAO_FAIL_PREFIX;
