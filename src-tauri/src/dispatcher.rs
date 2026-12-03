@@ -389,6 +389,16 @@ fn mark_device_unavailable(serial: &str, seconds: u64) {
     }
 }
 
+/// Como `mark_device_unavailable`, mas nunca encurta uma espera maior já marcada (03/12: o "APARELHO:"
+/// de 60 s apagava os 5 min das falhas seguidas sem digitar e o Ap7 voltava a cada ~1 min).
+fn extend_device_unavailable(serial: &str, seconds: u64) {
+    if let Ok(mut unavailable) = DEVICE_UNAVAILABLE_UNTIL.lock() {
+        let until = Instant::now() + std::time::Duration::from_secs(seconds);
+        let slot = unavailable.entry(serial.to_string()).or_insert(until);
+        if *slot < until { *slot = until; }
+    }
+}
+
 fn opt_out_device_lock(serial: &str) -> Arc<Mutex<()>> {
     let mut locks = OPT_OUT_IMPORT_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
     locks.entry(serial.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
@@ -2498,7 +2508,7 @@ async fn dispatch_claimed_contact(
                     return DispatchStep::Blocked;
                 }
                 if e.starts_with("APARELHO:") {
-                    if let Ok(mut unavailable) = DEVICE_UNAVAILABLE_UNTIL.lock() { unavailable.insert(failed_serial, Instant::now() + std::time::Duration::from_secs(60)); }
+                    extend_device_unavailable(&failed_serial, 60);
                 } else if e.starts_with("RITMO:") {
                     let seconds = ritmo_seconds(&e).unwrap_or(30).max(1);
                     mark_device_unavailable(&failed_serial, seconds.min(CHIP_WAIT_RECHECK_SECS));
@@ -4200,6 +4210,15 @@ mod rede_tests {
         assert_eq!(reviews.len(), 1);
         assert_eq!(reviews[0].title, "+44 7911 123456");
     }
+    #[test]
+    fn aparelho_indisponivel_nao_encurta_os_5_min() {
+        mark_device_unavailable("serial-extend", DRY_FAILS_REST_SECS);
+        extend_device_unavailable("serial-extend", 60);
+        let left = DEVICE_UNAVAILABLE_UNTIL.lock().unwrap().get("serial-extend").unwrap().saturating_duration_since(Instant::now()).as_secs();
+        assert!(left > 250, "{}", left);
+        mark_device_unavailable("serial-extend", 0);
+    }
+
     #[test]
     fn tres_falhas_seguidas_sem_digitar_tiram_o_aparelho() {
         assert!(!note_dry_attempt(950, true));
