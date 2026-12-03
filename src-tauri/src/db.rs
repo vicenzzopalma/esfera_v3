@@ -9376,6 +9376,7 @@ pub struct LiveCadenceItem {
     pub signature: String,
     pub message: String,
     /// dry_run | pending_approval | approved | sent | skipped | sem_whatsapp | failed | incerto | bloqueado
+    /// | fora_da_varredura (aberto que a última varredura não achou mais; volta se ela achar de novo)
     pub status: String,
     pub reason: String,
     pub created_at: String,
@@ -9587,6 +9588,34 @@ impl Database {
             }
             _ => Ok(false),
         }
+    }
+
+    /// Fim de uma varredura com sucesso: item aberto (aprovado ou aguardando aprovação) cuja chave
+    /// (processo, estágio, assinatura) a varredura não achou mais sai da fila como
+    /// `fora_da_varredura`, com o motivo dado por `motivo` (ex.: `virou_30d`, `ja_pago`). Se a
+    /// varredura voltar a achar a mesma chave, `live_cadence_upsert_item` devolve o item à fila.
+    pub fn live_cadence_retire_unseen(
+        &self,
+        seen: &std::collections::HashSet<(i64, String, String)>,
+        motivo: &dyn Fn(i64, &str) -> String,
+    ) -> Result<usize, String> {
+        self.ensure_live_cadence_tables();
+        let conn = self.conn();
+        let abertos: Vec<(i64, i64, String, String)> = {
+            let mut st = conn.prepare("SELECT ItemId, Processo, Stage, Signature FROM ESF_LiveCadenceItem WHERE Status IN ('approved','pending_approval')")
+                .map_err(|e| e.to_string())?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(|e| e.to_string())?;
+            rows.flatten().collect()
+        };
+        let mut n = 0;
+        for (id, processo, stage, signature) in abertos {
+            if seen.contains(&(processo, stage.clone(), signature)) { continue; }
+            n += conn.execute(
+                "UPDATE ESF_LiveCadenceItem SET Status='fora_da_varredura', Reason=?2, UpdatedAt=datetime('now') WHERE ItemId=?1 AND Status IN ('approved','pending_approval')",
+                params![id, motivo(processo, &stage)],
+            ).map_err(|e| e.to_string())?;
+        }
+        Ok(n)
     }
 
     /// Aprova itens de 30d pendentes. Devolve quantos foram aprovados.

@@ -7241,6 +7241,7 @@ const CADENCE_STATUS: Record<string, { variant: BadgeVariant; label: string }> =
   failed: { variant: "danger", label: "Falhou" },
   incerto: { variant: "danger", label: "Incerto" },
   bloqueado: { variant: "warning", label: "Bloqueado na revalidação" },
+  fora_da_varredura: { variant: "neutral", label: "Saiu da varredura" },
 };
 
 const CADENCE_REASONS: Record<string, string> = {
@@ -7259,7 +7260,18 @@ const CADENCE_REASONS: Record<string, string> = {
   cnpj_intervalo: "Outro processo do CNPJ há menos de 7 dias",
   cnpj_outro_processo: "Outro processo do CNPJ na frente",
   vps_sem_resposta: "VPS sem resposta para o CNPJ",
+  virou_30d: "Passou de 30 dias (vai pelo aviso de 30+)",
+  mudou_estagio: "Mudou de aviso",
+  titulos_mudaram: "Títulos mudaram (novo item)",
+  fora_da_carteira: "Saiu da carteira",
 };
+
+/** Resumo da varredura por aviso: "3 de 15 dias e 450 de 30+ dias" (vazio em varredura antiga). */
+export function cadenceScanStages(r: Pick<LiveCadenceCycleReport, "porEstagio">): string {
+  if (!r.porEstagio) return "";
+  const n = (k: string) => r.porEstagio?.[k] ?? 0;
+  return `${n("15d").toLocaleString("pt-BR")} de 15 dias e ${n("30d").toLocaleString("pt-BR")} de 30+ dias`;
+}
 
 /** Selos dos marcadores dos modelos da régua: Konfiansa (verde) ou sem origem (vermelho). */
 export function cadenceVariableBadges(text: string): { raw: string; ok: boolean }[] {
@@ -7560,7 +7572,8 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
 
   const scan = () => run("scan", async () => {
     const r = await api<LiveCadenceCycleReport>("run_live_cadence_scan_now");
-    toast.success(`Varredura: ${formatNumber(r.candidatos)} processos, ${formatNumber(r.elegiveis)} elegíveis${r.dryRun ? " (simulação)" : ""}.`);
+    const stages = cadenceScanStages(r);
+    toast.success(`Varredura: ${formatNumber(r.candidatos)} processos, ${formatNumber(r.elegiveis)} elegíveis${stages ? ` (${stages})` : ""}${r.dryRun ? " (simulação)" : ""}.`);
   });
 
   const approve = () => run("approve", async () => {
@@ -7724,7 +7737,7 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
                 </div>
                 <p className="text-[0.75rem] text-tertiary">
                   {state.lastCycle
-                    ? `Última varredura: ${formatNumber(state.lastCycle.elegiveis)} elegíveis de ${formatNumber(state.lastCycle.candidatos)} processos.`
+                    ? `Última varredura: ${formatNumber(state.lastCycle.elegiveis)} elegíveis de ${formatNumber(state.lastCycle.candidatos)} processos${cadenceScanStages(state.lastCycle) ? `: ${cadenceScanStages(state.lastCycle)}` : ""}.${state.lastCycle.foraDaVarredura ? ` ${formatNumber(state.lastCycle.foraDaVarredura)} saíram da fila.` : ""}`
                     : "Nenhuma varredura ainda."}
                   {(state.statusCounts.dry_run ?? 0) > 0 && ` ${formatNumber(state.statusCounts.dry_run ?? 0)} itens de simulação guardados.`}
                   {" "}Os dois avisos saem alternados; ritmo e término atualizam a cada 20 s.

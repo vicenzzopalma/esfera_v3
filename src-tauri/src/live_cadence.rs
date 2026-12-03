@@ -959,6 +959,12 @@ pub struct CycleReport {
     pub itens: usize,
     pub dry_run: bool,
     pub por_motivo: BTreeMap<String, usize>,
+    /// Elegíveis por estágio ("15d", "30d"): a tela mostra quantos de cada aviso a varredura achou.
+    #[serde(default)]
+    pub por_estagio: BTreeMap<String, usize>,
+    /// Itens abertos que esta varredura não achou mais e saíram da fila (`fora_da_varredura`).
+    #[serde(default)]
+    pub fora_da_varredura: usize,
 }
 
 /// Lote da consulta à VPS: um item por documento, com todos os celulares do CNPJ.
@@ -1028,6 +1034,7 @@ pub fn plan_cycle_with(
     }
     let decisoes = evaluate_candidates(&cands, today, &vps, &excluidos, &db.live_cadence_sent_signatures(), &db.live_cadence_recent_cnpj_sends());
     let mut rel = CycleReport { candidatos: cands.len(), dry_run, ..Default::default() };
+    let mut vistos: HashSet<(i64, String, String)> = HashSet::new();
     for d in &decisoes {
         if let Some(m) = &d.blocked {
             *rel.por_motivo.entry(m.clone()).or_default() += 1;
@@ -1035,6 +1042,8 @@ pub fn plan_cycle_with(
         }
         let (Some(stage), Some(phone)) = (d.stage.as_deref(), d.phone.as_deref()) else { continue };
         rel.elegiveis += 1;
+        *rel.por_estagio.entry(stage.to_string()).or_default() += 1;
+        vistos.insert((d.processo, stage.to_string(), d.signature.clone()));
         let texto = match message_for_with_ai(cfg, d, &vary(d)) {
             Ok(t) => t,
             Err(e) => {
@@ -1047,6 +1056,20 @@ pub fn plan_cycle_with(
         db.live_cadence_upsert_item(d.processo, d.situacao, &d.cnpj, &d.empresa, stage, phone, &d.titulos_lines, &d.signature, &texto, status)?;
         rel.itens += 1;
     }
+    // Item aberto que a varredura não acha mais (virou 30d, pagou, entrou em acordo, saiu da
+    // carteira) sai da fila; antes ficava aprovado para sempre e inflava o 15d do painel.
+    let motivo = |processo: i64, stage: &str| -> String {
+        match decisoes.iter().find(|d| d.processo == processo) {
+            None => "fora_da_carteira".into(),
+            Some(d) => match (&d.blocked, d.stage.as_deref()) {
+                (Some(m), _) => m.clone(),
+                (None, Some("30d")) if stage == "15d" => "virou_30d".into(),
+                (None, Some(s)) if s == stage => "titulos_mudaram".into(),
+                _ => "mudou_estagio".into(),
+            },
+        }
+    };
+    rel.fora_da_varredura = db.live_cadence_retire_unseen(&vistos, &motivo)?;
     db.live_cadence_log("info", "ciclo", &serde_json::to_string(&rel).unwrap_or_default());
     Ok(rel)
 }
@@ -1898,6 +1921,55 @@ mod worker_tests {
         let rel = plan_cycle(&db, Ok((hoje(), cands)), Ok(v), &cfg, false).unwrap();
         assert_eq!(rel.por_motivo.get("optout_telefone"), Some(&2));
         assert_eq!(rel.itens, 0);
+    }
+
+    #[test]
+    fn varredura_separa_15d_e_30d_e_tira_da_fila_quem_ela_nao_acha_mais() {
+        // 03/12: 68 lembretes de 15d "na fila", mas 62 já tinham passado de 30 dias e a varredura
+        // não os achava mais como 15d desde 26/11; ficavam aprovados para sempre.
+        let db = banco("saiu");
+        let mut cfg = LiveCadenceConfig::default();
+        cfg.dry_run = false;
+        cfg.mode_30d = "auto".into();
+        let venc = NaiveDate::from_ymd_opt(2026, 11, 5).unwrap();
+        let cands = vec![candidato(1, "00000000000100", venc), candidato(2, "00000000000200", NaiveDate::from_ymd_opt(2026, 10, 1).unwrap())];
+        let v = vps(&["00000000000100", "00000000000200"]);
+        let rel = plan_cycle(&db, Ok((hoje(), cands.clone())), Ok(v.clone()), &cfg, false).unwrap();
+        assert_eq!(rel.por_estagio.get("15d"), Some(&1));
+        assert_eq!(rel.por_estagio.get("30d"), Some(&1));
+        // Onze dias depois o processo 1 passou de 30 dias: o 15d sai da fila com motivo e entra o 30d.
+        let depois = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let rel = plan_cycle(&db, Ok((depois, cands.clone())), Ok(v.clone()), &cfg, false).unwrap();
+        assert_eq!((rel.por_estagio.get("15d"), rel.por_estagio.get("30d")), (None, Some(&2)));
+        assert_eq!(rel.fora_da_varredura, 1);
+        let itens = db.live_cadence_items(50);
+        let item = |p: i64, s: &str| itens.iter().find(|i| i.processo == p && i.stage == s).unwrap().clone();
+        assert_eq!((item(1, "15d").status.as_str(), item(1, "15d").reason.as_str()), ("fora_da_varredura", "virou_30d"));
+        assert_eq!(item(1, "30d").status, "approved");
+        assert_eq!(item(2, "30d").status, "approved", "quem a varredura ainda acha fica na fila");
+        let counts = db.live_cadence_stage_counts();
+        assert_eq!(counts["15d"].get("approved"), None, "o painel do 15d não conta o item velho");
+        // Processo some da carteira (pago): o 30d sai com o motivo da varredura.
+        let mut pago = cands.clone();
+        pago[1].titulos[0].pago = true;
+        plan_cycle(&db, Ok((depois, pago)), Ok(v.clone()), &cfg, false).unwrap();
+        let p2 = db.live_cadence_items(50).into_iter().find(|i| i.processo == 2 && i.stage == "30d").unwrap();
+        assert_eq!((p2.status.as_str(), p2.reason.as_str()), ("fora_da_varredura", "ja_pago"));
+        // Voltou a ser elegível com os mesmos títulos (pagamento estornado): volta para a fila.
+        plan_cycle(&db, Ok((depois, cands)), Ok(v), &cfg, false).unwrap();
+        let p2 = db.live_cadence_items(50).into_iter().find(|i| i.processo == 2 && i.stage == "30d").unwrap();
+        assert_eq!(p2.status, "approved");
+    }
+
+    #[test]
+    fn varredura_com_falha_nao_tira_nada_da_fila() {
+        let db = banco("saiu_falha");
+        let mut cfg = LiveCadenceConfig::default();
+        cfg.dry_run = false;
+        let cands = vec![candidato(1, "00000000000100", NaiveDate::from_ymd_opt(2026, 11, 5).unwrap())];
+        plan_cycle(&db, Ok((hoje(), cands)), Ok(vps(&["00000000000100"])), &cfg, false).unwrap();
+        assert!(plan_cycle(&db, Ok((hoje(), vec![])), Err("HTTP 503".into()), &cfg, false).is_err());
+        assert_eq!(db.live_cadence_items(50)[0].status, "approved");
     }
 }
 

@@ -444,6 +444,10 @@ export interface LiveCadenceCycleReport {
   itens: number;
   dryRun: boolean;
   porMotivo: Record<string, number>;
+  /** Elegíveis por estágio ("15d", "30d"); ausente em varreduras antigas. */
+  porEstagio?: Record<string, number>;
+  /** Itens abertos que a varredura não achou mais e saíram da fila. */
+  foraDaVarredura?: number;
 }
 
 export interface LiveCadenceState {
