@@ -82,7 +82,7 @@ impl AiEngine {
         };
 
         let raw_response = match config.provider.to_lowercase().as_str() {
-            // 30/11 (Item 72, dono): IAs de assinatura da VPS primeiro (agy Hydrogen -> Luna -> Terra), pela fila
+            // 30/11 (Item 72, dono): IAs de assinatura da VPS primeiro; 03/12 (dono): Luna (Codex) -> agy Hydrogen -> Terra, pela fila
             // compartilhada da Marcela como consumidor "disparo" (prioridade mais baixa). A Marcela mascara antes.
             "fila_vps" => {
                 let sistema = if prompt_anonimo.trim().is_empty() {
@@ -943,8 +943,9 @@ impl AiEngine {
         Ok(if ep.ends_with("/ia/enfileirar") { ep.to_string() } else { format!("{}/ia/enfileirar", ep) })
     }
 
-    /// Corpo do pedido à fila. `provedores` vem do campo Modelo salvo ("agy,luna,terra"); só as IAs de
-    /// assinatura são aceitas (a Marcela ignora o resto). A prioridade vem do token, nunca do corpo.
+    /// Corpo do pedido à fila. `provedores` vem do campo Modelo salvo; só as IAs de assinatura são aceitas
+    /// (a Marcela ignora o resto). Sem lista, Luna (Codex) 1ª e agy Hydrogen 2ª (dono, 03/12). A prioridade
+    /// vem do token, nunca do corpo.
     pub fn fila_vps_corpo(sistema: &str, usuario: &str, provedores: &str) -> serde_json::Value {
         let mut lista: Vec<String> = Vec::new();
         for p in provedores.split(',').map(|p| p.trim().to_lowercase()) {
@@ -953,12 +954,12 @@ impl AiEngine {
             }
         }
         if lista.is_empty() {
-            lista = vec!["agy".to_string(), "luna".to_string(), "terra".to_string()];
+            lista = vec!["luna".to_string(), "agy".to_string(), "terra".to_string()];
         }
         json!({ "sistema": sistema, "usuario": usuario, "provedores": lista, "timeout_s": FILA_VPS_PRAZO_S })
     }
 
-    /// Ordem da fila com a Luna (Codex) na frente, para o histórico externo (dono, 30/11). Mantém as demais
+    /// Ordem da fila com a Luna (Codex) na frente: histórico externo (dono, 30/11) e disparo (dono, 03/12). Mantém as demais
     /// IAs de assinatura na ordem salva; sem a Luna na lista, ela entra primeiro.
     pub fn fila_vps_luna_primeiro(provedores: &str) -> String {
         let corpo = Self::fila_vps_corpo("", "", provedores);
@@ -2691,7 +2692,7 @@ mod gemini_web_live_tests {
         assert_eq!(c["timeout_s"], 40);
         assert!(c.get("prioridade").is_none(), "a prioridade vem do token do consumidor");
         let padrao = AiEngine::fila_vps_corpo("", "texto", "");
-        assert_eq!(padrao["provedores"], serde_json::json!(["agy", "luna", "terra"]));
+        assert_eq!(padrao["provedores"], serde_json::json!(["luna", "agy", "terra"]));
     }
 
     #[test]

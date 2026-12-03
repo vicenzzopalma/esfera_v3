@@ -1346,7 +1346,8 @@ pub fn build_ai_fallback_chain(
     }
     // 30/11 (Item 72, dono): as IAs de assinatura da VPS vêm primeiro em todo o sistema. Com a fila configurada
     // (ESF_AiProviderKey 'fila_vps': token do consumidor "disparo" + endereço HTTPS; Modelo = "agy,luna,terra"),
-    // a ordem fica fila (agy Hydrogen -> Luna -> Terra) -> Groq -> Cloudflare -> IA própria da VPS (Ollama) -> demais.
+    // a ordem fica fila -> Groq -> Cloudflare -> IA própria da VPS (Ollama) -> demais. 03/12 (dono): dentro da fila,
+    // Luna (Codex) 1ª e agy Hydrogen 2ª, qualquer que seja a ordem salva no Modelo (o .exe manda a lista à fila).
     if let Some((key, ep, model)) = db.get_ai_provider_key(company_id, "fila_vps") {
         if !key.trim().is_empty() && !ep.trim().is_empty() {
             if !chain.iter().any(|c| c.provider.eq_ignore_ascii_case("fila_vps")) {
@@ -1354,7 +1355,7 @@ pub fn build_ai_fallback_chain(
                 fila.provider = "fila_vps".to_string();
                 fila.api_key = key;
                 fila.endpoint = ep;
-                fila.model = model;
+                fila.model = AiEngine::fila_vps_luna_primeiro(&model);
                 chain.insert(0, fila);
             }
             chain.sort_by_key(|c| ordem_com_fila(&c.provider));
@@ -3757,7 +3758,7 @@ mod variant_pool_tests {
         assert_eq!(nomes(&com_fila), vec!["fila_vps", "groq", "groq", "cloudflare", "vps_ia", "openrouter", "openrouter"]);
         assert_eq!(com_fila[0].api_key, token);
         assert_eq!(com_fila[0].endpoint, "https://fila.exemplo");
-        assert_eq!(com_fila[0].model, "agy,luna,terra");
+        assert_eq!(com_fila[0].model, "luna,agy,terra", "disparo: Luna (Codex) 1ª, agy Hydrogen 2ª (dono, 03/12)");
         assert_eq!(com_fila[0].system_prompt, "prompt da campanha");
         assert_eq!(com_fila[1].model, "openai/gpt-oss-120b");
         assert_eq!(com_fila[2].model, "openai/gpt-oss-20b");
