@@ -441,7 +441,7 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("Erro ao construir aplicação Tauri")
-        .run(|_app, event| {
+        .run(|app, event| {
             match &event {
                 tauri::RunEvent::ExitRequested { code, .. } => {
                     diag(&format!("EVENTO TAURI: ExitRequested com código {:?}", code));
@@ -450,7 +450,13 @@ pub fn run() {
                     // Devolve tempo de tela e "ficar ligado" originais de cada aparelho (no máximo ~3,5 s).
                     // Rastreio de toque volta a 0 em paralelo, dentro do mesmo prazo curto.
                     let toque = std::thread::spawn(|| adb_manager::AdbManager::disable_touch_trace_all(std::time::Duration::from_millis(3000)));
-                    adb_manager::AdbManager::restore_screen_awake_all(std::time::Duration::from_millis(3500));
+                    // Aparelhos do disparo (campanha rodando ou pausada) ficam com a tela acesa; sem ler o
+                    // banco, ninguém é devolvido (falha fechada: tela acesa não tira aparelho do disparo).
+                    use tauri::Manager;
+                    match app.state::<commands::AppState>().db.dispatch_device_keys() {
+                        Ok(keep) => { adb_manager::AdbManager::restore_screen_awake_all(std::time::Duration::from_millis(3500), &keep); }
+                        Err(e) => diag(&format!("TELA: aparelhos do disparo não lidos ao fechar ({}); nada devolvido", e)),
+                    }
                     let _ = toque.join();
                 }
                 tauri::RunEvent::WindowEvent { event: tauri::WindowEvent::Destroyed, .. } => {

@@ -2669,6 +2669,28 @@ impl Database {
     // CAMPANHAS (com soft delete)
     // ============================================================
 
+    /// Aparelhos do disparo: os selecionados em campanha rodando ou pausada (não excluída), pelo
+    /// `AdbDeviceId` (a chave da tela ligada) e pelo id do Esfera. Eles ficam sempre com a tela acesa,
+    /// inclusive com o Esfera fechado (dono 03/12).
+    pub fn dispatch_device_keys(&self) -> Result<std::collections::HashSet<String>, String> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT SelectedDevices FROM ESF_Campaign WHERE Status IN ('running','paused') AND ExcluidoEm IS NULL")
+            .map_err(|e| e.to_string())?;
+        let lists: Vec<String> = stmt.query_map([], |r| r.get::<_, Option<String>>(0))
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok().flatten()).collect();
+        let ids: std::collections::HashSet<String> = lists.iter()
+            .flat_map(|raw| serde_json::from_str::<Vec<String>>(raw).unwrap_or_default())
+            .map(|id| id.trim().to_string()).filter(|id| !id.is_empty()).collect();
+        let mut keys = ids.clone();
+        let mut dev = conn.prepare("SELECT AdbDeviceId, coalesce(EsferaDeviceId,'') FROM ESF_Device").map_err(|e| e.to_string())?;
+        let rows = dev.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
+        for (serial, esfera) in rows.flatten() {
+            if ids.contains(&serial) || (!esfera.is_empty() && ids.contains(&esfera)) { keys.insert(serial); }
+        }
+        Ok(keys)
+    }
+
     pub fn get_campaigns(&self, company_id: i32) -> Vec<Campaign> {
         let conn = self.conn();
         let mut stmt = match conn.prepare_cached(
@@ -6243,6 +6265,27 @@ impl Database {
 
 
 
+
+#[cfg(test)]
+mod tela_do_disparo_db_tests {
+    use super::*;
+
+    #[test]
+    fn aparelhos_do_disparo_sao_os_de_campanha_rodando_ou_pausada() {
+        let path = std::env::temp_dir().join(format!("esfera_tela_disparo_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
+        db.conn().execute("INSERT INTO ESF_Device(AdbDeviceId,DeviceName,CompanyId,EsferaDeviceId) VALUES('usb-a','A',1,'ESF-A')", []).unwrap();
+        db.conn().execute("INSERT INTO ESF_Device(AdbDeviceId,DeviceName,CompanyId,EsferaDeviceId) VALUES('usb-b','B',1,'ESF-B')", []).unwrap();
+        db.conn().execute("INSERT INTO ESF_Device(AdbDeviceId,DeviceName,CompanyId,EsferaDeviceId) VALUES('usb-c','C',1,'ESF-C')", []).unwrap();
+        db.conn().execute("INSERT INTO ESF_Campaign(CampaignName,MessageBody,CompanyId,Status,SelectedDevices) VALUES('R','Oi',1,'running','[\"ESF-A\"]')", []).unwrap();
+        db.conn().execute("INSERT INTO ESF_Campaign(CampaignName,MessageBody,CompanyId,Status,SelectedDevices) VALUES('P','Oi',1,'paused','[\"usb-b\"]')", []).unwrap();
+        db.conn().execute("INSERT INTO ESF_Campaign(CampaignName,MessageBody,CompanyId,Status,SelectedDevices) VALUES('F','Oi',1,'completed','[\"ESF-C\"]')", []).unwrap();
+        let keys = db.dispatch_device_keys().unwrap();
+        assert!(keys.contains("usb-a") && keys.contains("usb-b"), "{:?}", keys);
+        assert!(!keys.contains("usb-c"), "campanha concluída não segura a tela: {:?}", keys);
+    }
+}
 
 #[cfg(test)]
 mod ritmo_real_tests {

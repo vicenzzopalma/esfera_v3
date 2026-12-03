@@ -7855,6 +7855,27 @@ pub fn screen_wake_commands() -> Vec<Vec<String>> {
     vec![shell_argv("input keyevent KEYCODE_WAKEUP"), shell_argv("wm dismiss-keyguard")]
 }
 
+/// Quem volta ao original ao fechar: todo aparelho anotado, menos os do disparo.
+fn keep_awake_to_restore(all: Vec<(String, KeepAwakeOriginal)>, keep: &std::collections::HashSet<String>) -> Vec<KeepAwakeOriginal> {
+    all.into_iter().filter(|(key, _)| !keep.contains(key)).map(|(_, o)| o).collect()
+}
+
+#[cfg(test)]
+mod tela_do_disparo_tests {
+    use super::*;
+
+    #[test]
+    fn ao_fechar_so_volta_ao_original_quem_nao_e_do_disparo() {
+        let o = |addr: &str| KeepAwakeOriginal { address: addr.into(), timeout_ms: 30_000, stay_on: 0 };
+        let all = vec![("ESF-A".to_string(), o("1.1.1.1:5555")), ("SERIAL-B".to_string(), o("2.2.2.2:5555")), ("SERIAL-C".to_string(), o("3.3.3.3:5555"))];
+        let keep: std::collections::HashSet<String> = ["SERIAL-B".to_string(), "ESF-A".to_string()].into_iter().collect();
+        let back: Vec<String> = keep_awake_to_restore(all.clone(), &keep).into_iter().map(|o| o.address).collect();
+        assert_eq!(back, vec!["3.3.3.3:5555".to_string()]);
+        // Sem campanha ativa, todos voltam ao original (aparelho que saiu do disparo).
+        assert_eq!(keep_awake_to_restore(all, &Default::default()).len(), 3);
+    }
+}
+
 impl AdbManager {
     /// Aplica tela ligada em um aparelho. `key` é o serial estável; `address` é por onde falar agora.
     pub fn apply_keep_screen_awake(key: &str, address: &str) -> Result<(), String> {
@@ -7921,12 +7942,14 @@ impl AdbManager {
         });
     }
 
-    /// Ao fechar o Esfera: para o vigia e devolve o original de cada aparelho, em paralelo,
-    /// esperando no máximo `budget` no total. Retorna quantos aparelhos confirmaram.
-    pub fn restore_screen_awake_all(budget: Duration) -> usize {
+    /// Ao fechar o Esfera: para o vigia e devolve o original, em paralelo, só de quem NÃO é aparelho do
+    /// disparo (`keep`): esses ficam com a tela acesa e o tempo máximo mesmo com o Esfera fechado (dono
+    /// 03/12: devolver o original bloqueava as telas e tirava os aparelhos do disparo). Espera no máximo
+    /// `budget` no total. Retorna quantos aparelhos confirmaram.
+    pub fn restore_screen_awake_all(budget: Duration, keep: &std::collections::HashSet<String>) -> usize {
         KEEP_AWAKE_STOPPED.store(true, std::sync::atomic::Ordering::SeqCst);
         let originais: Vec<KeepAwakeOriginal> = ORIGINAL_SCREEN_TIMEOUTS.lock()
-            .map(|mut m| m.drain().map(|(_, o)| o).collect()).unwrap_or_default();
+            .map(|mut m| keep_awake_to_restore(m.drain().collect(), keep)).unwrap_or_default();
         if originais.is_empty() { return 0; }
         let deadline = Instant::now() + budget;
         let (tx, rx) = mpsc::channel();
