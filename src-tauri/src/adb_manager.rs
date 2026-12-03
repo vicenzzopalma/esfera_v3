@@ -8035,8 +8035,8 @@ impl AdbManager {
 // Só memória: some ao fechar o Esfera e é refeita pelos vigias (agente a cada 60 s, tela a cada 45 s).
 
 /// Versão do `Esfera_Agent_ADB.apk` empacotado. Um teste confere contra o Gradle.
-pub const BUNDLED_AGENT_VERSION_NAME: &str = "1.0.5";
-pub const BUNDLED_AGENT_VERSION_CODE: u32 = 6;
+pub const BUNDLED_AGENT_VERSION_NAME: &str = "1.0.6";
+pub const BUNDLED_AGENT_VERSION_CODE: u32 = 7;
 /// Falhas seguidas de instalação automática antes de começar a esperar.
 pub const AGENT_UPDATE_MAX_FAILS: u32 = 3;
 const AGENT_UPDATE_BACKOFF_BASE: Duration = Duration::from_secs(600);
@@ -10141,7 +10141,7 @@ mod agent_apk_version_tests {
     use super::*;
     #[test]
     fn versao_esperada_vem_do_gradle_e_apk_tem_manifesto_valido() {
-        assert_eq!(expected_agent_version().unwrap(), 6); // 1.0.5 (25/11): quebra de linha real no WhatsApp
+        assert_eq!(expected_agent_version().unwrap(), 7); // 1.0.6 (02/12): teclado acima da barra de navegação
         let file=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries/Esfera_Agent_ADB.apk");
         assert_eq!(apk_agent_version(&file).unwrap(), expected_agent_version().unwrap());
     }
@@ -10316,8 +10316,9 @@ mod runtime_health_tests {
     #[test]
     fn precisa_atualizar_quando_ausente_ou_abaixo() {
         assert!(agent_needs_update(Some(5)));
-        assert!(!agent_needs_update(Some(6)));
+        assert!(agent_needs_update(Some(6)));
         assert!(!agent_needs_update(Some(7)));
+        assert!(!agent_needs_update(Some(8)));
         assert!(agent_needs_update(None));
     }
 
@@ -10325,17 +10326,17 @@ mod runtime_health_tests {
     fn saude_registra_versao_e_falhas() {
         let mut h = DeviceRuntimeHealth::new("abc");
         assert!(h.agent_needs_update);
-        assert_eq!(h.bundled_agent_version_code, 6);
-        h.set_agent_version(Some(("1.0.4".into(), 5)), "t1");
+        assert_eq!(h.bundled_agent_version_code, 7);
+        h.set_agent_version(Some(("1.0.5".into(), 6)), "t1");
         assert!(h.agent_needs_update);
         h.note_update_result(Err("falhou".into()), "t2");
         assert_eq!(h.agent_update_failures, 1);
         assert_eq!(h.agent_last_error.as_deref(), Some("falhou"));
-        h.note_update_result(Ok(("1.0.5".into(), 6)), "t3");
+        h.note_update_result(Ok(("1.0.6".into(), 7)), "t3");
         assert!(!h.agent_needs_update && !h.agent_updating);
         assert_eq!(h.agent_update_failures, 0);
         assert_eq!(h.agent_last_error, None);
-        assert_eq!(h.agent_version_name.as_deref(), Some("1.0.5"));
+        assert_eq!(h.agent_version_name.as_deref(), Some("1.0.6"));
     }
 
     #[test]
