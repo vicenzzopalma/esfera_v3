@@ -6974,6 +6974,35 @@ pub struct LiveCadenceState {
     pub status_counts: std::collections::BTreeMap<String, usize>,
     pub last_cycle: Option<crate::live_cadence::CycleReport>,
     pub can_manage: bool,
+    /// Um painel por estágio (15d e 30d), sempre os dois, com a fila inteira e o ritmo real.
+    pub stages: Vec<LiveCadenceStagePanel>,
+}
+
+/// Painel ao vivo de um estágio da régua: contagem da fila inteira, ritmo real da última hora
+/// (soma dos aparelhos ativos) e último envio de cada aparelho.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveCadenceStagePanel {
+    pub stage: String,
+    pub counts: std::collections::BTreeMap<String, usize>,
+    pub campaign_id: Option<i32>,
+    pub rate: Option<crate::db::CampaignSendRate>,
+    pub last_sent: Vec<crate::db::DeviceLastSent>,
+}
+
+/// Monta os dois painéis (15d e 30d) mesmo sem campanha criada: o 15d nunca some da tela.
+pub(crate) fn live_cadence_stage_panels(db: &crate::db::Database, company_id: i32) -> Vec<LiveCadenceStagePanel> {
+    let mut counts = db.live_cadence_stage_counts();
+    ["15d", "30d"].iter().map(|stage| {
+        let campaign_id = db.live_cadence_campaign_id(company_id, stage);
+        LiveCadenceStagePanel {
+            stage: stage.to_string(),
+            counts: counts.remove(*stage).unwrap_or_default(),
+            campaign_id,
+            rate: campaign_id.and_then(|c| db.campaign_send_rate(c).ok()),
+            last_sent: campaign_id.map(|c| db.campaign_device_last_sent(c)).unwrap_or_default(),
+        }
+    }).collect()
 }
 
 /// Sessão de quem pode operar a régua (master ou gestor).
@@ -6990,12 +7019,18 @@ pub fn get_live_cadence_state(state: State<'_, AppState>, token: String) -> Resu
     let session = validate_session(&state.sessions, &token)?;
     let db = &state.db;
     let items = db.live_cadence_items(300);
+    // Contadores da fila inteira (antes: só os 300 itens mais recentes, e sem separar 15d de 30d).
     let mut status_counts = std::collections::BTreeMap::new();
-    for i in &items { *status_counts.entry(i.status.clone()).or_insert(0) += 1; }
+    for by_status in db.live_cadence_stage_counts().into_values() {
+        for (status, n) in by_status { *status_counts.entry(status).or_insert(0) += n; }
+    }
     let logs = db.live_cadence_logs(60);
     let last_cycle = logs.iter().find(|l| l.event == "ciclo").and_then(|l| serde_json::from_str(&l.detail).ok());
+    let config = db.live_cadence_config();
+    let stages = live_cadence_stage_panels(db, config.company_id);
     Ok(LiveCadenceState {
-        config: db.live_cadence_config(),
+        stages,
+        config,
         items,
         logs,
         status_counts,

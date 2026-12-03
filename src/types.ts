@@ -453,6 +453,17 @@ export interface LiveCadenceState {
   statusCounts: Record<string, number>;
   lastCycle?: LiveCadenceCycleReport | null;
   canManage: boolean;
+  /** Um painel por estágio (15d e 30d): fila inteira, ritmo real e último envio por aparelho. */
+  stages?: LiveCadenceStagePanel[];
+}
+
+export interface LiveCadenceStagePanel {
+  stage: "15d" | "30d" | string;
+  counts: Record<string, number>;
+  campaignId?: number | null;
+  rate?: { perHour: number; activeDevices: number; devices: { deviceId: number; sent: number; perHour: number; active: boolean }[] } | null;
+  /** lastSentAt em segundos desde a época (UTC). */
+  lastSent: { deviceId: number; lastSentAt: number; totalSent: number }[];
 }
 
 /** Saúde em tempo real de um aparelho (memória dos vigias do Esfera): versão do agente e tela ligada. */

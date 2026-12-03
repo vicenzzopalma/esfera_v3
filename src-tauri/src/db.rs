@@ -65,6 +65,11 @@ pub struct NetworkStatus { pub hourly: i64, pub daily: i64, pub sent_last_hour: 
 #[serde(rename_all = "camelCase")]
 pub struct DeviceSendRate { pub device_id: i32, pub sent: i64, pub per_hour: f64, pub active: bool }
 
+/// Último envio confirmado de um aparelho numa campanha (painel da Régua Ao Vivo).
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceLastSent { pub device_id: i32, pub last_sent_at: i64, pub total_sent: i64 }
+
 #[derive(Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CampaignSendRate { pub per_hour: f64, pub active_devices: usize, pub devices: Vec<DeviceSendRate> }
@@ -9526,6 +9531,43 @@ impl Database {
         Ok(conn.last_insert_rowid() as i32)
     }
 
+    /// Estágio do último item enviado pela régua (para alternar 15d e 30d).
+    pub fn live_cadence_last_sent_stage(&self) -> Option<String> {
+        self.ensure_live_cadence_tables();
+        self.conn().query_row("SELECT Stage FROM ESF_LiveCadenceItem WHERE Status='sent' ORDER BY SentAt DESC, ItemId DESC LIMIT 1", [], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    /// Campanha de sistema do estágio, sem criar (o painel não pode inventar campanha vazia).
+    pub fn live_cadence_campaign_id(&self, company_id: i32, stage: &str) -> Option<i32> {
+        self.conn().query_row("SELECT CampaignId FROM ESF_Campaign WHERE CompanyId=?1 AND CampaignName=?2 AND ExcluidoEm IS NULL",
+            params![company_id, format!("Régua Ao Vivo {} (Tecnoponto)", stage)], |r| r.get::<_, i32>(0)).optional().ok().flatten()
+    }
+
+    /// Contagem da fila inteira por estágio e status (o painel não pode olhar só os últimos itens).
+    pub fn live_cadence_stage_counts(&self) -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, usize>> {
+        self.ensure_live_cadence_tables();
+        let mut out: std::collections::BTreeMap<String, std::collections::BTreeMap<String, usize>> = Default::default();
+        let conn = self.conn();
+        let Ok(mut st) = conn.prepare("SELECT Stage, Status, COUNT(*) FROM ESF_LiveCadenceItem GROUP BY Stage, Status") else { return out };
+        if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))) {
+            for (stage, status, n) in rows.flatten() { out.entry(stage).or_default().insert(status, n as usize); }
+        }
+        out
+    }
+
+    /// Último envio confirmado de cada aparelho numa campanha (segundos desde a época, UTC).
+    pub fn campaign_device_last_sent(&self, campaign_id: i32) -> Vec<DeviceLastSent> {
+        let conn = self.conn();
+        let Ok(mut st) = conn.prepare(
+            "SELECT coalesce(a.SourceDeviceId,(SELECT c.DeviceId FROM ESF_Chip c WHERE c.ChipId=a.ChipId),0),
+                    CAST(strftime('%s',MAX(a.CreatedAt)) AS INTEGER), COUNT(*)
+               FROM ESF_ChipAttempt a
+              WHERE a.CampaignId=?1 AND a.Purpose='campaign' AND a.Outcome='enviado'
+              GROUP BY 1") else { return vec![] };
+        st.query_map(params![campaign_id], |r| Ok(DeviceLastSent { device_id: r.get(0)?, last_sent_at: r.get(1)?, total_sent: r.get(2)? }))
+            .map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
     /// Posse do devedor para a régua (Item 67): aparelho da última resposta recebida dele
     /// (`ESF_ReplyInbound`) e aparelho do último envio confirmado a ele (`ESF_ChipAttempt`).
     pub fn cadence_debtor_posse(&self, phone: &str) -> crate::live_cadence::DebtorPosse {
@@ -9684,6 +9726,28 @@ mod live_cadence_db_tests {
         db.conn().execute("INSERT INTO ESF_OptOut(CompanyId,PhoneDigits,Reason) VALUES(3,?1,'SAIR')", params![Database::opt_out_key("5575988050000")]).unwrap();
         assert!(db.live_cadence_excluded_phone("5575988050000"));
         assert!(db.live_cadence_excluded_phone(""), "sem número: fora");
+    }
+
+    #[test]
+    fn painel_da_regua_conta_a_fila_inteira_por_estagio_e_mostra_o_15d_sem_campanha() {
+        let db = banco("painel");
+        // 350 itens de 30d mais novos que o 15d: a conta antiga (300 últimos) perdia o 15d.
+        for n in 0..5 { db.live_cadence_upsert_item(900 + n, 48, "1", "E", "15d", "5575988052539", &[], &format!("s15{}", n), "t", "approved").unwrap(); }
+        for n in 0..350 { db.live_cadence_upsert_item(1000 + n, 48, "1", "E", "30d", "5575988052539", &[], &format!("s30{}", n), "t", "approved").unwrap(); }
+        let counts = db.live_cadence_stage_counts();
+        assert_eq!(counts["15d"]["approved"], 5);
+        assert_eq!(counts["30d"]["approved"], 350);
+        assert_eq!(db.live_cadence_campaign_id(1, "15d"), None, "painel não cria campanha");
+        let panels = crate::commands::live_cadence_stage_panels(&db, 1);
+        assert_eq!(panels.iter().map(|p| p.stage.as_str()).collect::<Vec<_>>(), vec!["15d", "30d"]);
+        assert_eq!(panels[0].counts["approved"], 5);
+        assert!(panels[0].campaign_id.is_none() && panels[0].rate.is_none());
+        let c = db.ensure_live_cadence_campaign(1, "15d").unwrap();
+        assert_eq!(db.live_cadence_campaign_id(1, "15d"), Some(c));
+        assert!(db.campaign_device_last_sent(c).is_empty());
+        let id = db.live_cadence_upsert_item(1, 48, "1", "E", "15d", "5575988052539", &[], "x", "t", "approved").unwrap();
+        db.live_cadence_mark_sent(id, c).unwrap();
+        assert_eq!(db.live_cadence_last_sent_stage().as_deref(), Some("15d"));
     }
 }
 

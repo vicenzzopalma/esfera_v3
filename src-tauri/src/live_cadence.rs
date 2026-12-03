@@ -1130,6 +1130,28 @@ async fn revalidate(db: &Arc<Database>, cfg: &LiveCadenceConfig, item: &LiveCade
 /// Até quantos envios uma rodada do agendador faz (o intervalo entre eles vem da fila da rede).
 const ENVIOS_POR_RODADA: usize = 3;
 
+/// Ordem de envio dos aprovados: alterna 15d e 30d (cada estágio na ordem de chegada), começando
+/// pelo estágio que não foi o último enviado. Antes a fila era só por ItemId e o 15d esperava
+/// dias atrás de centenas de 30d (03/12: 74 lembretes de 15d parados atrás de 124 avisos de 30d).
+pub fn interleave_by_stage(items: Vec<LiveCadenceItem>, last_sent_stage: Option<&str>) -> Vec<LiveCadenceItem> {
+    let mut stages: Vec<String> = Vec::new();
+    for i in &items { if !stages.contains(&i.stage) { stages.push(i.stage.clone()); } }
+    // Quem foi o último a sair vai para o fim da vez.
+    if let Some(last) = last_sent_stage {
+        if let Some(pos) = stages.iter().position(|s| s == last) {
+            let s = stages.remove(pos);
+            stages.push(s);
+        }
+    }
+    let mut queues: Vec<std::collections::VecDeque<LiveCadenceItem>> = stages.iter()
+        .map(|st| items.iter().filter(|i| &i.stage == st).cloned().collect()).collect();
+    let mut out = Vec::with_capacity(items.len());
+    while queues.iter().any(|q| !q.is_empty()) {
+        for q in queues.iter_mut() { if let Some(i) = q.pop_front() { out.push(i); } }
+    }
+    out
+}
+
 /// Envia os itens aprovados (régua ligada, fora da simulação, dentro da janela comercial).
 pub async fn send_approved_items(db: Arc<Database>) -> Result<usize, String> {
     let cfg = db.live_cadence_config();
@@ -1137,7 +1159,8 @@ pub async fn send_approved_items(db: Arc<Database>) -> Result<usize, String> {
         return Ok(0);
     }
     let mut enviados = 0;
-    for item in db.live_cadence_items_with_status("approved").into_iter().take(ENVIOS_POR_RODADA) {
+    let fila = interleave_by_stage(db.live_cadence_items_with_status("approved"), db.live_cadence_last_sent_stage().as_deref());
+    for item in fila.into_iter().take(ENVIOS_POR_RODADA) {
         if let Err(motivo) = revalidate(&db, &cfg, &item).await {
             if motivo.starts_with("konfiansa_indisponivel") || motivo.starts_with("vps_indisponivel") {
                 db.live_cadence_log("erro", "revalidacao_falhou", &motivo);
@@ -2225,5 +2248,37 @@ mod posse_rodizio_tests {
         vps.insert(CNPJ.into(), r);
         let d = evaluate_candidates(&[c], hoje, &vps, &HashSet::new(), &HashSet::new(), &HashMap::new()).remove(0);
         assert!(d.blocked.is_some(), "opt-out do único telefone bloqueia");
+    }
+}
+
+#[cfg(test)]
+mod ordem_de_envio_tests {
+    use super::interleave_by_stage;
+    use crate::db::LiveCadenceItem;
+
+    fn it(id: i64, stage: &str) -> LiveCadenceItem {
+        LiveCadenceItem { item_id: id, processo: id, situacao: 0, cnpj: String::new(), empresa: String::new(), stage: stage.into(), phone: String::new(),
+            titulos: vec![], signature: String::new(), message: String::new(), status: "approved".into(), reason: String::new(),
+            created_at: String::new(), updated_at: String::new(), sent_at: None }
+    }
+
+    #[test]
+    fn quinze_dias_nao_espera_atras_de_todos_os_30d() {
+        let mut fila: Vec<_> = (1..=124).map(|i| it(i, "30d")).collect();
+        fila.extend((200..203).map(|i| it(i, "15d")));
+        let ordem: Vec<_> = interleave_by_stage(fila.clone(), Some("30d")).into_iter().map(|i| (i.item_id, i.stage)).take(4).collect();
+        assert_eq!(ordem, vec![(200, "15d".into()), (1, "30d".into()), (201, "15d".into()), (2, "30d".into())]);
+        // Último enviado foi 15d: a vez é do 30d; sem histórico, o estágio mais antigo começa.
+        assert_eq!(interleave_by_stage(fila.clone(), Some("15d"))[0].item_id, 1);
+        assert_eq!(interleave_by_stage(fila.clone(), None)[0].item_id, 1);
+        // Ninguém some nem repete.
+        assert_eq!(interleave_by_stage(fila, None).len(), 127);
+    }
+
+    #[test]
+    fn um_estagio_so_mantem_a_ordem() {
+        let fila: Vec<_> = (1..=5).map(|i| it(i, "30d")).collect();
+        let ids: Vec<_> = interleave_by_stage(fila, Some("15d")).into_iter().map(|i| i.item_id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5]);
     }
 }

@@ -7,7 +7,7 @@
 
 import { type ReactNode, useEffect, useRef, useState, useMemo, useDeferredValue, useCallback, useId, useSyncExternalStore } from "react";
 import { Search, X, MoreHorizontal, Check, CheckCheck, ChevronLeft, ChevronRight, Shuffle, AlertCircle, Sparkles, ChevronDown, UserRound, Clock, AlertTriangle, Battery, RefreshCw, Smartphone, ArrowDown, Terminal, Upload, Users, FileUp, CheckCircle2, Eye, EyeOff, PlugZap, ArrowLeft, ArrowRight, Circle, LayoutDashboard, Pause, Pencil, Play, RotateCcw, Send, Settings2, Square, XCircle, Brain, Building2, Megaphone, Plus, Ban, Trash2, Download, Info } from "lucide-react";
-import type { Campaign, CampaignStatus, Contact, Device, Chip, AiConfig, LiveCadenceConfig, LiveCadenceCycleReport, LiveCadenceMode30d, LiveCadenceState } from "../types";
+import type { Campaign, CampaignStatus, Contact, Device, Chip, AiConfig, LiveCadenceConfig, LiveCadenceCycleReport, LiveCadenceMode30d, LiveCadenceStagePanel, LiveCadenceState } from "../types";
 import { AI_PROVIDERS, DEFAULT_WHATSAPP_SYSTEM_PROMPT, getAiProviderInfo } from "../constants/aiProviders";
 import Modal from "../components/ui/Modal";
 import Button from "../components/ui/Button";
@@ -2200,6 +2200,28 @@ export interface CampaignSendRate {
   devices: { deviceId: number; sent: number; perHour: number; active: boolean }[];
 }
 
+// Término: percorre os dias com janela aberta, respeitando o ritmo por hora e o teto do dia.
+export function finishWithinWindow(pending: number, perHour: number, perDay: number, now: Date): Date | null {
+  if (!(pending > 0) || !(perHour > 0)) return null;
+  let left = pending;
+  for (let day = 0; day < 180; day++) {
+    const d = new Date(now);
+    d.setDate(now.getDate() + day);
+    const w = sendWindowOf(d);
+    if (!w) continue;
+    const open = new Date(d);
+    open.setHours(w[0], 0, 0, 0);
+    const close = new Date(d);
+    close.setHours(w[1], 0, 0, 0);
+    const start = day === 0 ? new Date(Math.max(now.getTime(), open.getTime())) : open;
+    if (start >= close) continue;
+    const capacity = Math.min(perHour * ((close.getTime() - start.getTime()) / 3_600_000), perDay);
+    if (left <= capacity) return new Date(start.getTime() + (left / perHour) * 3_600_000);
+    left -= capacity;
+  }
+  return null;
+}
+
 // Ritmo de UMA campanha: os aparelhos enviam em paralelo. Com medição, vale a soma real dos aparelhos ativos;
 // sem ela, cada aparelho faz um contato a cada (pausa média + trabalho do envio). Teto da rede por parte e
 // limite dos chips por cima.
@@ -2232,27 +2254,7 @@ export function estimatePace(o: {
   const limit: PaceEstimate["limit"] =
     perHour === byCap ? "teto" : perHour === byChips ? "chips" : measured ? "real" : "intervalo";
   const perDay = Math.min(o.limits ? o.limits.daily / parts : Infinity, CHIP_DAILY * deviceCount);
-  // Término: percorre os dias com janela aberta, respeitando o ritmo por hora e o teto do dia.
-  let finish: Date | null = null;
-  if (o.pending > 0) {
-    const now = o.now ?? new Date();
-    let left = o.pending;
-    for (let day = 0; day < 180 && !finish; day++) {
-      const d = new Date(now);
-      d.setDate(now.getDate() + day);
-      const w = sendWindowOf(d);
-      if (!w) continue;
-      const open = new Date(d);
-      open.setHours(w[0], 0, 0, 0);
-      const close = new Date(d);
-      close.setHours(w[1], 0, 0, 0);
-      const start = day === 0 ? new Date(Math.max(now.getTime(), open.getTime())) : open;
-      if (start >= close) continue;
-      const capacity = Math.min(perHour * ((close.getTime() - start.getTime()) / 3_600_000), perDay);
-      if (left <= capacity) finish = new Date(start.getTime() + (left / perHour) * 3_600_000);
-      else left -= capacity;
-    }
-  }
+  const finish = finishWithinWindow(o.pending, perHour, perDay, o.now ?? new Date());
   return { perHour, perDay, limit, finish, activeDevices: measured?.activeDevices };
 }
 
@@ -7319,6 +7321,169 @@ function cadenceConfigKey(c: LiveCadenceConfig) {
   return JSON.stringify({ ...c, deviceIds: [...c.deviceIds].sort(), updatedAt: "", updatedBy: "" });
 }
 
+// Painel ao vivo de um estágio da régua (15d ou 30+ dias): números da fila inteira, ritmo real
+// somando os aparelhos ativos, término estimado na janela de envio e cada aparelho.
+const CADENCE_STAGE_INFO: Record<string, { title: string; subtitle: string; accent: string; bar: string }> = {
+  "15d": { title: "Lembrete de 15 dias", subtitle: "Fatura vencida há 15 a 29 dias", accent: "bg-sky-500", bar: "bg-sky-500" },
+  "30d": { title: "Aviso de 30+ dias", subtitle: "Negativação e protesto", accent: "bg-rose-500", bar: "bg-rose-500" },
+};
+
+export interface CadenceStageSummary {
+  sent: number;
+  queue: number;
+  awaitingApproval: number;
+  failed: number;
+  blocked: number;
+  perHour: number;
+  activeDevices: number;
+  finish: Date | null;
+}
+
+export function summarizeCadenceStage(p: LiveCadenceStagePanel, now: Date, sendingAllowed: boolean): CadenceStageSummary {
+  const n = (k: string) => p.counts[k] ?? 0;
+  const approved = n("approved");
+  const awaitingApproval = n("pending_approval");
+  const queue = approved + awaitingApproval;
+  const perHour = p.rate?.perHour ?? 0;
+  const activeDevices = p.rate?.activeDevices ?? 0;
+  // Só os aprovados saem sozinhos; o término só existe com ritmo medido e régua ao vivo.
+  const finish = sendingAllowed && perHour > 0 ? finishWithinWindow(approved, perHour, CHIP_DAILY * Math.max(1, activeDevices), now) : null;
+  return { sent: n("sent"), queue, awaitingApproval, failed: n("failed") + n("incerto") + n("sem_whatsapp"), blocked: n("bloqueado"), perHour, activeDevices, finish };
+}
+
+function formatAgo(seconds: number) {
+  if (seconds < 60) return "agora";
+  const m = Math.floor(seconds / 60);
+  if (m < 60) return `há ${m} min`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `há ${h} h`;
+  return `há ${Math.floor(h / 24)} d`;
+}
+
+const perHourShort = (v: number) => (v >= 10 ? Math.round(v).toLocaleString("pt-BR") : v.toLocaleString("pt-BR", { maximumFractionDigits: 1 }));
+
+function CadenceStageCard({ panel, devices, selectedKeys, typingPauses, mode, now }: {
+  panel: LiveCadenceStagePanel;
+  devices: Device[];
+  selectedKeys: string[];
+  typingPauses: Record<string, string | null | undefined>;
+  mode: CadenceRunMode;
+  now: number;
+}) {
+  const info = CADENCE_STAGE_INFO[panel.stage] ?? { title: panel.stage, subtitle: "", accent: "bg-gray-400", bar: "bg-gray-400" };
+  const sum = summarizeCadenceStage(panel, new Date(now), mode === "live");
+  const total = sum.sent + sum.queue + sum.failed;
+  const pct = (v: number) => (total > 0 ? `${(v / total) * 100}%` : "0%");
+  const nowSec = Math.floor(now / 1000);
+  const lastById = new Map(panel.lastSent.map((l) => [l.deviceId, l]));
+  const rateById = new Map((panel.rate?.devices ?? []).map((r) => [r.deviceId, r]));
+  // Aparelhos: os autorizados na régua mais os que já enviaram este estágio.
+  const rows = devices
+    .filter((d) => selectedKeys.includes(d.esferaDeviceId || d.serial) || lastById.has(d.id))
+    .map((d) => {
+      const last = lastById.get(d.id);
+      const rate = rateById.get(d.id);
+      const pause = typingPauses[d.serial];
+      const state = pause ? "pausado" : d.status === "online" ? (rate?.active ? (rate.perHour > 0 ? "enviando" : "tentando") : "online") : d.status === "degraded" ? "instável" : "offline";
+      return { d, last, rate, pause, state };
+    })
+    .sort((a, b) => (b.rate?.active ? 1 : 0) - (a.rate?.active ? 1 : 0) || (b.last?.lastSentAt ?? 0) - (a.last?.lastSentAt ?? 0));
+  const dot: Record<string, string> = { enviando: "bg-emerald-500 animate-pulse", tentando: "bg-amber-400 animate-pulse", online: "bg-emerald-500", pausado: "bg-amber-500", "instável": "bg-amber-400", offline: "bg-gray-400" };
+  const stateText: Record<string, string> = { enviando: "text-emerald-700 dark:text-emerald-400", tentando: "text-amber-700 dark:text-amber-400", online: "text-emerald-700 dark:text-emerald-400", pausado: "text-amber-700 dark:text-amber-400", "instável": "text-amber-700 dark:text-amber-400", offline: "text-tertiary" };
+  const sending = mode === "live" && sum.activeDevices > 0;
+  const headline = mode !== "live"
+    ? mode === "dry" ? "Simulação: nada sai" : "Régua desligada"
+    : sending ? `Enviando por ${sum.activeDevices} ${sum.activeDevices === 1 ? "aparelho" : "aparelhos"}`
+    : sum.queue > 0 ? "Na vez, aguardando aparelho" : "Fila vazia";
+
+  return (
+    <section aria-label={info.title} className="min-w-0 overflow-hidden rounded-xl border border-border bg-card">
+      <div className={`h-1 ${info.accent}`} aria-hidden />
+      <div className="space-y-4 p-4">
+        <header className="flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0">
+            <h3 className="text-[0.9375rem] font-semibold text-primary">{info.title}</h3>
+            <p className="text-[0.75rem] text-tertiary">{info.subtitle}</p>
+          </div>
+          <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[0.75rem] font-medium ${sending ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400" : "bg-secondary text-secondary"}`}>
+            <span className={`h-2 w-2 rounded-full ${sending ? "bg-emerald-500 animate-pulse" : "bg-gray-400"}`} aria-hidden />
+            {headline}
+          </span>
+        </header>
+
+        <dl className="grid grid-cols-3 gap-2">
+          {[
+            { k: "Enviados", v: sum.sent, c: "text-emerald-700 dark:text-emerald-400" },
+            { k: "Na fila", v: sum.queue, c: "text-primary" },
+            { k: "Falhas", v: sum.failed, c: sum.failed > 0 ? "text-red-600 dark:text-red-400" : "text-tertiary" },
+          ].map((x) => (
+            <div key={x.k} className="min-w-0">
+              <dt className="text-[0.75rem] text-tertiary">{x.k}</dt>
+              <dd className={`text-[1.5rem] font-semibold leading-tight tabular-nums ${x.c}`}>{formatNumber(x.v)}</dd>
+            </div>
+          ))}
+        </dl>
+
+        <div className="space-y-1.5">
+          <div className="flex h-2 w-full overflow-hidden rounded-full bg-secondary" role="img" aria-label={`${formatNumber(sum.sent)} enviados, ${formatNumber(sum.queue)} na fila, ${formatNumber(sum.failed)} falhas`}>
+            <span className="bg-emerald-500" style={{ width: pct(sum.sent) }} />
+            <span className={`${info.bar} opacity-40`} style={{ width: pct(sum.queue) }} />
+            <span className="bg-red-500" style={{ width: pct(sum.failed) }} />
+          </div>
+          {(sum.awaitingApproval > 0 || sum.blocked > 0) && (
+            <p className="text-[0.75rem] text-tertiary">
+              {sum.awaitingApproval > 0 && `${formatNumber(sum.awaitingApproval)} aguardando aprovação na fila. `}
+              {sum.blocked > 0 && `${formatNumber(sum.blocked)} barrados na revalidação (pago, acordo ou títulos mudaram).`}
+            </p>
+          )}
+        </div>
+
+        <div className="grid grid-cols-2 gap-3 rounded-lg bg-secondary px-3 py-2.5">
+          <div className="min-w-0">
+            <div className="text-[0.75rem] text-tertiary">Ritmo real</div>
+            <div className="text-[1.0625rem] font-semibold tabular-nums text-primary">
+              {`${perHourShort(sum.perHour)} por hora`}
+            </div>
+          </div>
+          <div className="min-w-0">
+            <div className="text-[0.75rem] text-tertiary">Término estimado</div>
+            <div className="text-[1.0625rem] font-semibold tabular-nums text-primary">
+              {sum.queue === 0 ? "nada na fila" : sum.finish ? formatWhen(sum.finish, new Date(now)) : "—"}
+            </div>
+          </div>
+        </div>
+
+        <div className="space-y-1">
+          <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 text-[0.75rem] font-medium text-secondary sm:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_3.5rem]">
+            <span>Aparelho</span>
+            <span className="hidden sm:block">Último envio</span>
+            <span className="text-right">Taxa</span>
+          </div>
+          {rows.length === 0 ? (
+            <p className="text-[0.75rem] text-tertiary">Nenhum aparelho autorizado nem envio deste aviso ainda.</p>
+          ) : (
+            <ul className="divide-y divide-[var(--color-border)]">
+              {rows.map(({ d, last, rate, pause, state }) => (
+                <li key={d.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-0.5 py-1.5 text-[0.8125rem] sm:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_3.5rem]">
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span className={`h-2 w-2 shrink-0 rounded-full ${dot[state]}`} aria-hidden />
+                    <span className="truncate font-medium text-primary" title={d.name || d.serial}>{d.name || d.serial}</span>
+                    <span className={`shrink-0 text-[0.75rem] ${stateText[state]}`} title={pause || undefined}>{state}</span>
+                  </span>
+                  <span className="order-3 col-span-2 truncate text-[0.75rem] text-secondary sm:order-none sm:col-span-1" title={last ? new Date(last.lastSentAt * 1000).toLocaleString("pt-BR") : undefined}>
+                    {last ? <><span className="sm:hidden">último envio </span>{formatAgo(Math.max(0, nowSec - last.lastSentAt))}<span className="text-tertiary">, {formatNumber(last.totalSent)} no total</span></> : "ainda não enviou"}
+                  </span>
+                  <span className="text-right text-[0.8125rem] font-medium tabular-nums text-secondary">{rate && rate.perHour > 0 ? `${perHourShort(rate.perHour)}/h` : "—"}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
 export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boolean; onClose: () => void; companyId: number | null | undefined }) {
   const [state, setState] = useState<LiveCadenceState | null>(null);
   const [draft, setDraft] = useState<LiveCadenceConfig | null>(null);
@@ -7333,6 +7498,7 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
   const { user } = useAuth();
   const isMaster = user?.role === "master";
   const [synthetic, setSynthetic] = useState("");
+  const now = useNow(isOpen, 20_000);
 
   const load = useCallback(async () => {
     try {
@@ -7543,17 +7709,26 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
 
             {tab === "operacao" && (
               <div className="space-y-5">
-                <div className="grid grid-cols-1 gap-3 min-[420px]:grid-cols-2 md:grid-cols-4">
-                  <StatCard label="Enviados" value={formatNumber(state.statusCounts.sent ?? 0)} icon={<Send size={14} />} tone="success" />
-                  <StatCard label="Aguardando aprovação" value={formatNumber(state.statusCounts.pending_approval ?? 0)} icon={<Clock size={14} />} tone="accent" />
-                  <StatCard label="Simulação" value={formatNumber(state.statusCounts.dry_run ?? 0)} icon={<Eye size={14} />} tone="info" />
-                  <StatCard
-                    label="Último ciclo"
-                    value={state.lastCycle ? `${formatNumber(state.lastCycle.elegiveis)}/${formatNumber(state.lastCycle.candidatos)}` : "—"}
-                    icon={<RefreshCw size={14} />}
-                    hint={state.lastCycle ? "elegíveis / processos" : "nenhuma varredura ainda"}
-                  />
+                <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                  {(state.stages ?? []).map((p) => (
+                    <CadenceStageCard
+                      key={p.stage}
+                      panel={p}
+                      devices={devices}
+                      selectedKeys={state.config.deviceIds}
+                      typingPauses={typingPauses}
+                      mode={cadenceRunMode(state.config)}
+                      now={now}
+                    />
+                  ))}
                 </div>
+                <p className="text-[0.75rem] text-tertiary">
+                  {state.lastCycle
+                    ? `Última varredura: ${formatNumber(state.lastCycle.elegiveis)} elegíveis de ${formatNumber(state.lastCycle.candidatos)} processos.`
+                    : "Nenhuma varredura ainda."}
+                  {(state.statusCounts.dry_run ?? 0) > 0 && ` ${formatNumber(state.statusCounts.dry_run ?? 0)} itens de simulação guardados.`}
+                  {" "}Os dois avisos saem alternados; ritmo e término atualizam a cada 20 s.
+                </p>
 
                 <FormSection title="Modo da régua" description="Uma opção só: desligada, simulação (monta a fila sem enviar) ou ao vivo (enviando).">
                   {canManage ? (
