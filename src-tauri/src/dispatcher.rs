@@ -339,6 +339,15 @@ fn note_dry_attempt(device_id: i32, typed_nothing_failure: bool) -> bool {
     if *n >= DRY_FAILS_LIMIT { fails.remove(&device_id); true } else { false }
 }
 
+/// Próximo número que este aparelho provavelmente vai pegar: o primeiro pendente livre que ele não
+/// falhou há pouco. Só para adiantar a agenda; a reivindicação de verdade acontece no turno seguinte.
+fn next_contact_phone_for(db: &Database, campaign_id: i32, company_id: i32, device_id: i32) -> Option<String> {
+    let mut pending = db.try_get_pending_contacts(campaign_id, 16).ok()?;
+    skip_device_misses(device_id, &mut pending);
+    let reg = CONTACT_CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
+    pending.into_iter().find(|c| reg.is_free(company_id, c)).map(|c| c.phone)
+}
+
 fn note_device_miss(device_id: i32, campaign_id: i32, contact_id: i32) {
     let mut misses = DEVICE_MISSES.lock().unwrap_or_else(|e| e.into_inner());
     let mine = misses.entry(device_id).or_default();
@@ -2631,6 +2640,18 @@ async fn dispatch_claimed_contact(
 
     // A IA do próximo contato trabalha durante a pausa, não depois dela.
     prefetch_next_message(db_arc.clone(), campaign.clone(), next_contact.id, app_handle.clone());
+    // Durante a pausa, o contato temporário do próximo número já entra na agenda deste aparelho e o
+    // WhatsApp indexa enquanto o aparelho espera (antes: até ~5 s depois da reserva). Se outro aparelho
+    // pegar o número, sobra só um contato temporário, apagado no fim da campanha como os outros.
+    if send_device_id > 0 && !send_serial.is_empty() {
+        let (db_next, serial_next, campaign_next, device_next) = (db_arc.clone(), send_serial.clone(), campaign.id, send_device_id);
+        let company_next = campaign.company_id;
+        tokio::task::spawn_blocking(move || {
+            if let Some(phone) = next_contact_phone_for(&db_next, campaign_next, company_next, device_next) {
+                ensure_temp_contact(&serial_next, &phone);
+            }
+        });
+    }
     sleep(Duration::from_millis(gaussian_delay_ms as u64)).await;
 
     match outcome {

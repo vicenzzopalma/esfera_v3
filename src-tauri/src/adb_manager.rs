@@ -4916,6 +4916,16 @@ impl AdbManager {
     }
 
     /// Obtém a resolução da tela física do dispositivo (Physical size: WxH)
+    /// `get_device_screen_size` lido uma vez por serial; leitura que falhou não fica guardada.
+    pub fn cached_screen_size(serial: &str) -> (i32, i32) {
+        if let Some(size) = SCREEN_SIZES.lock().ok().and_then(|m| m.get(serial).copied()) { return size; }
+        let (w, h) = Self::get_device_screen_size(serial);
+        if w > 0 && h > 0 {
+            if let Ok(mut m) = SCREEN_SIZES.lock() { m.insert(serial.to_string(), (w, h)); }
+            (w, h)
+        } else { (720, 1600) }
+    }
+
     pub fn get_device_screen_size(serial: &str) -> (i32, i32) {
         if let Ok(stdout) = Self::execute_shell(serial, "wm size", 5) {
             for line in stdout.lines() {
@@ -5631,6 +5641,8 @@ impl AdbManager {
         // Enquanto esta chamada não escolhe o WhatsApp, não fica o alvo de um envio anterior.
         LAST_SEND_TARGET.lock().unwrap_or_else(|e| e.into_inner()).remove(serial);
         COMPOSE_TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).remove(serial);
+        // Medição por etapa (dono 03/12: latência por envio), gravada no fim de cada envio que saiu.
+        let mut etapas = EtapasEnvio::start();
         // Pacote explícito só pode ser um dos WhatsApp (fica o nome da lista, que vive o programa
         // todo); sem pacote, segue o que estiver aberto.
         let package = match package {
@@ -5664,10 +5676,8 @@ impl AdbManager {
         // o envio saiu, também quando ele falha daqui em diante.
         LAST_SEND_TARGET.lock().unwrap_or_else(|e| e.into_inner()).insert(serial.to_string(), (pkg, user_id));
 
-        let (screen_w, screen_h) = {
-            let (w, h) = Self::get_device_screen_size(serial);
-            if w > 0 && h > 0 { (w, h) } else { (720, 1600) }
-        };
+        let (screen_w, screen_h) = Self::cached_screen_size(serial);
+        etapas.mark("preparo");
 
         // 1. Coloca o WhatsApp alvo em primeiro plano, na lista de conversas. Volta até confirmar a
         //    lista (o 1º "voltar" às vezes só fecha o teclado); nunca sai do WhatsApp.
@@ -5706,6 +5716,7 @@ impl AdbManager {
         //    campanha (conta esfera_temp, nome "Esfera <número>") ou o número fora da agenda
         //    ("Não estão na sua lista de contatos" → Conversar) e só toca na linha do próprio número.
         //    Se a 1ª busca não achar, garante o contato temporário na agenda e busca de novo.
+        etapas.mark("lista");
         let mut opened_via_search = Self::wa_open_chat_via_search(serial, pkg, &digits, &tail, screen_w, screen_h, typing)?;
         if !opened_via_search {
             match Self::insert_temporary_contact(serial, &format!("Esfera {}", digits), &digits) {
@@ -5720,6 +5731,7 @@ impl AdbManager {
             // Falha comum: o contato volta para nova tentativa. Não marca "sem WhatsApp" (não há prova).
             return Err(format!("A conversa com {} não abriu: o número não apareceu na busca do WhatsApp", phone));
         }
+        etapas.mark("busca_conversa");
 
         // 3. Envia cada parte como uma mensagem. Antes de cada parte confere de novo se pode seguir
         //    (descadastro, campanha parada). Erro depois da 1ª parte vira "PARCIAL:" para o dispatcher
@@ -5737,7 +5749,9 @@ impl AdbManager {
                     format!("PARCIAL: {}/{} partes enviadas; interrompido (descadastro ou campanha parada)", i, parts.len())
                 });
             }
-            if let Err(e) = Self::wa_fill_and_send(serial, pkg, &digits, phone, part, screen_w, screen_h, should_continue, typing) {
+            let resultado_parte = Self::wa_fill_and_send(serial, pkg, &digits, phone, part, screen_w, screen_h, should_continue, typing);
+            etapas.mark(&format!("bolha{}", i + 1));
+            if let Err(e) = resultado_parte {
                 Self::wa_key_without_leaving(serial, pkg, 111, false);
                 return Err(if i > 0 && !e.starts_with("INCERTO:") {
                     format!("PARCIAL: {}/{} partes enviadas; parte {} falhou: {}", i, parts.len(), i + 1, e)
@@ -5750,6 +5764,13 @@ impl AdbManager {
         }
         // Fecha o teclado como uma pessoa faria (ESC esconde o teclado sem sair da conversa).
         Self::wa_key_without_leaving(serial, pkg, 111, false);
+        etapas.mark("fechar");
+        if typing.is_some() {
+            let seq = TYPING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            // Medição não derruba envio já feito.
+            let _ = Self::persist_typing(typing, &format!("e{:x}{:x}", nanos & 0xffff_ffff_ffff, seq), "etapa", "OK", &etapas.detail());
+        }
         Ok(())
     }
 
@@ -7855,6 +7876,27 @@ pub fn screen_wake_commands() -> Vec<Vec<String>> {
     vec![shell_argv("input keyevent KEYCODE_WAKEUP"), shell_argv("wm dismiss-keyguard")]
 }
 
+/// Tempos das etapas de um envio, em ms desde a etapa anterior: "preparo=812 lista=1450 ...".
+struct EtapasEnvio { last: Instant, total: Instant, marks: Vec<(String, u128)> }
+
+impl EtapasEnvio {
+    fn start() -> Self { let now = Instant::now(); Self { last: now, total: now, marks: Vec::new() } }
+    fn mark(&mut self, name: &str) {
+        let now = Instant::now();
+        self.marks.push((name.to_string(), now.duration_since(self.last).as_millis()));
+        self.last = now;
+    }
+    fn detail(&self) -> String {
+        let mut out: Vec<String> = self.marks.iter().map(|(n, ms)| format!("{}={}", n, ms)).collect();
+        out.push(format!("total={}", self.total.elapsed().as_millis()));
+        out.join(" ")
+    }
+}
+
+/// Tamanho da tela por serial: muda só com troca de aparelho; ler a cada envio custava um `wm size`.
+static SCREEN_SIZES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (i32, i32)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
 /// Quem volta ao original ao fechar: todo aparelho anotado, menos os do disparo.
 fn keep_awake_to_restore(all: Vec<(String, KeepAwakeOriginal)>, keep: &std::collections::HashSet<String>) -> Vec<KeepAwakeOriginal> {
     all.into_iter().filter(|(key, _)| !keep.contains(key)).map(|(_, o)| o).collect()
@@ -7863,6 +7905,15 @@ fn keep_awake_to_restore(all: Vec<(String, KeepAwakeOriginal)>, keep: &std::coll
 #[cfg(test)]
 mod tela_do_disparo_tests {
     use super::*;
+
+    #[test]
+    fn etapas_do_envio_viram_detalhe_legivel() {
+        let mut e = EtapasEnvio::start();
+        e.mark("preparo");
+        e.mark("bolha1");
+        let d = e.detail();
+        assert!(d.starts_with("preparo=") && d.contains(" bolha1=") && d.contains(" total="), "{}", d);
+    }
 
     #[test]
     fn ao_fechar_so_volta_ao_original_quem_nao_e_do_disparo() {
