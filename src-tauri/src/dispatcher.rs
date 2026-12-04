@@ -393,8 +393,142 @@ fn number_side_miss(error: &str) -> bool {
 
 /// Tira o aparelho da rodada por alguns segundos; o contato continua pendente para outro aparelho.
 fn mark_device_unavailable(serial: &str, seconds: u64) {
+    mark_device_unavailable_for(serial, seconds, "espera do aparelho");
+}
+
+/// Como `mark_device_unavailable`, anotando o motivo para a métrica de ociosidade do painel.
+fn mark_device_unavailable_for(serial: &str, seconds: u64, reason: &'static str) {
     if let Ok(mut unavailable) = DEVICE_UNAVAILABLE_UNTIL.lock() {
         unavailable.insert(serial.to_string(), Instant::now() + std::time::Duration::from_secs(seconds));
+    }
+    if let Ok(mut reasons) = DEVICE_UNAVAILABLE_REASON.lock() { reasons.insert(serial.to_string(), reason); }
+}
+
+static DEVICE_UNAVAILABLE_REASON: std::sync::LazyLock<Mutex<HashMap<String, &'static str>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+// ---------- Ocupação dos aparelhos (dono 03/12: meta é todo aparelho saudável enviando) ----------
+
+/// O que cada aparelho está fazendo agora (por serial): "enviando" ou "pausa de proteção".
+static DEVICE_ACTIVITY: std::sync::LazyLock<Mutex<HashMap<String, &'static str>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Segundos do dia por aparelho e situação (enviando, pausa de proteção ou motivo da ociosidade), com
+/// campanha rodando. Zera na virada do dia local.
+#[derive(Default)]
+struct OccupancyLedger {
+    day: String,
+    last_tick: Option<Instant>,
+    seconds: HashMap<String, HashMap<String, u64>>,
+    now: HashMap<String, (String, bool)>,
+}
+
+static OCCUPANCY: std::sync::LazyLock<Mutex<OccupancyLedger>> =
+    std::sync::LazyLock::new(|| Mutex::new(OccupancyLedger::default()));
+
+fn set_device_activity(serial: &str, activity: Option<&'static str>) {
+    if let Ok(mut m) = DEVICE_ACTIVITY.lock() {
+        match activity { Some(a) => { m.insert(serial.to_string(), a); } None => { m.remove(serial); } }
+    }
+}
+
+/// Situação de um aparelho da campanha agora e se ele conta como saudável (pode enviar quando chegar a vez).
+fn device_situation(serial: &str, online: bool, typing_block: Option<&str>, now: Instant) -> (String, bool) {
+    if !online { return ("desconectado".into(), false); }
+    if let Some(reason) = typing_block { return (format!("teclado/agente: {}", reason), false); }
+    if let Some(a) = DEVICE_ACTIVITY.lock().ok().and_then(|m| m.get(serial).copied()) { return (a.to_string(), true); }
+    let waiting = DEVICE_UNAVAILABLE_UNTIL.lock().ok().and_then(|m| m.get(serial).copied()).filter(|t| *t > now);
+    if waiting.is_some() {
+        let reason = DEVICE_UNAVAILABLE_REASON.lock().ok().and_then(|m| m.get(serial).copied()).unwrap_or("espera do aparelho");
+        // Tela bloqueada, chip fora e freio não são "saudável"; as esperas curtas são.
+        let healthy = !matches!(reason, "tela bloqueada" | "chip fora da fila" | "freio de falhas" | "falhas antes de digitar" | "restrição do WhatsApp");
+        return (reason.to_string(), healthy);
+    }
+    ("ocioso sem motivo".into(), true)
+}
+
+/// Soma o tempo desde a última conferência na situação de cada aparelho (chamado pelo laço do disparo).
+fn tick_occupancy(situations: Vec<(String, String, bool)>, today: &str, now: Instant) {
+    let mut ledger = OCCUPANCY.lock().unwrap_or_else(|e| e.into_inner());
+    if ledger.day != today { *ledger = OccupancyLedger { day: today.to_string(), ..Default::default() }; }
+    let elapsed = ledger.last_tick.map(|t| now.duration_since(t).as_secs().min(30)).unwrap_or(0);
+    ledger.last_tick = Some(now);
+    ledger.now.clear();
+    for (name, situation, healthy) in situations {
+        *ledger.seconds.entry(name.clone()).or_default().entry(situation.clone()).or_default() += elapsed;
+        ledger.now.insert(name, (situation, healthy));
+    }
+}
+
+/// Retrato para o painel: quem está enviando agora, quantos saudáveis e minutos do dia por situação.
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchOccupancy {
+    pub sending_now: usize,
+    pub healthy_now: usize,
+    pub devices: Vec<DeviceOccupancy>,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceOccupancy {
+    pub device: String,
+    pub situation: String,
+    pub healthy: bool,
+    pub minutes: Vec<(String, f64)>,
+}
+
+pub fn dispatch_occupancy() -> DispatchOccupancy {
+    let ledger = OCCUPANCY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut devices: Vec<DeviceOccupancy> = ledger.now.iter().map(|(name, (situation, healthy))| {
+        let mut minutes: Vec<(String, f64)> = ledger.seconds.get(name).map(|m| m.iter()
+            .map(|(k, v)| (k.clone(), (*v as f64 / 6.0).round() / 10.0)).collect()).unwrap_or_default();
+        minutes.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        DeviceOccupancy { device: name.clone(), situation: situation.clone(), healthy: *healthy, minutes }
+    }).collect();
+    devices.sort_by(|a, b| a.device.cmp(&b.device));
+    DispatchOccupancy {
+        sending_now: devices.iter().filter(|d| d.situation == "enviando").count(),
+        healthy_now: devices.iter().filter(|d| d.healthy).count(),
+        devices,
+    }
+}
+
+// ---------- Tela antes da vez (dono 03/12: recuperar o aparelho que para) ----------
+
+/// Aparelhos cuja última tentativa parou na tela bloqueada: antes da vez, a tela é conferida (e
+/// acordada) sem gastar contato; avisa uma vez por episódio no painel.
+static SCREEN_SUSPECT: std::sync::LazyLock<Mutex<HashMap<String, bool>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+const SCREEN_RECHECK_SECS: u64 = 30;
+
+fn mark_screen_suspect(serial: &str) {
+    if let Ok(mut m) = SCREEN_SUSPECT.lock() { m.entry(serial.to_string()).or_insert(false); }
+}
+
+/// Confere a tela de quem estava bloqueado. `true` = pode seguir para a vez agora.
+fn screen_gate(db: &Database, device: &crate::db::Device, serial: &str) -> bool {
+    let suspect = SCREEN_SUSPECT.lock().ok().and_then(|m| m.get(serial).copied());
+    let Some(notified) = suspect else { return true; };
+    match AdbManager::prepare_screen_for_dispatch(serial) {
+        Ok(()) => {
+            if let Ok(mut m) = SCREEN_SUSPECT.lock() { m.remove(serial); }
+            note_dry_attempt(device.id, false);
+            if notified {
+                db.queue_add_log(device.company_id, "info", "Disparador", &format!("Aparelho {} desbloqueado: voltou ao disparo.", device.name));
+            }
+            true
+        }
+        Err(reason) => {
+            mark_device_unavailable_for(serial, SCREEN_RECHECK_SECS, "tela bloqueada");
+            if !notified {
+                db.queue_add_log(device.company_id, "warning", "Disparador", &format!(
+                    "Aparelho {} com a tela bloqueada ({}): desbloqueie o celular para ele voltar ao disparo. O número dele vai para outro aparelho.",
+                    device.name, reason));
+                if let Ok(mut m) = SCREEN_SUSPECT.lock() { m.insert(serial.to_string(), true); }
+            }
+            false
+        }
     }
 }
 
@@ -1847,7 +1981,12 @@ enum Settled {
 /// Tira só o aparelho da fila por `seconds` e avisa a tela; a campanha não pausa e o contato
 /// continua pendente, sem contar falha.
 fn bench_device(db: &Database, campaign: &crate::db::Campaign, app_handle: &Option<AppHandle>, serial: &str, seconds: u64, notice: WaitNotice) {
-    mark_device_unavailable(serial, seconds);
+    let reason = if notice.status.contains("freio de falhas") { "freio de falhas" }
+        else if notice.status.contains("fora da fila") { "chip fora da fila" }
+        else if notice.kind == "chip_rest" { "descanso do chip" }
+        else if notice.kind == "chip_limit" { "limite do chip" }
+        else { "aparelho indisponível" };
+    mark_device_unavailable_for(serial, seconds, reason);
     emit_network_warning(db, campaign, app_handle, notice);
 }
 
@@ -2223,7 +2362,8 @@ async fn dispatch_claimed_contact(
     // Regra da empresa: nenhuma mensagem pode citar valores (nem quando a IA falha e volta o original).
     use rand::Rng;
     let low = (campaign.delay_min * 1000).max(1000);
-    let high = (campaign.delay_max * 1000).max(low.saturating_mul(2));
+    // Dono 03/12: a pausa é a faixa da campanha (ex.: 8 a 15 s), sem o antigo "no mínimo 2× o mínimo".
+    let high = (campaign.delay_max * 1000).max(low);
     let base_delay_ms = rand::thread_rng().gen_range(low..=high);
     let mut ritmo_reduzido = false;
     let mut reply_warning = false;
@@ -2340,7 +2480,7 @@ async fn dispatch_claimed_contact(
             let resting = *cooldown.as_ref().unwrap_or(&30);
             if resting > 0 {
                 drop(network_guard);
-                mark_device_unavailable(&serial, resting.min(CHIP_WAIT_RECHECK_SECS));
+                mark_device_unavailable_for(&serial, resting.min(CHIP_WAIT_RECHECK_SECS), "descanso do chip");
                 // Só avisa descanso de verdade; falha ao ler tenta de novo em 30 s, sem aviso.
                 if cooldown.is_ok() { emit_network_warning(&db_arc, &campaign, &app_handle, chip_rest_notice(&target_device.name, resting)); }
                 sleep(Duration::from_secs(1)).await;
@@ -2351,7 +2491,7 @@ async fn dispatch_claimed_contact(
             if let Ok(wait) = db_arc.chip_limit_wait_seconds(chip) {
                 if wait > 0 {
                     drop(network_guard);
-                    mark_device_unavailable(&serial, wait.min(CHIP_WAIT_RECHECK_SECS));
+                    mark_device_unavailable_for(&serial, wait.min(CHIP_WAIT_RECHECK_SECS), "limite do chip");
                     emit_network_warning(&db_arc, &campaign, &app_handle, chip_limit_notice(&target_device.name, wait));
                     sleep(Duration::from_secs(1)).await;
                     return DispatchStep::Blocked;
@@ -2388,6 +2528,8 @@ async fn dispatch_claimed_contact(
         }
         reached_send = true;
         let typing_device = target_device.clone();
+        set_device_activity(&serial, Some("enviando"));
+        let activity_serial = serial.clone();
         let send_res = spawn_blocking(move || {
             // As duas travas vivem até o fim do envio, mesmo se a tarefa de cima for cancelada.
             let _network_guard = network_guard;
@@ -2487,12 +2629,17 @@ async fn dispatch_claimed_contact(
             result
         }).await;
 
+        set_device_activity(&activity_serial, None);
         // Falhas seguidas sem digitar nada tiram só este aparelho da vez por 5 min.
         let typed_nothing = matches!(&send_res, Ok(Err(e)) if !e.starts_with("PARADA:") && !e.starts_with("RITMO:")
             && !e.starts_with("LIMITE_CHIP:") && !e.starts_with("REDE:") && !e.starts_with("FREIO:")
             && attempt_typed_nothing(e, AdbManager::compose_touched(&failed_serial)));
+        // Tela bloqueada: antes da próxima vez a tela é conferida (sem gastar contato) a cada 30 s.
+        if matches!(&send_res, Ok(Err(e)) if e.starts_with(AdbManager::TELA_BLOQUEADA)) {
+            mark_screen_suspect(&failed_serial);
+        }
         if note_dry_attempt(target_device.id, typed_nothing) {
-            mark_device_unavailable(&failed_serial, DRY_FAILS_REST_SECS);
+            mark_device_unavailable_for(&failed_serial, DRY_FAILS_REST_SECS, "falhas antes de digitar");
             db_arc.queue_add_log(campaign.company_id, "warning", "Disparador", &format!(
                 "Campanha \"{}\": aparelho {} falhou {} vezes seguidas antes de digitar; fora da vez por {} min.",
                 campaign.name, target_device.name, DRY_FAILS_LIMIT, DRY_FAILS_REST_SECS / 60));
@@ -2504,27 +2651,30 @@ async fn dispatch_claimed_contact(
             }
             Ok(Err(e)) => {
                 if e.starts_with(AdbManager::DIGITACAO_FAIL_PREFIX) {
-                    mark_device_unavailable(&failed_serial, typing_fail_rest_secs(&e));
+                    mark_device_unavailable_for(&failed_serial, typing_fail_rest_secs(&e), "falha de digitação");
                     eprintln!("[DISPATCHER] {}", e);
                     return DispatchStep::Blocked;
                 }
                 if let Some(seconds) = crate::adb_manager::restriction_secs(&e) {
                     // O chip já descansa no banco até a restrição acabar (ver acima); o contato volta à fila.
-                    mark_device_unavailable(&failed_serial, seconds.min(CHIP_WAIT_RECHECK_SECS));
+                    mark_device_unavailable_for(&failed_serial, seconds.min(CHIP_WAIT_RECHECK_SECS), "restrição do WhatsApp");
                     db_arc.queue_add_log(campaign.company_id, "warning", "Disparador", &format!(
                         "Campanha \"{}\": aparelho {} fora da fila por {} min; o WhatsApp está com restrição temporária (não inicia conversa nova). Volta sozinho quando ela acabar.",
                         campaign.name, target_device.name, (seconds + 59) / 60));
                     return DispatchStep::Blocked;
                 }
-                if e.starts_with("APARELHO:") {
+                if e.starts_with(AdbManager::TELA_BLOQUEADA) {
+                    // A tela é conferida antes da próxima vez (screen_gate), sem gastar contato.
+                    mark_device_unavailable_for(&failed_serial, SCREEN_RECHECK_SECS, "tela bloqueada");
+                } else if e.starts_with("APARELHO:") {
                     extend_device_unavailable(&failed_serial, 60);
                 } else if e.starts_with("RITMO:") {
                     let seconds = ritmo_seconds(&e).unwrap_or(30).max(1);
-                    mark_device_unavailable(&failed_serial, seconds.min(CHIP_WAIT_RECHECK_SECS));
+                    mark_device_unavailable_for(&failed_serial, seconds.min(CHIP_WAIT_RECHECK_SECS), "descanso do chip");
                     emit_network_warning(&db_arc, &campaign, &app_handle, chip_rest_notice(&target_device.name, seconds));
                 } else if e.starts_with("LIMITE_CHIP:") {
                     let seconds = chip_limit_seconds(&e).unwrap_or(60).max(1);
-                    mark_device_unavailable(&failed_serial, seconds.min(CHIP_WAIT_RECHECK_SECS));
+                    mark_device_unavailable_for(&failed_serial, seconds.min(CHIP_WAIT_RECHECK_SECS), "limite do chip");
                     emit_network_warning(&db_arc, &campaign, &app_handle, chip_limit_notice(&target_device.name, seconds));
                 } else if device_side_miss(&e) {
                     // Ordem do dono (27/11): falhou com um número neste aparelho, tenta por outro.
@@ -2652,7 +2802,9 @@ async fn dispatch_claimed_contact(
             }
         });
     }
+    if !send_serial.is_empty() { set_device_activity(&send_serial, Some("pausa de proteção")); }
     sleep(Duration::from_millis(gaussian_delay_ms as u64)).await;
+    if !send_serial.is_empty() { set_device_activity(&send_serial, None); }
 
     match outcome {
         SendOutcome::Sent => {}
@@ -2770,6 +2922,12 @@ async fn run_device_turn(
     device: crate::db::Device,
     campaigns: Vec<crate::db::Campaign>,
 ) -> bool {
+    // Quem parou na tela bloqueada: confere e acorda a tela antes de pegar contato.
+    let serial_gate = device_serial(&device).to_string();
+    let (db_gate, device_gate) = (db_arc.clone(), device.clone());
+    if !spawn_blocking(move || screen_gate(&db_gate, &device_gate, &serial_gate)).await.unwrap_or(true) {
+        return false;
+    }
     let last = DEVICE_LAST_CAMPAIGN.lock().ok().and_then(|m| m.get(&device.id).copied());
     let ids: Vec<i32> = campaigns.iter().map(|c| c.id).collect();
     let order = rotation_order(&ids, last);
@@ -2843,6 +3001,11 @@ impl Dispatcher {
                 }
                 poll_delay = Duration::from_secs(2);
                 active_campaigns.sort_by_key(|c| c.id);
+                // Ritmo do disparo (digitação e espaçamento entre aparelhos) vem da configuração.
+                if let Ok(pace) = db_arc.dispatch_pace() {
+                    AdbManager::set_typing_scale_pct(pace.typing_scale_pct as u32);
+                    crate::network_manager::set_start_spacing(pace.start_spacing_min_sec as u64, pace.start_spacing_max_sec as u64);
+                }
 
                 let company_ids: Vec<i32> = active_campaigns
                     .iter()
@@ -2862,6 +3025,22 @@ impl Dispatcher {
                     Err(_) => continue,
                 };
 
+                // Ocupação do dia por aparelho da campanha (enviando, pausa de proteção ou motivo de ociosidade).
+                {
+                    let now = Instant::now();
+                    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+                    let mut seen = std::collections::HashSet::new();
+                    let situations: Vec<(String, String, bool)> = all_devices.iter()
+                        .filter(|d| active_campaigns.iter().any(|c| c.company_id == d.company_id && c.device_ids.iter()
+                            .any(|id| d.esfera_device_id.as_deref() == Some(id.as_str()) || d.serial == *id)))
+                        .filter(|d| seen.insert(d.id))
+                        .map(|d| {
+                            let block = typing_block_reason(&db_arc, d);
+                            let (situation, healthy) = device_situation(device_serial(d), d.status == "online", block.as_deref(), now);
+                            (format!("Aparelho {}", d.name), situation, healthy)
+                        }).collect();
+                    tick_occupancy(situations, &today, now);
+                }
                 let eligible_devices: Vec<_> = all_devices.into_iter()
                     .filter(|device| typing_block_reason(&db_arc, device).is_none())
                     .collect();
@@ -4741,6 +4920,47 @@ mod parallel_dispatch_tests {
             last_seen_utc: None,
             via_tunnel: false,
         }
+    }
+
+    /// Dono 03/12: seis aparelhos saudáveis, uma campanha com fila. Todos entram na rodada, cada um com o
+    /// seu contato, ninguém espera o outro para começar e o painel mostra 6 de 6 enviando.
+    #[test]
+    fn seis_aparelhos_falsos_ficam_todos_ocupados() {
+        let serials: Vec<String> = (1..=6).map(|i| format!("sim-{}", i)).collect();
+        let ids: Vec<&str> = serials.iter().map(|s| s.as_str()).collect();
+        let campanha = fake_campaign(7700, 1, &ids);
+        let devices: Vec<Device> = serials.iter().enumerate().map(|(i, s)| fake_device(7700 + i as i32, 1, s, None, "online")).collect();
+        // 1) Cada aparelho tem a sua vez: o plano traz os 6.
+        let plan = device_work_plan(std::slice::from_ref(&campanha), &devices);
+        assert_eq!(plan.len(), 6);
+        // 2) Cada um reivindica um contato diferente da mesma fila, sem trava de um sobre o outro.
+        let fila: Vec<Contact> = (1..=20).map(|i| fake_contact(7700 + i, campanha.id, &format!("1199990{:04}", i))).collect();
+        let registry = Arc::new(Mutex::new(ClaimRegistry::default()));
+        let claims: Vec<_> = devices.iter().map(|_| ClaimRegistry::claim_first_free(&registry, 1, &fila).expect("contato livre")).collect();
+        let distintos: std::collections::HashSet<i32> = claims.iter().map(|(c, _)| c.id).collect();
+        assert_eq!(distintos.len(), 6);
+        // 3) Sem espaçamento entre aparelhos (configuração padrão 0 a 0 s): os 6 começam na hora.
+        crate::network_manager::set_start_spacing(0, 0);
+        let esperas: Vec<Duration> = devices.iter().map(|_| crate::network_manager::reserve_send_start()).collect();
+        assert!(esperas.iter().all(|w| w.is_zero()), "{:?}", esperas);
+        // 4) Painel: os 6 enviando ao mesmo tempo, 6 saudáveis.
+        for s in &serials { set_device_activity(s, Some("enviando")); }
+        let now = Instant::now();
+        let situacoes: Vec<(String, String, bool)> = serials.iter().map(|s| {
+            let (sit, ok) = device_situation(s, true, None, now);
+            (format!("Sim {}", s), sit, ok)
+        }).collect();
+        tick_occupancy(situacoes, "2099-01-01", now);
+        let foto = dispatch_occupancy();
+        let sims: Vec<&DeviceOccupancy> = foto.devices.iter().filter(|d| d.device.starts_with("Sim ")).collect();
+        assert_eq!(sims.len(), 6);
+        assert!(sims.iter().all(|d| d.situation == "enviando" && d.healthy));
+        for s in &serials { set_device_activity(s, None); }
+        // Aparelho com tela bloqueada sai dos saudáveis, com o motivo.
+        mark_device_unavailable_for("sim-6", 30, "tela bloqueada");
+        let (sit, ok) = device_situation("sim-6", true, None, Instant::now());
+        assert_eq!((sit.as_str(), ok), ("tela bloqueada", false));
+        mark_device_unavailable("sim-6", 0);
     }
 
     fn fake_contact(id: i32, campaign_id: i32, phone: &str) -> Contact {

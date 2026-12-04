@@ -38,6 +38,15 @@ static LAST_SEND_TARGET: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (&
 static COMPOSE_TOUCHED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
+/// Ritmo da digitação em % do modelo (ESF_DispatchPace); 100 até o disparo ler a configuração.
+static TYPING_SCALE_PCT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+
+/// Intervalo de uma tecla na escala `pct`, nunca abaixo de 30 ms (o agente e o teclado precisam respirar).
+pub(crate) fn scale_keystroke(delay_ms: u32, pct: u32) -> u32 {
+    if delay_ms == 0 { return 0; }
+    ((delay_ms as u64 * pct as u64 + 50) / 100).max(30) as u32
+}
+
 /// Sequência das digitações pedidas ao agente (compõe o id de cada pedido).
 static TYPING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -1562,16 +1571,23 @@ impl AdbManager {
         d.max(0) as u32
     }
 
-    /// Cronograma tecla a tecla: um intervalo em ms por code point de `text`, na ordem.
+    /// Cronograma tecla a tecla: um intervalo em ms por code point de `text`, na ordem, já na escala do
+    /// ritmo configurado (ESF_DispatchPace.TypingScalePct): a variação natural entre teclas continua.
     pub fn keystroke_schedule(text: &str) -> Vec<u32> {
+        let pct = TYPING_SCALE_PCT.load(std::sync::atomic::Ordering::Relaxed);
         let mut prev: Option<char> = None;
         text.chars()
             .map(|c| {
-                let d = Self::keystroke_delay_ms(prev, c);
+                let d = scale_keystroke(Self::keystroke_delay_ms(prev, c), pct);
                 prev = Some(c);
                 d
             })
             .collect()
+    }
+
+    /// Ritmo da digitação em % do modelo humano (100 = original). Lido da configuração pelo disparo.
+    pub fn set_typing_scale_pct(pct: u32) {
+        TYPING_SCALE_PCT.store(pct.clamp(50, 150), std::sync::atomic::Ordering::Relaxed);
     }
 
     const TYPE_TEXT_ACTION: &'static str = "com.esfera.agent.TYPE_TEXT";
@@ -6686,6 +6702,31 @@ impl AdbManager {
         })
     }
 
+    /// Tira a tela de bloqueio só de aparelho SEM senha; com senha, nada (quem desbloqueia é a pessoa).
+    fn dismiss_keyguard_if_no_password(serial: &str) {
+        let trust = Self::execute_shell(serial, "dumpsys trust | grep -m1 -o 'deviceLocked=[01]'", 4).unwrap_or_default();
+        if !device_locked_with_password(&trust) && Self::keyguard_locked(serial) {
+            let _ = Self::execute_shell(serial, "wm dismiss-keyguard", 4);
+        }
+    }
+
+    /// Antes da vez de um aparelho que parou na tela bloqueada: acorda a tela e, sem senha, tira o
+    /// bloqueio. Com senha, devolve o motivo e o aparelho espera alguém desbloquear.
+    pub fn prepare_screen_for_dispatch(serial: &str) -> Result<(), String> {
+        let power = Self::execute_shell(serial, "dumpsys power | grep -m1 -oE 'mWakefulness=[A-Za-z]+'", 5)
+            .map_err(|e| format!("aparelho sem resposta: {}", e.trim()))?;
+        if power.contains("Asleep") || power.contains("Dozing") {
+            for c in screen_wake_commands() { let _ = Self::execute_shell(serial, &c.join(" "), 4); }
+            std::thread::sleep(Duration::from_millis(600));
+        }
+        if !Self::keyguard_locked(serial) { return Ok(()); }
+        Self::dismiss_keyguard_if_no_password(serial);
+        std::thread::sleep(Duration::from_millis(600));
+        if !Self::keyguard_locked(serial) { return Ok(()); }
+        let trust = Self::execute_shell(serial, "dumpsys trust | grep -m1 -o 'deviceLocked=[01]'", 4).unwrap_or_default();
+        Err(if device_locked_with_password(&trust) { "bloqueado com senha".into() } else { "tela de bloqueio".into() })
+    }
+
     pub(crate) const CONVERSA_ERRADA: &'static str = "CONVERSA_ERRADA:";
     /// Prefixo de "aparelho indisponível" que o dispatcher e a Régua já tratam sem culpar o contato.
     pub(crate) const TELA_BLOQUEADA: &'static str = "APARELHO: TELA_BLOQUEADA:";
@@ -7872,8 +7913,14 @@ pub fn keep_awake_restore_plan(original_timeout_ms: u64, original_stay_on: u32) 
 }
 
 /// Só acorda: nunca toca na tela (`input tap`) nem volta (`KEYCODE_BACK`).
+/// Dono 03/12: `wm dismiss-keyguard` só em aparelho sem senha (ver `dismiss_keyguard_if_no_password`).
 pub fn screen_wake_commands() -> Vec<Vec<String>> {
-    vec![shell_argv("input keyevent KEYCODE_WAKEUP"), shell_argv("wm dismiss-keyguard")]
+    vec![shell_argv("input keyevent KEYCODE_WAKEUP")]
+}
+
+/// `dumpsys trust` diz `deviceLocked=1` quando o aparelho tem senha/PIN/padrão e está travado.
+pub(crate) fn device_locked_with_password(trust: &str) -> bool {
+    trust.contains("deviceLocked=1")
 }
 
 /// Tempos das etapas de um envio, em ms desde a etapa anterior: "preparo=812 lista=1450 ...".
@@ -7963,6 +8010,7 @@ impl AdbManager {
             for c in screen_wake_commands() {
                 let _ = Self::execute_shell(address, &c.join(" "), 4);
             }
+            Self::dismiss_keyguard_if_no_password(address);
             // Relê para o card mostrar o estado real depois de acordar.
             tela = Self::execute_shell(address, POWER_QUERY, 5).unwrap_or_default();
         }
@@ -10684,6 +10732,10 @@ mod screen_keep_awake_tests {
         let w = screen_wake_commands().iter().map(|a| a.join(" ")).collect::<Vec<_>>();
         assert!(w.contains(&"input keyevent KEYCODE_WAKEUP".to_string()));
         assert!(w.iter().all(|c| !c.contains("tap") && !c.contains("KEYCODE_BACK")));
+        // Dono 03/12: acordar nunca tira a tela de bloqueio por conta própria.
+        assert!(w.iter().all(|c| !c.contains("dismiss-keyguard")));
+        assert!(device_locked_with_password("deviceLocked=1"));
+        assert!(!device_locked_with_password("deviceLocked=0"));
     }
 }
 

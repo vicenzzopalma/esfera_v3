@@ -200,6 +200,7 @@ pub fn run() {
             set_network_limits,
             get_network_status,
             get_campaign_send_rate,
+            get_dispatch_occupancy,
             // Detector do WhatsApp do disparo (aba Aparelhos)
             get_detected_replies,
             get_wa_identities,

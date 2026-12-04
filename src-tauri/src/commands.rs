@@ -4443,7 +4443,8 @@ pub fn reset_campaign_contacts(state: State<'_, AppState>, token: String, campai
 }
 
 /// Intervalo mínimo entre envios: abaixo disso o chip bate o limite por hora em minutos.
-const MIN_CAMPAIGN_DELAY_SECS: i32 = 15;
+// Dono 03/12: pausa de proteção entre envios do mesmo chip a partir de 8 s (8 a 15 s).
+const MIN_CAMPAIGN_DELAY_SECS: i32 = 8;
 
 /// Texto neutro do descadastro, o mesmo que a tela insere.
 const OPT_OUT_TEXT: &str = "Para deixar de receber mensagens por este canal, responda SAIR.";
@@ -6848,6 +6849,13 @@ pub fn set_network_limits(state: State<'_, AppState>, token: String, hourly: i64
         return Err("Apenas master ou gestor pode alterar os limites da rede.".into());
     }
     state.db.set_network_limits(hourly, daily)
+}
+
+/// Ocupação dos aparelhos do disparo agora e minutos do dia por situação (painel "enviando x saudáveis").
+#[tauri::command]
+pub fn get_dispatch_occupancy(state: State<'_, AppState>, token: String) -> Result<crate::dispatcher::DispatchOccupancy, String> {
+    validate_session(&state.sessions, &token)?;
+    Ok(crate::dispatcher::dispatch_occupancy())
 }
 
 /// Ritmo real da campanha na última hora: soma dos aparelhos ativos (base do "Término estimado").

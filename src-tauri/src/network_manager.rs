@@ -55,6 +55,14 @@ pub fn network_cap_guard() -> std::sync::MutexGuard<'static, ()> {
 pub const SEND_START_SPACING_SECS: (u64, u64) = (5, 15);
 
 static LAST_SEND_START: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
+static START_SPACING_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static START_SPACING_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Espaçamento entre inícios de aparelhos lido da configuração (0 a 0 = cada aparelho começa na hora).
+pub fn set_start_spacing(min_sec: u64, max_sec: u64) {
+    START_SPACING_MIN.store(min_sec, std::sync::atomic::Ordering::Relaxed);
+    START_SPACING_MAX.store(max_sec.max(min_sec), std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Quando pode começar um envio pedido em `now`, dado o último início marcado.
 pub(crate) fn next_start_slot(last: Option<Instant>, now: Instant, gap: std::time::Duration) -> Instant {
@@ -67,7 +75,10 @@ pub(crate) fn next_start_slot(last: Option<Instant>, now: Instant, gap: std::tim
 /// Marca a vez deste envio na rede e devolve quanto esperar até ela. Não segura trava nenhuma.
 pub fn reserve_send_start() -> std::time::Duration {
     use rand::Rng;
-    let gap = std::time::Duration::from_secs(rand::thread_rng().gen_range(SEND_START_SPACING_SECS.0..=SEND_START_SPACING_SECS.1));
+    // Dono 03/12: sem fila entre aparelhos. A faixa vem de ESF_DispatchPace (padrão 0 a 0 s).
+    let (min, max) = (START_SPACING_MIN.load(std::sync::atomic::Ordering::Relaxed), START_SPACING_MAX.load(std::sync::atomic::Ordering::Relaxed));
+    if max == 0 { return std::time::Duration::ZERO; }
+    let gap = std::time::Duration::from_secs(rand::thread_rng().gen_range(min..=max.max(min)));
     let mut last = LAST_SEND_START.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     let slot = next_start_slot(*last, now, gap);

@@ -2180,9 +2180,9 @@ export function formatWhen(d: Date, now = new Date()) {
 const CHIP_HOURLY = 30;
 const CHIP_DAILY = 180;
 // Medido em 02/12/2026 (ESF_ChipAttempt + ESF_TypingEvent): cada contato de 3 partes ocupa o aparelho ~150 s
-// (busca, conferência do número, digitação tecla a tecla), mais o descanso de 3 a 8 min a cada 10 tentativas (~33 s).
+// (busca, conferência do número, digitação tecla a tecla), mais o descanso de 1,5 a 4 min a cada 10 tentativas (~17 s; dono 03/12).
 const SEND_WORK_SEC = 150;
-const CHIP_BREAK_SEC = 33;
+const CHIP_BREAK_SEC = 17;
 
 export interface PaceEstimate {
   perHour: number;
@@ -2191,6 +2191,13 @@ export interface PaceEstimate {
   finish: Date | null;
   /** Aparelhos somados no ritmo real (quando há medição). */
   activeDevices?: number;
+}
+
+/** Ocupação dos aparelhos do disparo agora e minutos do dia por situação. */
+export interface DispatchOccupancy {
+  sendingNow: number;
+  healthyNow: number;
+  devices: { device: string; situation: string; healthy: boolean; minutes: [string, number][] }[];
 }
 
 /** Ritmo real medido pelo motor: envios da última hora de cada aparelho ativo, somados. */
@@ -2238,7 +2245,7 @@ export function estimatePace(o: {
 }): PaceEstimate | null {
   if (!(o.delayMin > 0) || !(o.delayMax > 0)) return null;
   const low = Math.max(1, o.delayMin);
-  const high = Math.max(o.delayMax, low * 2);
+  const high = Math.max(o.delayMax, low);
   const measured = o.observed && o.observed.activeDevices > 0 && o.observed.perHour > 0 ? o.observed : null;
   // Chips: conta os aparelhos que estão enviando de fato; sem medição, os selecionados online.
   const deviceCount = Math.max(1, measured ? measured.activeDevices : o.devices);
@@ -2268,8 +2275,8 @@ export function paceLimitText(p: PaceEstimate, limits: NetworkLimits | null, par
 
 const perHourText = (n: number) => (n >= 10 ? formatNumber(Math.round(n)) : n.toLocaleString("pt-BR", { maximumFractionDigits: 1 }));
 
-// Abaixo de 15 s o chip bate o limite por hora em minutos e a campanha pausa.
-export const MIN_DELAY = 15;
+// Dono 03/12: pausa de proteção do chip a partir de 8 s (8 a 15 s); abaixo disso o chip bate o limite por hora.
+export const MIN_DELAY = 8;
 
 export function delayError(min: number, max: number): string | undefined {
   if (!min || min < MIN_DELAY) return `O intervalo mínimo é de ${MIN_DELAY} segundos: abaixo disso o chip bate o limite por hora em minutos e a campanha pausa.`;
@@ -2280,7 +2287,7 @@ export function delayError(min: number, max: number): string | undefined {
 const PRESETS = [
   { label: "Cauteloso", min: 60, max: 180, title: "Menor risco de bloqueio" },
   { label: "Equilibrado", min: 30, max: 90, title: "Recomendado" },
-  { label: "Rápido", min: 15, max: 45, title: "Maior risco de bloqueio: use com chips aquecidos" },
+  { label: "Rápido", min: 8, max: 15, title: "Ritmo do dono (03/12): use com chips aquecidos" },
 ];
 
 function DelayFields({
@@ -5256,6 +5263,7 @@ function CampaignDetail({
   const [confirmations, setConfirmations] = useState<{ pending: number; sent: number; uncertain: number } | null>(null);
   const [network, setNetwork] = useState<(NetworkStatusInfo & { fetchedAt: number }) | null>(null);
   const [sendRate, setSendRate] = useState<CampaignSendRate | null>(null);
+  const [occupancy, setOccupancy] = useState<DispatchOccupancy | null>(null);
   const [devices, setDevices] = useState<Device[]>([]);
   const [devicesLoading, setDevicesLoading] = useState(true);
   const [devicesError, setDevicesError] = useState("");
@@ -5289,6 +5297,29 @@ function CampaignDetail({
     return () => {
       alive = false;
       if (timer) clearInterval(timer);
+    };
+  }, [campaign.id, isRunning]);
+
+  // Ocupação dos aparelhos (meta do dono: todo aparelho saudável enviando): a cada 10 s rodando.
+  useEffect(() => {
+    if (!isRunning) {
+      setOccupancy(null);
+      return;
+    }
+    let alive = true;
+    const refresh = () =>
+      api<DispatchOccupancy>("get_dispatch_occupancy")
+        .then((v) => {
+          if (alive) setOccupancy(v ?? null);
+        })
+        .catch(() => {
+          if (alive) setOccupancy(null);
+        });
+    refresh();
+    const timer = setInterval(refresh, 10_000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
     };
   }, [campaign.id, isRunning]);
 
@@ -5889,6 +5920,27 @@ function CampaignDetail({
                   }
                 />
               </div>
+              {isRunning && occupancy && occupancy.devices.length > 0 && (
+                <div className="mt-4 rounded-lg border border-border p-3 text-[0.8rem]">
+                  <p className="font-medium">
+                    Aparelhos enviando agora: <span className="tabular-nums">{occupancy.sendingNow}</span> de{" "}
+                    <span className="tabular-nums">{occupancy.healthyNow}</span> saudáveis
+                    {occupancy.healthyNow > 0 ? ` (${Math.round((occupancy.sendingNow * 100) / occupancy.healthyNow)}%)` : ""}
+                  </p>
+                  <ul className="mt-2 space-y-1 text-secondary">
+                    {occupancy.devices.map((d) => (
+                      <li key={d.device}>
+                        <span className={d.healthy ? "" : "text-amber-700 dark:text-amber-300"}>
+                          {d.device}: {d.situation}
+                        </span>
+                        {d.minutes.length > 0 && (
+                          <span className="text-tertiary"> · hoje: {d.minutes.map(([k, m]) => `${k} ${m.toLocaleString("pt-BR")} min`).join(", ")}</span>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               {pending > 0 && pace && (
                 <p className="mt-3 text-[0.75rem] text-tertiary">
                   Estimativa só no horário de envio, {paceLimitText(pace, limits, parts)}. O teto da rede é dividido entre as campanhas em andamento.

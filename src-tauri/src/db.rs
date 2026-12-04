@@ -59,6 +59,36 @@ pub struct NetworkChipStatus { pub chip_id: i32, pub device_id: i32, pub device_
 #[serde(rename_all = "camelCase")]
 pub struct NetworkStatus { pub hourly: i64, pub daily: i64, pub sent_last_hour: i64, pub sent_today: i64, pub attempts_last_hour: i64, pub attempts_today: i64, pub wait_seconds: u64, pub chips: Vec<NetworkChipStatus> }
 
+/// Ritmo do disparo guardado em ESF_DispatchPace. `typing_scale_pct` multiplica cada intervalo entre teclas
+/// do modelo humano (100 = original, 73 ≈ 259 → 190 ms por letra), mantendo a variação entre teclas.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchPace {
+    pub typing_scale_pct: i64,
+    pub break_every: i64,
+    pub break_min_sec: i64,
+    pub break_max_sec: i64,
+    pub start_spacing_min_sec: i64,
+    pub start_spacing_max_sec: i64,
+}
+
+impl DispatchPace {
+    /// Trava valores absurdos: digitação entre 50% e 150% do modelo, descanso a cada 1 a 100 envios,
+    /// faixas sempre com mínimo <= máximo.
+    pub fn sane(self) -> Self {
+        let break_min = self.break_min_sec.clamp(0, 3600);
+        let spacing_min = self.start_spacing_min_sec.clamp(0, 120);
+        DispatchPace {
+            typing_scale_pct: self.typing_scale_pct.clamp(50, 150),
+            break_every: self.break_every.clamp(1, 100),
+            break_min_sec: break_min,
+            break_max_sec: self.break_max_sec.clamp(break_min, 3600),
+            start_spacing_min_sec: spacing_min,
+            start_spacing_max_sec: self.start_spacing_max_sec.clamp(spacing_min, 120),
+        }
+    }
+}
+
 /// Ritmo real de uma campanha: envios confirmados de cada aparelho na última hora, por hora de
 /// trabalho dele; `per_hour` soma só os aparelhos ativos (tentativa nos últimos 15 min).
 #[derive(Debug, Serialize, PartialEq)]
@@ -1223,6 +1253,18 @@ impl Database {
         self.conn().execute_batch("CREATE TABLE IF NOT EXISTS ESF_NetworkLimits (
             Id INTEGER PRIMARY KEY CHECK(Id=1), Hourly INTEGER NOT NULL, Daily INTEGER NOT NULL
         ); INSERT OR IGNORE INTO ESF_NetworkLimits(Id,Hourly,Daily) VALUES(1,40,200);")?;
+        // Ritmo do disparo em configuração (dono 03/12): digitação, descanso a cada N envios do chip e
+        // espaçamento entre inícios de aparelhos. Valores iniciais = decisão do dono de 03/12.
+        self.conn().execute_batch("CREATE TABLE IF NOT EXISTS ESF_DispatchPace (
+            Id INTEGER PRIMARY KEY CHECK (Id = 1),
+            TypingScalePct INTEGER NOT NULL DEFAULT 73,
+            BreakEvery INTEGER NOT NULL DEFAULT 10,
+            BreakMinSec INTEGER NOT NULL DEFAULT 90,
+            BreakMaxSec INTEGER NOT NULL DEFAULT 240,
+            StartSpacingMinSec INTEGER NOT NULL DEFAULT 0,
+            StartSpacingMaxSec INTEGER NOT NULL DEFAULT 0,
+            UpdatedAt TEXT NOT NULL DEFAULT (datetime('now'))
+        ); INSERT OR IGNORE INTO ESF_DispatchPace(Id) VALUES(1);")?;
         self.conn().execute_batch("CREATE TABLE IF NOT EXISTS ESF_ReplyInbound (
             EventId TEXT PRIMARY KEY, DeviceId INTEGER NOT NULL, PhoneDigits TEXT NOT NULL, ReceivedAt TEXT NOT NULL
         ); CREATE INDEX IF NOT EXISTS idx_reply_device_phone ON ESF_ReplyInbound(DeviceId,PhoneDigits,ReceivedAt);
@@ -3302,6 +3344,16 @@ impl Database {
     }
 
     /// A rede é conservadoramente compartilhada por todos os aparelhos desta instalação.
+    /// Ritmo do disparo (ESF_DispatchPace), com os limites de segurança aplicados.
+    pub fn dispatch_pace(&self) -> Result<DispatchPace, String> {
+        self.conn().query_row(
+            "SELECT TypingScalePct, BreakEvery, BreakMinSec, BreakMaxSec, StartSpacingMinSec, StartSpacingMaxSec FROM ESF_DispatchPace WHERE Id=1",
+            [], |r| Ok(DispatchPace {
+                typing_scale_pct: r.get::<_, i64>(0)?, break_every: r.get(1)?, break_min_sec: r.get(2)?,
+                break_max_sec: r.get(3)?, start_spacing_min_sec: r.get(4)?, start_spacing_max_sec: r.get(5)?,
+            }.sane())).map_err(|e| e.to_string())
+    }
+
     pub fn network_limits(&self) -> Result<(i64, i64), String> {
         self.conn().query_row("SELECT Hourly, Daily FROM ESF_NetworkLimits WHERE Id=1", [], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())
     }
@@ -3507,6 +3559,8 @@ impl Database {
         }
         // Descanso do freio já vencido: encerra e zera o freio aqui também (envio manual, campanha concluída).
         let _ = self.chip_brake_rest_at(chip.id, now);
+        // Lido antes de pegar a conexão (a conexão do banco é uma só, presa durante a transação).
+        let pace = self.dispatch_pace().unwrap_or(DispatchPace { typing_scale_pct: 100, break_every: 10, break_min_sec: 90, break_max_sec: 240, start_spacing_min_sec: 0, start_spacing_max_sec: 0 });
         let conn = self.conn();
         // Conferir os limites e gravar a tentativa numa transação só: com aparelhos em paralelo, nada
         // entra no meio, e uma falha no descanso não deixa tentativa "iniciado" contando no teto.
@@ -3528,11 +3582,11 @@ impl Database {
             }
             conn.execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Purpose,SourceNumber,SourceDeviceId,TargetNumber) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![chip.id,company_id,campaign_id,Self::opt_out_key(phone),purpose,normalize_brazil_phone(&chip.phone_number).unwrap_or_default(),chip.device_id,normalize_brazil_phone(phone).unwrap_or_default()]).map_err(|e| e.to_string())?;
             let id = conn.last_insert_rowid();
-            let n = chip_config(chip.id, "BREAK_EVERY", 10);
+            let n = chip_config(chip.id, "BREAK_EVERY", pace.break_every);
             let total: i64 = conn.query_row("SELECT count(*) FROM ESF_ChipAttempt WHERE ChipId=?1 AND Outcome<>'descartado'", params![chip.id], |r| r.get(0)).map_err(|e| e.to_string())?;
             if total % n == 0 {
                 use rand::Rng;
-                let seconds = rand::thread_rng().gen_range(180..=480);
+                let seconds = rand::thread_rng().gen_range(pace.break_min_sec..=pace.break_max_sec);
                 conn.execute("INSERT INTO ESF_ChipCooldown(ChipId,NextAt) VALUES (?1,datetime('now',?2)) ON CONFLICT(ChipId) DO UPDATE SET NextAt=excluded.NextAt",
                     params![chip.id, format!("+{} seconds", seconds)]).map_err(|e| e.to_string())?;
             }
