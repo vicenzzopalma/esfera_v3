@@ -1862,6 +1862,8 @@ impl Database {
         let _ = self.conn().execute("ALTER TABLE ESF_KonfiansaHistory ADD COLUMN TextoExterno TEXT NOT NULL DEFAULT '';", []);
         let _ = self.conn().execute("ALTER TABLE ESF_KonfiansaHistory ADD COLUMN TipoExterno INTEGER NOT NULL DEFAULT 0;", []);
         let _ = self.conn().execute("ALTER TABLE ESF_Contact ADD COLUMN ExtraFieldsJson TEXT DEFAULT '{}';", []);
+        // Item 223 (09/12): partes da sequência que chegaram num envio cortado ("incomplete").
+        let _ = self.conn().execute("ALTER TABLE ESF_Contact ADD COLUMN PartesEnviadas INTEGER DEFAULT NULL;", []);
         // Limpeza APENAS de dispositivos mockados de testes 'adb-dev-%' (NUNCA deletar conexões reais Wi-Fi/IP)
         let _ = self.conn().execute("DELETE FROM ESF_Device WHERE AdbDeviceId LIKE 'adb-dev-%';", []);
         let _ = self.conn().execute("DELETE FROM ESF_AuditLog WHERE Message LIKE '%adb-dev-%';", []);
@@ -2869,7 +2871,7 @@ impl Database {
                 contact.Phone,CAST(strftime('%s',contact.SentAt) AS INTEGER)
             FROM ESF_Contact contact JOIN ESF_Campaign c ON c.CampaignId=contact.CampaignId
             JOIN ESF_Company empresa ON empresa.CompanyId=c.CompanyId AND empresa.IsActive=1
-            WHERE contact.SentAt IS NOT NULL AND contact.Status IN ('sent','replied','partial')
+            WHERE contact.SentAt IS NOT NULL AND contact.Status IN ('sent','replied','partial','incomplete')
               AND contact.ExcluidoEm IS NULL AND c.ExcluidoEm IS NULL
               AND c.ReturnNumber<>'' AND c.CompanyId>0").map_err(|e| e.to_string())?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_,i32>(0)?,r.get::<_,i32>(1)?,
@@ -4361,6 +4363,16 @@ impl Database {
         self.exec_retry(
             "UPDATE ESF_Contact SET Status=?1, SentAt=datetime('now') WHERE ContactId=?2;",
             params![status, contact_id],
+        ).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Sequência cortada depois de `parts` partes entregues: "incomplete" (nunca "enviado"; o restante
+    /// sai depois pelo mesmo chip, pela onda de reenvio). O contador SentContacts não muda.
+    pub fn mark_contact_incomplete(&self, contact_id: i32, parts: u32) -> Result<(), String> {
+        self.exec_retry(
+            "UPDATE ESF_Contact SET Status='incomplete', PartesEnviadas=?1, SentAt=datetime('now') WHERE ContactId=?2;",
+            params![parts as i64, contact_id],
         ).map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -7476,7 +7488,7 @@ impl Database {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT CampaignId, ContactName, Phone, CAST(strftime('%s', SentAt) AS INTEGER) FROM ESF_Contact
-             WHERE ExcluidoEm IS NULL AND SentAt IS NOT NULL AND Status IN ('sent','replied','partial') ORDER BY SentAt").map_err(|e| e.to_string())?;
+             WHERE ExcluidoEm IS NULL AND SentAt IS NOT NULL AND Status IN ('sent','replied','partial','incomplete') ORDER BY SentAt").map_err(|e| e.to_string())?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, i32>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)))
             .map_err(|e| e.to_string())?;
         let mut map: std::collections::HashMap<String, DispatchedContact> = std::collections::HashMap::new();
@@ -7607,7 +7619,7 @@ impl Database {
     /// Telefones já enviados da campanha (amostra para descobrir o credor no Konfiansa).
     pub fn campaign_sent_phones(&self, campaign_id: i32, limit: i64) -> Vec<String> {
         let conn = self.conn();
-        let Ok(mut stmt) = conn.prepare("SELECT Phone FROM ESF_Contact WHERE CampaignId=?1 AND ExcluidoEm IS NULL AND Status IN ('sent','replied','partial') ORDER BY SentAt DESC LIMIT ?2") else { return vec![]; };
+        let Ok(mut stmt) = conn.prepare("SELECT Phone FROM ESF_Contact WHERE CampaignId=?1 AND ExcluidoEm IS NULL AND Status IN ('sent','replied','partial','incomplete') ORDER BY SentAt DESC LIMIT ?2") else { return vec![]; };
         stmt.query_map(params![campaign_id, limit], |r| r.get::<_, String>(0)).map(|rows| rows.filter_map(|r| r.ok()).collect()).unwrap_or_default()
     }
 
@@ -7786,8 +7798,13 @@ impl Database {
             if by_doc && pkey.len() >= 10 && !keys.contains(&pkey) { keys.push(pkey); }
             let campanha = if campaign.is_empty() { "campanha".to_string() } else { format!("campanha \"{}\"", campaign) };
             let (titulo, detalhe) = match status.as_str() {
-                "sent" | "replied" | "partial" if sent => ("Mensagem do disparo enviada".to_string(),
+                "sent" | "replied" if sent => ("Mensagem do disparo enviada".to_string(),
                     format!("Para {} ({}). {}", phone, campanha, central_resumo(&message, 200)).trim().to_string()),
+                // Item 223 (09/12): sequência cortada nunca aparece como enviada.
+                "incomplete" if sent => ("Disparo incompleto: falta parte da mensagem (reenviar o restante)".to_string(),
+                    format!("Para {} ({}).", phone, campanha)),
+                "partial" if sent => ("Disparo com envio incerto (conferir a conversa)".to_string(),
+                    format!("Para {} ({}).", phone, campanha)),
                 "failed" => ("Envio do disparo falhou".to_string(), format!("Para {} ({}).", phone, campanha)),
                 "opt_out" => ("Disparo não enviado: já tinha pedido SAIR".to_string(), format!("Para {} ({}).", phone, campanha)),
                 _ => continue,
@@ -8226,7 +8243,7 @@ mod veritas_campaign_tests {
         let (db, chip, id) = sending_fixture("eligibility");
         sent_contact(&db, id, "11988880001");
         sent_attempt(&db, &chip, id, "11988880001", "5511999990001");
-        for status in ["sent", "replied", "partial"] {
+        for status in ["sent", "replied", "partial", "incomplete"] {
             db.conn().execute("UPDATE ESF_Contact SET Status=?2 WHERE CampaignId=?1", params![id,status]).unwrap();
             assert_eq!(db.veritas_dispatch_snapshot().unwrap().vinculos.len(), 1);
         }

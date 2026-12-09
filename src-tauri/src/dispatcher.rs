@@ -1889,6 +1889,29 @@ fn pause_for_message(db: &Database, campaign: &crate::db::Campaign, app_handle: 
     false
 }
 
+/// Sequência cortada (item 223, 09/12). "PARCIAL: i/n partes enviadas; ..." com i >= 1 e sem dúvida
+/// sobre a parte seguinte = as i primeiras partes saíram e as outras não: devolve Some(i).
+/// Qualquer INCERTO (a parte seguinte pode ter saído) ou formato estranho = None (revisão).
+pub(crate) fn delivered_parts(error: &str) -> Option<u32> {
+    let rest = error.strip_prefix("PARCIAL:")?.trim_start();
+    if error.contains("INCERTO:") { return None; }
+    let (count, tail) = rest.split_once('/')?;
+    let sent: u32 = count.trim().parse().ok()?;
+    let total: u32 = tail.split_whitespace().next()?.parse().ok()?;
+    (sent >= 1 && sent < total).then_some(sent)
+}
+
+/// Grava o corte da sequência: "incomplete" com as partes entregues, ou "partial" quando há dúvida.
+/// Nenhum dos dois conta como enviado.
+async fn mark_cut_send(db: &Arc<Database>, contact_id: i32, error: &str) {
+    let db = db.clone();
+    let parts = delivered_parts(error);
+    let _ = spawn_blocking(move || match parts {
+        Some(n) => db.mark_contact_incomplete(contact_id, n),
+        None => db.update_contact_status(contact_id, "partial"),
+    }).await;
+}
+
 /// Envio feito sem registro no banco: o contato vai para revisão (nunca reenvia) e a campanha pausa,
 /// porque alguém precisa olhar o banco.
 fn pause_unrecorded_send(db: &Database, campaign: &crate::db::Campaign, app_handle: &Option<AppHandle>, contact_id: i32, device: Option<&str>) {
@@ -2737,12 +2760,12 @@ async fn dispatch_claimed_contact(
             Settled::Open => {}
         }
     }
-    // Envio parcial/incerto: grava "partial" AGORA (antes da pausa), para nunca reenviar.
+    // Envio parcial/incerto: grava AGORA (antes da pausa), para nunca reenviar sozinho.
+    // Sequência cortada com partes entregues = "incomplete" (reenvio do restante pelo mesmo chip);
+    // dúvida se a parte saiu = "partial" (revisão do operador).
     if let SendOutcome::SendFailed(ref e) = outcome {
         if e.starts_with("PARCIAL:") || e.starts_with("INCERTO:") {
-            let db_partial = db_arc.clone();
-            let contact_id = next_contact.id;
-            let _ = spawn_blocking(move || db_partial.update_contact_status(contact_id, "partial")).await;
+            mark_cut_send(&db_arc, next_contact.id, e).await;
         }
     }
     let send_ms = send_started.elapsed().as_millis();
@@ -2809,10 +2832,8 @@ async fn dispatch_claimed_contact(
     match outcome {
         SendOutcome::Sent => {}
         SendOutcome::SendFailed(ref e) if e.starts_with("PARCIAL:") || e.starts_with("INCERTO:") => {
-            // Parte já pode ter chegado: NÃO reenviar (duplicaria). Fica para revisão do operador.
-            let db_partial = db_arc.clone();
-            let contact_id = next_contact.id;
-            let _ = spawn_blocking(move || db_partial.update_contact_status(contact_id, "partial")).await;
+            // Parte já chegou: NÃO reenviar tudo (duplicaria). Incompleto ou revisão do operador.
+            mark_cut_send(&db_arc, next_contact.id, e).await;
         }
         SendOutcome::SendFailed(ref e) if e.starts_with("CANCELADO:") => {
             // Descadastro ou campanha parada antes da 1ª parte: nada foi enviado.
@@ -3842,6 +3863,13 @@ mod variant_pool_tests {
         assert!(super::device_side_miss("Nenhum campo de texto focado na tela para digitar"));
         assert!(super::device_side_miss("O texto no campo não confere com a mensagem; envio cancelado"));
         assert!(!super::device_side_miss("PARCIAL: 1/2 partes enviadas; parte 2 falhou: A conversa não abriu"));
+        // Item 223: corte com partes entregues vira "incomplete" com a contagem; dúvida fica "partial".
+        assert_eq!(super::delivered_parts("PARCIAL: 2/3 partes enviadas; parte 3 falhou: SEM_CONVERSA: a conversa não está na tela"), Some(2));
+        assert_eq!(super::delivered_parts("PARCIAL: 1/3 partes enviadas; interrompido (descadastro ou campanha parada)"), Some(1));
+        assert_eq!(super::delivered_parts("PARCIAL: 2/3 partes enviadas; INCERTO: o campo esvaziou"), None);
+        assert_eq!(super::delivered_parts("INCERTO: o WhatsApp marcou a mensagem como não enviada"), None);
+        assert_eq!(super::delivered_parts("PARCIAL: 3/3 partes enviadas"), None);
+        assert_eq!(super::delivered_parts("PARCIAL: x/3 partes enviadas"), None);
         assert!(!super::device_side_miss("INCERTO: o campo de mensagem mudou"));
         assert!(!super::device_side_miss("SEM_WHATSAPP: número sem conta"));
     }

@@ -6058,7 +6058,7 @@ impl AdbManager {
 
         // Trava 1: antes de tocar no campo e digitar, a conversa aberta tem de ser a do número.
         let initial = Self::ui_dump(serial);
-        Self::guard_target_chat(serial, &initial, digits, typing, "antes de digitar")?;
+        Self::guard_target_chat_reread(serial, initial, digits, typing, "antes de digitar")?;
         if text.trim().is_empty() || text.chars().count() > 1500 {
             return Err("A mensagem deve conter entre 1 e 1500 caracteres".into());
         }
@@ -6089,7 +6089,7 @@ impl AdbManager {
             if ready(&again) { before = again; }
         }
         // Trava 2: a mesma árvore que mostra o texto e o botão prova o destinatário antes de Enviar.
-        Self::guard_target_chat(serial, &before, digits, typing, "antes de enviar")?;
+        let before = Self::guard_target_chat_reread(serial, before, digits, typing, "antes de enviar")?;
         let nodes = Self::ui_nodes(&before);
         let draft = nodes.iter().find(|n| Self::whatsapp_node(n) && Self::wa_rid(n, "entry"))
             .ok_or("O campo da mensagem não está disponível; envio cancelado")?;
@@ -6839,6 +6839,32 @@ impl AdbManager {
             Self::persist_typing(Some(typing), &id, "chat", outcome, &detalhe)?;
         }
         result.map_err(|e| { eprintln!("[TRAVA CONVERSA] {} ({})", e, momento); e })
+    }
+
+    /// Releituras da trava quando a tela veio sem cabeçalho de conversa (SEM_CONVERSA).
+    pub(crate) const TRAVA_RELEITURAS: usize = 2;
+
+    /// Trava com releitura (item 223, 09/12): entre a 2ª e a 3ª parte o cabeçalho às vezes some da
+    /// leitura ("cabecalho=-" com a conversa ainda aberta) e a sequência era cortada pela metade.
+    /// Só quando a tela veio SEM cabeçalho a leitura é refeita (até 2 vezes, ~0,9 s entre elas); nada é
+    /// digitado nem tocado. Conversa errada provada (outro número, grupo, nome) recusa na hora, sem
+    /// releitura. Devolve a árvore que passou na trava, para o restante do envio usar a mesma leitura.
+    fn guard_target_chat_reread(
+        serial: &str, xml: String, phone: &str, typing: Option<&crate::typing_quality::TypingOperation<'_>>, momento: &str,
+    ) -> Result<String, String> {
+        let mut xml = xml;
+        for _ in 0..Self::TRAVA_RELEITURAS {
+            if !Self::needs_reread(&Self::prove_target_chat(&xml, phone)) { break; }
+            std::thread::sleep(Duration::from_millis(900));
+            xml = Self::ui_dump(serial);
+        }
+        Self::guard_target_chat(serial, &xml, phone, typing, momento)?;
+        Ok(xml)
+    }
+
+    /// Só "sem conversa na tela" justifica reler; conversa errada provada nunca.
+    fn needs_reread(result: &Result<(), String>) -> bool {
+        matches!(result, Err(e) if e.starts_with(Self::SEM_CONVERSA))
     }
 
     /// OK, FAIL (conversa errada provada: conta para a pausa de 2 seguidas) ou NOCHAT (sem conversa: 3 seguidas).
@@ -8808,9 +8834,14 @@ mod send_safety_tests {
             assert!(e.starts_with(AdbManager::SEM_CONVERSA), "{}", e);
             assert!(!e.contains(AdbManager::CONVERSA_ERRADA) && !e.starts_with(AdbManager::DIGITACAO_FAIL_PREFIX), "{}", e);
             assert_eq!(AdbManager::chat_outcome(&r), "NOCHAT");
+            // Item 223: só "sem conversa" pede releitura; conversa errada provada nunca.
+            assert!(AdbManager::needs_reread(&r));
         }
         let grupo = chat("Família", &HISTORY, "Mensagem").replace(r#"content-desc="Voltar""#, r#"content-desc="Dados do grupo""#);
         assert_eq!(AdbManager::chat_outcome(&AdbManager::prove_target_chat(&grupo, PHONE)), "FAIL");
+        assert!(!AdbManager::needs_reread(&AdbManager::prove_target_chat(&grupo, PHONE)));
+        assert!(!AdbManager::needs_reread(&AdbManager::prove_target_chat(&chat("YASMIN BACKOFFICE 8504", &HISTORY, "Mensagem"), PHONE)));
+        assert!(!AdbManager::needs_reread(&AdbManager::prove_target_chat(&chat(HEADER, &HISTORY, "Mensagem"), PHONE)));
         assert_eq!(AdbManager::chat_outcome(&AdbManager::prove_target_chat(&chat("YASMIN BACKOFFICE 8504", &HISTORY, "Mensagem"), PHONE)), "FAIL");
         assert_eq!(AdbManager::chat_outcome(&AdbManager::prove_target_chat(&chat(HEADER, &HISTORY, "Mensagem"), PHONE)), "OK");
         assert_eq!(AdbManager::chat_header_text(&chat("Esfera 5575988052539", &HISTORY, "Mensagem")), "Esfera 5575988052539");

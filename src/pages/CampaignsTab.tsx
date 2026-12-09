@@ -91,7 +91,7 @@ export function countsFromContacts(c: Campaign, contacts: Contact[]): CampaignCo
     const s = x.status as string;
     if (s === "sent" || s === "replied") sent++;
     else if (s === "failed") failed++;
-    else if (s === "partial" || s === "blocked_missing_var") review++;
+    else if (s === "partial" || s === "incomplete" || s === "blocked_missing_var") review++;
     else if (s === "opt_out" || s === "no_whatsapp" || s === "already_sent") skipped++;
     else pending++;
   }
@@ -3327,7 +3327,8 @@ const contactStatus: Record<string, { variant: "success" | "danger" | "neutral" 
   processing: { variant: "warning", label: "Enviando" },
   replied: { variant: "info", label: "Respondeu" },
   opt_out: { variant: "warning", label: "Descadastrado" },
-  partial: { variant: "warning", label: "Envio parcial (revisar)" },
+  partial: { variant: "warning", label: "Envio incerto (conferir)" },
+  incomplete: { variant: "warning", label: "Incompleto (reenviar o restante)" },
   already_sent: { variant: "neutral", label: "Já recebeu" },
   no_whatsapp: { variant: "neutral", label: "Sem WhatsApp (não disparar)" },
   blocked_missing_var: { variant: "warning", label: "Bloqueado: variável sem valor" },
@@ -3338,7 +3339,7 @@ const SKIPPED_STATUSES = new Set(["opt_out", "no_whatsapp", "already_sent"]);
 function contactBucket(status: string): Exclude<ContactFilter, "all"> {
   if (status === "sent" || status === "replied") return "sent";
   if (status === "failed") return "failed";
-  if (status === "partial" || status === "blocked_missing_var") return "review";
+  if (status === "partial" || status === "incomplete" || status === "blocked_missing_var") return "review";
   if (SKIPPED_STATUSES.has(status)) return "skipped";
   return "pending";
 }
@@ -3355,7 +3356,7 @@ export function exportCampaignContacts(campaign: Campaign, contacts: Contact[]) 
       c.contactName || c.name || "",
       formatPhoneBr(c.phone),
       (contactStatus[c.status] || { label: c.status }).label,
-      c.sentAt && (c.status === "sent" || c.status === "replied" || (c.status as string) === "partial") ? formatDate(c.sentAt) : "",
+      c.sentAt && (c.status === "sent" || c.status === "replied" || (c.status as string) === "partial" || (c.status as string) === "incomplete") ? formatDate(c.sentAt) : "",
     ])
   );
 }
@@ -3543,7 +3544,7 @@ function ContactsPanel({
                   const st = contactStatus[c.status] || contactStatus.pending;
                   const s = c.status as string;
                   // A data gravada vale como envio só para enviado e parcial; nos outros é a hora em que foi pulado.
-                  const showDate = Boolean(c.sentAt) && (s === "sent" || s === "replied" || s === "partial");
+                  const showDate = Boolean(c.sentAt) && (s === "sent" || s === "replied" || s === "partial" || s === "incomplete");
                   return (
                     <tr key={c.id} className="hover:bg-[var(--color-bg-hover)]">
                       <td className="max-w-[16rem] truncate px-4 py-2 text-primary" title={c.contactName || c.name || undefined}>
