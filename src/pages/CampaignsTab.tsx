@@ -3331,10 +3331,11 @@ const contactStatus: Record<string, { variant: "success" | "danger" | "neutral" 
   incomplete: { variant: "warning", label: "Incompleto (reenviar o restante)" },
   already_sent: { variant: "neutral", label: "Já recebeu" },
   no_whatsapp: { variant: "neutral", label: "Sem WhatsApp (não disparar)" },
+  suprimido: { variant: "warning", label: "Suprimido (SAIR, conversa ou atendimento)" },
   blocked_missing_var: { variant: "warning", label: "Bloqueado: variável sem valor" },
 };
 
-const SKIPPED_STATUSES = new Set(["opt_out", "no_whatsapp", "already_sent"]);
+const SKIPPED_STATUSES = new Set(["opt_out", "no_whatsapp", "already_sent", "suprimido"]);
 
 function contactBucket(status: string): Exclude<ContactFilter, "all"> {
   if (status === "sent" || status === "replied") return "sent";

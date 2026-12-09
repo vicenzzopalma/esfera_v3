@@ -3032,6 +3032,18 @@ impl Database {
 
     /// Muda o status pela ação do operador ou do motor (iniciar, pausar, parar, concluir) e apaga o
     /// motivo de pausa automática anterior.
+    /// Motivo gravado nas campanhas que estavam rodando quando o Esfera reabriu.
+    pub const PAUSA_ABERTURA: &'static str = "Esfera reaberto: a campanha não volta sozinha. Confira e retome.";
+
+    /// Item 223 (09/12): na abertura do Esfera, toda campanha "running" vira "paused" com o motivo.
+    /// Régua ("system"), pausadas e concluídas não mudam. Devolve quantas pausou.
+    pub fn pause_running_campaigns_on_start(&self) -> Result<usize, String> {
+        self.conn().execute(
+            "UPDATE ESF_Campaign SET Status='paused', PauseReason=?1, UpdatedAt=datetime('now') WHERE Status='running' AND ExcluidoEm IS NULL",
+            params![Self::PAUSA_ABERTURA],
+        ).map_err(|e| e.to_string())
+    }
+
     pub fn set_campaign_status(&self, id: i32, status: &str) -> Result<(), String> {
         self.conn().execute(
             "UPDATE ESF_Campaign SET Status=?1, PauseReason='', UpdatedAt=datetime('now') WHERE CampaignId=?2 AND ExcluidoEm IS NULL;",
@@ -7027,6 +7039,26 @@ mod gerenciamento_de_chips_tests {
 #[cfg(test)]
 mod pausa_automatica_tests {
     use super::{Campaign, Database};
+    #[test]
+    fn item223_abertura_pausa_campanha_rodando_e_nao_toca_nas_outras() {
+        let path = std::env::temp_dir().join(format!("esfera_abertura_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
+        for (id, st) in [(9301, "running"), (9302, "paused"), (9303, "system"), (9304, "completed")] {
+            db.conn().execute("INSERT INTO ESF_Campaign(CampaignId,CampaignName,CompanyId,Status,SelectedDevices) VALUES(?1,'t',1,?2,'[]')", rusqlite::params![id, st]).unwrap();
+        }
+        assert_eq!(db.pause_running_campaigns_on_start().unwrap(), 1);
+        let st = |id: i32| db.conn().query_row("SELECT Status, coalesce(PauseReason,'') FROM ESF_Campaign WHERE CampaignId=?1", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap();
+        assert_eq!(st(9301), ("paused".to_string(), Database::PAUSA_ABERTURA.to_string()));
+        assert_eq!(st(9302).0, "paused");
+        assert_eq!(st(9303).0, "system");
+        assert_eq!(st(9304).0, "completed");
+        // Segunda abertura: nada mais para pausar.
+        assert_eq!(db.pause_running_campaigns_on_start().unwrap(), 0);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn motivo_da_pausa_fica_gravado_e_some_ao_iniciar() {
         let path = std::env::temp_dir().join(format!("esfera_pausa_motivo_{}.db", std::process::id()));

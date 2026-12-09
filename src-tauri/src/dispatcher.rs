@@ -1889,6 +1889,66 @@ fn pause_for_message(db: &Database, campaign: &crate::db::Campaign, app_handle: 
     false
 }
 
+/// Documento neutro para contato sem CPF/CNPJ: a rota de supressões exige 11 ou 14 dígitos; com ele a
+/// decisão fica só pelas marcas do próprio telefone (o contato vai sozinho na consulta).
+pub(crate) const DOC_SEM_DOCUMENTO: &str = "00000000000";
+
+/// CPF/CNPJ do contato pelas colunas extras da planilha (CNPJ, CPF, DOCUMENTO...); sem ele, o neutro.
+pub(crate) fn contact_document(contact: &crate::db::Contact) -> String {
+    let mut chaves: Vec<&String> = contact.extra_fields.keys().collect();
+    chaves.sort();
+    for k in chaves {
+        let up = k.to_uppercase();
+        if up.contains("CNPJ") || up.contains("CPF") || up.contains("DOCUMENTO") {
+            let d: String = contact.extra_fields[k].chars().filter(|c| c.is_ascii_digit()).collect();
+            if d.len() == 11 || d.len() == 14 { return d; }
+        }
+    }
+    DOC_SEM_DOCUMENTO.to_string()
+}
+
+/// Telefone no formato da rota (55 + DDD + número); fora de 10 a 13 dígitos não há consulta.
+pub(crate) fn suppression_phone(phone: &str) -> Option<String> {
+    let d: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
+    match d.len() {
+        10 | 11 => Some(format!("55{}", d)),
+        12 | 13 if d.starts_with("55") => Some(d),
+        _ => None,
+    }
+}
+
+/// Decisão por contato a partir da resposta da rota. Err = resposta sem o documento ou sem o telefone
+/// pedido (falha fechada). Ok(Some) = suprimido, com o motivo (sem dado pessoal).
+pub(crate) fn contact_suppression_reason(
+    res: &HashMap<String, crate::live_cadence::VpsSuppressionResult>, doc: &str, phone: &str,
+) -> Result<Option<String>, String> {
+    let item = res.get(doc).ok_or("a rota não respondeu pelo contato")?;
+    let alvo = Database::opt_out_key(phone);
+    let flags = item.telefones.iter().find(|(t, _)| !alvo.is_empty() && Database::opt_out_key(t) == alvo)
+        .map(|(_, f)| f).ok_or("a rota não respondeu pelo telefone")?;
+    let mut motivos = Vec::new();
+    if flags.optout { motivos.push("optout".to_string()); }
+    if flags.arquivada { motivos.push("arquivada".to_string()); }
+    if flags.aguardando_humano { motivos.push("aguardando_humano".to_string()); }
+    if flags.conversa_ativa { motivos.push("conversa_ativa".to_string()); }
+    if motivos.is_empty() && doc != DOC_SEM_DOCUMENTO && item.cnpj_suprimido {
+        let m = if item.motivos_cnpj.is_empty() { "suprimido".to_string() } else { item.motivos_cnpj.join(",") };
+        motivos.push(format!("cnpj:{}", m));
+    }
+    Ok(if motivos.is_empty() { None } else { Some(motivos.join("+")) })
+}
+
+/// Consulta a rota oficial de supressões (`/api/desktop/regua/supressoes`) só para este contato.
+async fn check_contact_suppression(contact: &crate::db::Contact) -> Result<Option<String>, String> {
+    let phone = suppression_phone(&contact.phone).ok_or("telefone fora do formato da consulta")?;
+    let doc = contact_document(contact);
+    let cfg = crate::config::load_config();
+    let base = crate::live_cadence::hub_base_url(&cfg.hub_address)?;
+    let res = crate::live_cadence::fetch_vps_suppressions(&base, &cfg.hub_token, crate::live_cadence::JANELA_CONVERSA_DIAS,
+        &[(doc.clone(), vec![phone.clone()])]).await?;
+    contact_suppression_reason(&res, &doc, &phone)
+}
+
 /// Sequência cortada (item 223, 09/12). "PARCIAL: i/n partes enviadas; ..." com i >= 1 e sem dúvida
 /// sobre a parte seguinte = as i primeiras partes saíram e as outras não: devolve Some(i).
 /// Qualquer INCERTO (a parte seguinte pode ter saído) ou formato estranho = None (revisão).
@@ -2290,6 +2350,30 @@ async fn dispatch_claimed_contact(
         let _ = spawn_blocking(move || db2.update_contact_status(cid, "no_whatsapp")).await;
         println!("[DISPATCHER] {} não tem WhatsApp (lista não disparar); contato pulado.", phone);
         return DispatchStep::ResolvedWithoutDevice;
+    }
+
+    // Item 223 (09/12): supressões da VPS (retorno_ia, SAIR da Marcela e do disparo, arquivada, conversa
+    // ativa ou com pessoa no VERITAS) conferidas por contato, imediatamente antes de cada envio.
+    // Falha fechada: sem resposta da rota (depois de uma 2ª tentativa) a campanha pausa e nada sai.
+    let mut verdict = check_contact_suppression(&next_contact).await;
+    if verdict.is_err() {
+        sleep(Duration::from_secs(3)).await;
+        verdict = check_contact_suppression(&next_contact).await;
+    }
+    match verdict {
+        Ok(None) => {}
+        Ok(Some(motivo)) => {
+            let db2 = db_arc.clone();
+            let cid = next_contact.id;
+            let _ = spawn_blocking(move || db2.update_contact_status(cid, "suprimido")).await;
+            println!("[DISPATCHER] Contato {} da campanha {} suprimido na VPS ({}); pulado.", cid, campaign.id, motivo);
+            return DispatchStep::ResolvedWithoutDevice;
+        }
+        Err(e) => {
+            pause_campaign_with_reason(&db_arc, &campaign, &app_handle,
+                &format!("Supressões indisponíveis ({}); nenhum envio sai sem essa conferência.", e), None);
+            return DispatchStep::Blocked;
+        }
     }
 
     // Horário de envio: seg-sex 8h-20h, sáb 8h-14h, domingo não (CDC art. 71: descanso e lazer).
@@ -3870,6 +3954,38 @@ mod variant_pool_tests {
         assert_eq!(super::delivered_parts("INCERTO: o WhatsApp marcou a mensagem como não enviada"), None);
         assert_eq!(super::delivered_parts("PARCIAL: 3/3 partes enviadas"), None);
         assert_eq!(super::delivered_parts("PARCIAL: x/3 partes enviadas"), None);
+    }
+
+    /// Item 223 (09/12): supressão por contato antes de cada envio, falha fechada.
+    #[test]
+    fn supressao_por_contato_bloqueia_e_falha_fechada() {
+        use crate::live_cadence::{VpsPhoneFlags, VpsSuppressionResult};
+        let tel = super::suppression_phone("(75) 98805-2539").unwrap();
+        assert_eq!(tel, "5575988052539");
+        assert_eq!(super::suppression_phone("5575988052539").as_deref(), Some("5575988052539"));
+        assert!(super::suppression_phone("12345").is_none());
+        let resp = |flags: VpsPhoneFlags, cnpj: bool| {
+            let mut r = VpsSuppressionResult { cnpj_suprimido: cnpj, motivos_cnpj: if cnpj { vec!["conversa_ativa".into()] } else { vec![] }, ..Default::default() };
+            r.telefones.insert("5575988052539".into(), flags);
+            let mut m = std::collections::HashMap::new();
+            m.insert(super::DOC_SEM_DOCUMENTO.to_string(), r.clone());
+            m.insert("12345678000199".to_string(), r);
+            m
+        };
+        let neutro = super::DOC_SEM_DOCUMENTO;
+        assert_eq!(super::contact_suppression_reason(&resp(VpsPhoneFlags::default(), false), neutro, &tel).unwrap(), None);
+        assert_eq!(super::contact_suppression_reason(&resp(VpsPhoneFlags { optout: true, ..Default::default() }, true), neutro, &tel).unwrap().as_deref(), Some("optout"));
+        assert_eq!(super::contact_suppression_reason(&resp(VpsPhoneFlags { aguardando_humano: true, conversa_ativa: true, ..Default::default() }, true), neutro, &tel).unwrap().as_deref(), Some("aguardando_humano+conversa_ativa"));
+        // CNPJ real travado por outro telefone do mesmo devedor também barra.
+        assert_eq!(super::contact_suppression_reason(&resp(VpsPhoneFlags::default(), true), "12345678000199", &tel).unwrap().as_deref(), Some("cnpj:conversa_ativa"));
+        // Falha fechada: sem o documento ou sem o telefone na resposta, não envia.
+        assert!(super::contact_suppression_reason(&std::collections::HashMap::new(), neutro, &tel).is_err());
+        assert!(super::contact_suppression_reason(&resp(VpsPhoneFlags::default(), false), neutro, "5511999990000").is_err());
+        // Documento da planilha (CNPJ/CPF) ou o neutro.
+        let mut c = crate::db::Contact { id: 1, campaign_id: 1, contact_name: String::new(), phone: tel.clone(), status: "pending".into(), sent_at: None, extra_fields: std::collections::HashMap::new() };
+        assert_eq!(super::contact_document(&c), neutro);
+        c.extra_fields.insert("CNPJ".into(), "12.345.678/0001-99".into());
+        assert_eq!(super::contact_document(&c), "12345678000199");
         assert!(!super::device_side_miss("INCERTO: o campo de mensagem mudou"));
         assert!(!super::device_side_miss("SEM_WHATSAPP: número sem conta"));
     }

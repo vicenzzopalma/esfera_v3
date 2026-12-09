@@ -175,6 +175,13 @@ pub fn run() {
             });
 
             typing_quality::set_app_handle(app.handle().clone());
+            // Item 223 (09/12): campanha nunca volta a enviar sozinha quando o Esfera reabre; a que estava
+            // rodando fica pausada com o motivo e só o operador retoma (antes do worker do disparo).
+            match db_arc_clone.pause_running_campaigns_on_start() {
+                Ok(n) if n > 0 => println!("[DISPATCHER] {} campanha(s) rodando ficaram pausadas na abertura do Esfera.", n),
+                Ok(_) => {}
+                Err(e) => eprintln!("[DISPATCHER] Falha ao pausar campanhas na abertura: {}", e),
+            }
             dispatcher::Dispatcher::start_worker(db_arc_clone.clone(), Some(app.handle().clone()));
             dispatcher::Dispatcher::start_persistent_adb_keepalive_loop(db_arc_clone.clone());
             dispatcher::Dispatcher::start_opt_out_import_loop(db_arc_clone.clone());
