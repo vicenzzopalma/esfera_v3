@@ -4934,15 +4934,15 @@ mod retomada_automatica_tests {
         assert_eq!(marca.status, "banido");
         let ate = marca.restricted_until.clone().expect("prazo gravado");
         assert!(ate.as_str() < "9999", "banimento automático não é para sempre: {}", ate);
-        let horas: f64 = db.conn().query_row("SELECT (julianday(?1)-julianday('now'))*24", [ate.as_str()], |r| r.get(0)).unwrap();
+        let horas: f64 = db.pooled_conn().unwrap().query_row("SELECT (julianday(?1)-julianday('now'))*24", [ate.as_str()], |r| r.get(0)).unwrap();
         assert!((23.9..=24.1).contains(&horas), "{} h", horas);
         // Antes do prazo: fora da fila, sem reconferir.
         TEST_RESTRICTED_RECHECK.with(|c| c.set(Some(false)));
         passou_a_espera(&a.serial);
         assert!(bench_before_send(&db, &campaign, &None, &a.serial, a.id, &a.name));
         let vencer = |db: &Database| {
-            db.conn().execute("UPDATE ESF_ChipAutoBan SET UntilAt=datetime('now','-1 minute') WHERE ChipId=?1", [chip.id]).unwrap();
-            db.conn().execute("UPDATE ESF_Chip SET RestrictedUntil=(SELECT UntilAt FROM ESF_ChipAutoBan WHERE ChipId=?1) WHERE ChipId=?1", [chip.id]).unwrap();
+            db.pooled_conn().unwrap().execute("UPDATE ESF_ChipAutoBan SET UntilAt=datetime('now','-1 minute') WHERE ChipId=?1", [chip.id]).unwrap();
+            db.pooled_conn().unwrap().execute("UPDATE ESF_Chip SET RestrictedUntil=(SELECT UntilAt FROM ESF_ChipAutoBan WHERE ChipId=?1) WHERE ChipId=?1", [chip.id]).unwrap();
         };
         // Vencido, mas a tela ainda mostra a conta restrita: mais 24 h fora.
         vencer(&db);
@@ -5018,7 +5018,7 @@ mod retomada_automatica_tests {
         assert!(nota.contains("#8072") && nota.contains("Mensagem cita valores") && nota.contains("JANAINA - GAPY"), "{}", nota);
         let (_, db) = banco("item223_registro");
         db.queue_add_log(1, "warning", "Disparador", &nota);
-        let gravado: i64 = db.conn().query_row("SELECT count(*) FROM ESF_AuditLog WHERE Message LIKE '%barrado antes do envio%'", [], |r| r.get(0)).unwrap();
+        let gravado: i64 = db.pooled_conn().unwrap().query_row("SELECT count(*) FROM ESF_AuditLog WHERE Message LIKE '%barrado antes do envio%'", [], |r| r.get(0)).unwrap();
         assert_eq!(gravado, 1);
     }
 
