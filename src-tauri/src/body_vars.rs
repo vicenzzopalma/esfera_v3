@@ -165,6 +165,24 @@ pub fn classify_template_vars(text: &str, use_spintax: bool, sheet_columns: &[St
     out
 }
 
+/// Item 223 (10/12): nome da planilha com CNPJ/CPF ou outro número na frente ("52.906.128 Thiago dos
+/// Reis") perde o prefixo antes da IA e da trava de valores: "52.906.128" parecia quantia com milhar e
+/// barrava o contato. Prefixo = só dígitos e . - / espaço, com 5 ou mais dígitos, seguido de letra.
+/// Sem letra depois (nome que é só número), fica como está.
+pub fn strip_document_prefix(name: &str) -> String {
+    let t = name.trim();
+    let mut digits = 0;
+    let mut end = 0;
+    for (i, c) in t.char_indices() {
+        if c.is_ascii_digit() { digits += 1; }
+        else if !matches!(c, '.' | '-' | '/' | ' ' | '\u{2013}' | ':' | '|' | ',') { break; }
+        end = i + c.len_utf8();
+    }
+    if digits < 5 { return t.to_string(); }
+    let rest = t[end..].trim_start_matches(|c: char| !c.is_alphanumeric()).trim();
+    if rest.chars().next().is_some_and(|c| c.is_alphabetic()) { rest.to_string() } else { t.to_string() }
+}
+
 /// Preenche os marcadores do contato: colunas da planilha (prioridade) e o nome. Valor vazio
 /// ou só espaços não substitui: o marcador fica para a trava final bloquear o contato.
 /// Blocos spintax {a|b} nunca são tocados.
@@ -216,6 +234,25 @@ pub fn resolve_spintax_keeping_markers(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item 223 (10/12): CNPJ/número na frente do nome sai antes da IA e da trava de valores.
+    #[test]
+    fn nome_perde_prefixo_de_cnpj_ou_numero() {
+        assert_eq!(strip_document_prefix("52.906.128 Thiago dos Reis Coutinho"), "Thiago dos Reis Coutinho");
+        assert_eq!(strip_document_prefix("12.345.678/0001-90 - Transportes Ltda"), "Transportes Ltda");
+        assert_eq!(strip_document_prefix(" 123.456.789-00 Maria "), "Maria");
+        // Sem prefixo, número curto no nome ou nome que é só número: fica como está.
+        assert_eq!(strip_document_prefix("Cgs Transportes LTDA - 2 Jr Empreendimentos"), "Cgs Transportes LTDA - 2 Jr Empreendimentos");
+        assert_eq!(strip_document_prefix("3M do Brasil"), "3M do Brasil");
+        assert_eq!(strip_document_prefix("52.906.128"), "52.906.128");
+        assert_eq!(strip_document_prefix(""), "");
+        // A mensagem dos contatos 8072/8073/8074 (campanha 29) era barrada pela trava de valores.
+        let msg = "Olá {nome}, tudo bem?";
+        let antes = render_contact_vars(msg, "52.906.128 Thiago dos Reis Coutinho", &HashMap::new());
+        assert!(crate::ai_engine::AiEngine::has_money(&antes), "{}", antes);
+        let depois = render_contact_vars(msg, &strip_document_prefix("52.906.128 Thiago dos Reis Coutinho"), &HashMap::new());
+        assert!(!crate::ai_engine::AiEngine::has_money(&depois), "{}", depois);
+    }
 
     fn cols(v: &[&str]) -> Vec<String> { v.iter().map(|s| s.to_string()).collect() }
 

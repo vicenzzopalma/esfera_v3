@@ -5954,6 +5954,27 @@ impl AdbManager {
         .any(|p| lower.contains(p))
     }
 
+    /// Item 223 (10/12): reconferência da conta antes de liberar um banimento automático vencido. Põe o
+    /// WhatsApp do disparo em primeiro plano e lê a tela: Some(true) = ainda mostra conta restrita ou
+    /// banida, Some(false) = WhatsApp aberto sem o aviso, None = não deu para conferir (tela bloqueada,
+    /// WhatsApp com senha, leitura vazia): o chip continua fora e a conferência repete depois.
+    pub fn recheck_restricted_account(serial: &str) -> Option<bool> {
+        if Self::keyguard_locked(serial) { return None; }
+        let (pkg, user_id) = Self::active_whatsapp_target(serial);
+        for _ in 0..4 {
+            let focus_raw = Self::wa_focus(serial);
+            if focus_raw.contains("AppAuthentication") { return None; }
+            if Self::focus_in_user(&focus_raw, pkg, user_id) {
+                let xml = Self::ui_dump(serial);
+                if xml.trim().is_empty() { return None; }
+                return Some(Self::shows_restricted_account(&xml));
+            }
+            let _ = Self::execute_shell(serial, &Self::wa_bring_fg_command(pkg, user_id), 3);
+            std::thread::sleep(Duration::from_millis(900));
+        }
+        None
+    }
+
     /// Tela com o aviso do WhatsApp de que o número não tem conta (pt, en, es).
     fn shows_restricted_account(xml: &str) -> bool {
         let text = Self::whatsapp_status_text(xml);

@@ -63,6 +63,25 @@ fn attempt_typed_nothing(error: &str, compose_touched: bool) -> bool {
     error.starts_with("APARELHO:") || !compose_touched
 }
 
+/// Pausa curta quando nada foi digitado (evita laço quente sem gastar a pausa de proteção).
+const NO_TYPING_PAUSE_MS: u64 = 2_000;
+
+/// Item 223 (10/12): a pausa de proteção (60 a 180 s) só vale quando algo chegou à conversa: enviado,
+/// parcial ou incerto. Barrado antes do aparelho ou falha sem digitar nada = pausa curta.
+fn protection_pause_ms(outcome: &SendOutcome, reached_send: bool, nothing_typed: bool, delay_ms: u64) -> u64 {
+    let typed = match outcome {
+        SendOutcome::Sent => true,
+        SendOutcome::SendFailed(e) if e.starts_with("PARCIAL:") || e.starts_with("INCERTO:") => true,
+        _ => reached_send && !nothing_typed,
+    };
+    if typed { delay_ms } else { delay_ms.min(NO_TYPING_PAUSE_MS) }
+}
+
+/// Texto do registro para contato barrado antes de reservar o chip (sem telefone nem nome).
+fn barred_before_send_note(campaign_name: &str, contact_id: i32, reason: &str) -> String {
+    format!("Campanha \"{}\": contato #{} barrado antes do envio: {}. Nada foi digitado; conta como tentativa do contato.", campaign_name, contact_id, reason)
+}
+
 /// Falha pontual de uma digitação (o agente não concluiu, prazo esgotado, trava viu outra conversa): o número
 /// já vai para outro aparelho e o freio de falhas conta a tentativa; o aparelho só espera a tela assentar.
 /// Dono 02/12: falha de digitação não pausa o aparelho. Medido 02/12: 15 min por falha derrubavam a taxa.
@@ -98,6 +117,23 @@ fn reserve_refusal(e: String) -> String {
 /// Chip fora do envio no cadastro (banido, restrito, em pausa): a mesma regra de `reserve_attempt`.
 fn chip_out_of_queue(chip: &crate::db::Chip) -> bool {
     chip.status != "livre" || chip.restricted_until.is_some()
+}
+
+/// Item 223 (10/12): prazo do banimento automático (tela de conta restrita); o manual não vence.
+pub(crate) const AUTO_BAN_HOURS: i64 = 24;
+
+#[cfg(test)]
+thread_local! {
+    /// Resposta da reconferência da tela nos testes (sem aparelho).
+    static TEST_RESTRICTED_RECHECK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Reconfere na tela se o WhatsApp do aparelho ainda mostra conta restrita (ver `AdbManager::recheck_restricted_account`).
+fn recheck_restricted_account(serial: &str) -> Option<bool> {
+    #[cfg(test)]
+    { let _ = serial; return TEST_RESTRICTED_RECHECK.with(|c| c.get()); }
+    #[cfg(not(test))]
+    { AdbManager::recheck_restricted_account(serial) }
 }
 
 /// Mensagem com mais partes que o teto nunca cabe numa janela: devolve o motivo para pausar.
@@ -339,6 +375,13 @@ fn note_dry_attempt(device_id: i32, typed_nothing_failure: bool) -> bool {
     if *n >= DRY_FAILS_LIMIT { fails.remove(&device_id); true } else { false }
 }
 
+/// Item 223 (10/12): como `note_dry_attempt`, mas a conversa que não abriu (falha do número) não conta
+/// nem zera as falhas seguidas do aparelho.
+fn note_dry_failure(device_id: i32, typed_nothing: bool, error: Option<&str>) -> bool {
+    if error.is_some_and(number_side_miss) { return false; }
+    note_dry_attempt(device_id, typed_nothing)
+}
+
 /// Próximo número que este aparelho provavelmente vai pegar: o primeiro pendente livre que ele não
 /// falhou há pouco. Só para adiantar a agenda; a reivindicação de verdade acontece no turno seguinte.
 fn next_contact_phone_for(db: &Database, campaign_id: i32, company_id: i32, device_id: i32) -> Option<String> {
@@ -382,8 +425,8 @@ fn device_side_miss(error: &str) -> bool {
 /// toque no resultado sem abrir, aviso de número sem WhatsApp não lido).
 pub(crate) const CONVERSA_NAO_ABRIU: &str = "conversa_nao_abriu";
 /// Dono (03/12): com a conversa sem abrir em tantos aparelhos saudáveis diferentes, o número sai
-/// da fila como inválido (lista "não disparar") e para de queimar tentativas.
-pub(crate) const NUMBER_MISS_DEVICES: i64 = 3;
+/// da fila como inválido (lista "não disparar") e para de queimar tentativas. Item 223 (10/12): 2 aparelhos.
+pub(crate) const NUMBER_MISS_DEVICES: i64 = 2;
 
 /// A falha é do número, não do aparelho: a conversa não abriu. Alerta de rede lenta é do aparelho.
 fn number_side_miss(error: &str) -> bool {
@@ -2113,7 +2156,7 @@ fn settle_send_error(db: &Database, campaign: &crate::db::Campaign, app_handle: 
         // O chip precisa ficar marcado como banido (regravar é idempotente): sem a marca, o aparelho
         // voltaria à fila numa conta restrita. Sem conseguir gravar, falha fechada: pausa a campanha.
         let marked = match chip.as_ref() {
-            Some(c) => db.set_chip_restriction(c.id, "banido", "9999-12-31 23:59:59"),
+            Some(c) => db.auto_ban_chip(c.id, AUTO_BAN_HOURS),
             None => Err("aparelho sem linha cadastrada".to_string()),
         };
         if let Err(e) = marked {
@@ -2122,8 +2165,8 @@ fn settle_send_error(db: &Database, campaign: &crate::db::Campaign, app_handle: 
             return Settled::Paused;
         }
         db.queue_add_log(campaign.company_id, "warning", "Disparador", &format!(
-            "Campanha \"{}\": aparelho {} fora da fila; o WhatsApp indica conta restrita ou banida (chip marcado como banido). A campanha segue com os outros aparelhos.",
-            campaign.name, name));
+            "Campanha \"{}\": aparelho {} fora da fila; o WhatsApp indica conta restrita ou banida (chip marcado como banido por {} h; volta sozinho se a tela não mostrar mais o aviso). A campanha segue com os outros aparelhos.",
+            campaign.name, name, AUTO_BAN_HOURS));
         bench_device(db, campaign, app_handle, serial, CHIP_WAIT_RECHECK_SECS, chip_out_notice(name, "o WhatsApp indica conta restrita ou banida"));
         return Settled::Benched;
     }
@@ -2141,7 +2184,25 @@ fn settle_send_error(db: &Database, campaign: &crate::db::Campaign, app_handle: 
 /// de falhas, sai da fila (a campanha segue). O fim do descanso zera o freio do chip e o aparelho volta
 /// sozinho; o chip banido só volta quando for liberado no cadastro. Devolve se o aparelho saiu.
 fn bench_before_send(db: &Database, campaign: &crate::db::Campaign, app_handle: &Option<AppHandle>, serial: &str, device_id: i32, device_name: &str) -> bool {
-    let Some(chip) = db.get_chips(device_id).into_iter().next() else { return false; };
+    let Some(mut chip) = db.get_chips(device_id).into_iter().next() else { return false; };
+    // Item 223 (10/12): banimento automático vencido só libera depois de reconferir a tela do WhatsApp.
+    if chip_out_of_queue(&chip) && db.auto_ban_due(chip.id) {
+        match recheck_restricted_account(serial) {
+            Some(false) => {
+                if db.release_auto_ban(chip.id).unwrap_or(false) {
+                    db.queue_add_log(campaign.company_id, "info", "Disparador", &format!(
+                        "Aparelho {}: banimento automático vencido; a tela do WhatsApp foi reconferida sem aviso de conta restrita e o chip voltou à fila.", device_name));
+                }
+                if let Some(fresh) = db.get_chips(device_id).into_iter().next() { chip = fresh; }
+            }
+            Some(true) => {
+                let _ = db.auto_ban_chip(chip.id, AUTO_BAN_HOURS);
+                db.queue_add_log(campaign.company_id, "warning", "Disparador", &format!(
+                    "Aparelho {}: o WhatsApp continua mostrando conta restrita ou banida; fora da fila por mais {} h.", device_name, AUTO_BAN_HOURS));
+            }
+            None => {}
+        }
+    }
     if chip_out_of_queue(&chip) {
         bench_device(db, campaign, app_handle, serial, CHIP_WAIT_RECHECK_SECS, chip_out_notice(device_name, &chip_block_reason(&chip)));
         return true;
@@ -2480,6 +2541,8 @@ async fn dispatch_claimed_contact(
     let mut send_device_id: i32 = 0;
     let mut send_serial = String::new();
     let mut reached_send = false;
+    // Item 223 (10/12): tentativa em que nada foi digitado na conversa não paga a pausa de proteção.
+    let mut nothing_typed = false;
     let outcome = if AiEngine::has_money(&message_to_send) {
         eprintln!("[DISPATCHER] Envio bloqueado para {}: a mensagem cita valores.", phone);
         SendOutcome::SendFailed("Mensagem cita valores (proibido)".to_string())
@@ -2704,7 +2767,7 @@ async fn dispatch_claimed_contact(
             record_send_source(&db_last, attempt, &serial);
             if let Err(ref e) = result {
                 if e.starts_with("CONTA_RESTRITA:") {
-                    let _ = db_last.set_chip_restriction(chip.id, "banido", "9999-12-31 23:59:59");
+                    let _ = db_last.auto_ban_chip(chip.id, AUTO_BAN_HOURS);
                 }
                 if let Some(seconds) = crate::adb_manager::restriction_secs(e) {
                     let _ = db_last.rest_chip_for_restriction(chip.id, seconds);
@@ -2745,7 +2808,11 @@ async fn dispatch_claimed_contact(
         if matches!(&send_res, Ok(Err(e)) if e.starts_with(AdbManager::TELA_BLOQUEADA)) {
             mark_screen_suspect(&failed_serial);
         }
-        if note_dry_attempt(target_device.id, typed_nothing) {
+        nothing_typed = typed_nothing;
+        // Item 223 (10/12): conversa que não abriu é falha do número, não do aparelho: não conta nem zera
+        // as falhas seguidas do aparelho (o número sai da fila quando falha em 2 aparelhos).
+        let failed_error = match &send_res { Ok(Err(e)) => Some(e.as_str()), _ => None };
+        if note_dry_failure(target_device.id, typed_nothing, failed_error) {
             mark_device_unavailable_for(&failed_serial, DRY_FAILS_REST_SECS, "falhas antes de digitar");
             db_arc.queue_add_log(campaign.company_id, "warning", "Disparador", &format!(
                 "Campanha \"{}\": aparelho {} falhou {} vezes seguidas antes de digitar; fora da vez por {} min.",
@@ -2909,8 +2976,9 @@ async fn dispatch_claimed_contact(
             }
         });
     }
-    if !send_serial.is_empty() { set_device_activity(&send_serial, Some("pausa de proteção")); }
-    sleep(Duration::from_millis(gaussian_delay_ms as u64)).await;
+    let pause_ms = protection_pause_ms(&outcome, reached_send, nothing_typed, gaussian_delay_ms as u64);
+    if !send_serial.is_empty() && pause_ms > NO_TYPING_PAUSE_MS { set_device_activity(&send_serial, Some("pausa de proteção")); }
+    sleep(Duration::from_millis(pause_ms)).await;
     if !send_serial.is_empty() { set_device_activity(&send_serial, None); }
 
     match outcome {
@@ -2955,6 +3023,12 @@ async fn dispatch_claimed_contact(
                 }
                 let _ = db_failure.record_contact_send_failure(campaign_id, contact_id);
             }).await;
+            // Item 223 (10/12): barrado antes de reservar o chip (trava de valores...): o motivo fica no
+            // registro, não só no console.
+            if !reached_send {
+                db_arc.queue_add_log(campaign.company_id, "warning", "Disparador",
+                    &barred_before_send_note(&campaign.name, next_contact.id, e));
+            }
         }
         SendOutcome::SkippedDuplicate | SendOutcome::NoOnlineDevice => {
             // não contabiliza como enviado; mantém contato pendente para próxima rodada
@@ -3262,7 +3336,7 @@ impl Dispatcher {
             let (sent, error) = match result { Ok(Ok(())) => (true, String::new()), Ok(Err(e)) => (false, e), Err(e) => (false, e.to_string()) };
             let _ = db.finish_chip_attempt(attempt, sent);
             if error.starts_with("CONTA_RESTRITA:") {
-                let _ = db.set_chip_restriction(chip_id, "banido", "9999-12-31 23:59:59");
+                let _ = db.auto_ban_chip(chip_id, AUTO_BAN_HOURS);
             }
             let _ = db.finish_confirmation(company, &key, sent, &error);
             // A trava do aparelho foi para o spawn_blocking e solta no fim dele, antes da pausa.
@@ -3326,7 +3400,7 @@ impl Dispatcher {
             let (sent, error) = match result { Ok(Ok(())) => (true, String::new()), Ok(Err(e)) => (false, e), Err(e) => (false, e.to_string()) };
             let _ = db.finish_chip_attempt(attempt, sent);
             if error.starts_with("CONTA_RESTRITA:") {
-                let _ = db.set_chip_restriction(chip_id, "banido", "9999-12-31 23:59:59");
+                let _ = db.auto_ban_chip(chip_id, AUTO_BAN_HOURS);
             }
             let status = if sent { "enviado" } else if error.starts_with("PARCIAL:") || error.starts_with("INCERTO:") { "incerto" } else { "falha" };
             let _ = db.finish_auto_reply(reply.action_id, status, &error);
@@ -3615,7 +3689,7 @@ pub async fn send_manual_message(db: Arc<Database>, device: crate::db::Device, s
         record_send_source(&db, attempt, &serial);
         if let Err(ref e) = result {
             if e.starts_with("CONTA_RESTRITA:") {
-                let _ = db.set_chip_restriction(chip.id, "banido", "9999-12-31 23:59:59");
+                let _ = db.auto_ban_chip(chip.id, AUTO_BAN_HOURS);
             }
         }
         if let Err(e) = db.finish_chip_attempt(attempt, result.is_ok()) {
@@ -3740,7 +3814,7 @@ pub async fn send_cadence_message(db: Arc<Database>, device: crate::db::Device, 
         record_send_source(&db, attempt, &serial);
         if let Err(ref e) = result {
             if e.starts_with("CONTA_RESTRITA:") {
-                let _ = db.set_chip_restriction(chip.id, "banido", "9999-12-31 23:59:59");
+                let _ = db.auto_ban_chip(chip.id, AUTO_BAN_HOURS);
             }
         }
         if ritmo_reduzido {
@@ -4845,6 +4919,107 @@ mod retomada_automatica_tests {
         assert!(!bench_before_send(&db, &campaign, &None, &a.serial, a.id, &a.name));
         assert_eq!(prontos(&campaign, &db).len(), 2);
         assert_eq!(situacao(&db, campaign.id).0, "running");
+    }
+
+    /// Item 223 (10/12): banimento automático vale 24 h e só libera depois de reconferir a tela.
+    #[test]
+    fn banimento_automatico_vence_e_libera_so_com_a_tela_reconferida() {
+        let (_, db) = banco("item223_auto_ban");
+        let a = aparelho(&db, "usb-item223-ban-a", "Celular A");
+        let campaign = campanha_rodando(&db, 9223, &["usb-item223-ban-a"]);
+        let chip = db.get_chips(a.id).remove(0);
+        let error = "CONTA_RESTRITA: WhatsApp indica conta restrita ou banida";
+        assert_eq!(settle_send_error(&db, &campaign, &None, &a.serial, a.id, Some(&a.name), error), Settled::Benched);
+        let marca = db.get_chips(a.id).remove(0);
+        assert_eq!(marca.status, "banido");
+        let ate = marca.restricted_until.clone().expect("prazo gravado");
+        assert!(ate.as_str() < "9999", "banimento automático não é para sempre: {}", ate);
+        let horas: f64 = db.conn().query_row("SELECT (julianday(?1)-julianday('now'))*24", [ate.as_str()], |r| r.get(0)).unwrap();
+        assert!((23.9..=24.1).contains(&horas), "{} h", horas);
+        // Antes do prazo: fora da fila, sem reconferir.
+        TEST_RESTRICTED_RECHECK.with(|c| c.set(Some(false)));
+        passou_a_espera(&a.serial);
+        assert!(bench_before_send(&db, &campaign, &None, &a.serial, a.id, &a.name));
+        let vencer = |db: &Database| {
+            db.conn().execute("UPDATE ESF_ChipAutoBan SET UntilAt=datetime('now','-1 minute') WHERE ChipId=?1", [chip.id]).unwrap();
+            db.conn().execute("UPDATE ESF_Chip SET RestrictedUntil=(SELECT UntilAt FROM ESF_ChipAutoBan WHERE ChipId=?1) WHERE ChipId=?1", [chip.id]).unwrap();
+        };
+        // Vencido, mas a tela ainda mostra a conta restrita: mais 24 h fora.
+        vencer(&db);
+        TEST_RESTRICTED_RECHECK.with(|c| c.set(Some(true)));
+        passou_a_espera(&a.serial);
+        assert!(bench_before_send(&db, &campaign, &None, &a.serial, a.id, &a.name));
+        assert!(!db.auto_ban_due(chip.id), "prazo renovado");
+        // Vencido e sem conseguir conferir a tela: continua fora.
+        vencer(&db);
+        TEST_RESTRICTED_RECHECK.with(|c| c.set(None));
+        passou_a_espera(&a.serial);
+        assert!(bench_before_send(&db, &campaign, &None, &a.serial, a.id, &a.name));
+        assert_eq!(db.get_chips(a.id).remove(0).status, "banido");
+        // Vencido e a tela sem o aviso: volta à fila.
+        TEST_RESTRICTED_RECHECK.with(|c| c.set(Some(false)));
+        passou_a_espera(&a.serial);
+        assert!(!bench_before_send(&db, &campaign, &None, &a.serial, a.id, &a.name));
+        let livre = db.get_chips(a.id).remove(0);
+        assert_eq!((livre.status.as_str(), livre.restricted_until), ("livre", None));
+        TEST_RESTRICTED_RECHECK.with(|c| c.set(None));
+    }
+
+    /// Item 223 (10/12): banimento manual continua para sempre; o automático nunca o toca.
+    #[test]
+    fn banimento_manual_nao_vence_nem_e_trocado_pelo_automatico() {
+        let (_, db) = banco("item223_ban_manual");
+        let a = aparelho(&db, "usb-item223-ban-m", "Celular M");
+        let campaign = campanha_rodando(&db, 9224, &["usb-item223-ban-m"]);
+        let chip = db.get_chips(a.id).remove(0);
+        db.set_chip_restriction(chip.id, "banido", "9999-12-31 23:59:59").unwrap();
+        db.auto_ban_chip(chip.id, AUTO_BAN_HOURS).unwrap();
+        assert_eq!(db.get_chips(a.id).remove(0).restricted_until.as_deref(), Some("9999-12-31 23:59:59"));
+        assert!(!db.auto_ban_due(chip.id));
+        assert!(!db.release_auto_ban(chip.id).unwrap());
+        TEST_RESTRICTED_RECHECK.with(|c| c.set(Some(false)));
+        passou_a_espera(&a.serial);
+        assert!(bench_before_send(&db, &campaign, &None, &a.serial, a.id, &a.name), "manual só sai na tela Aparelhos");
+        TEST_RESTRICTED_RECHECK.with(|c| c.set(None));
+        assert_eq!(db.get_chips(a.id).remove(0).status, "banido");
+    }
+
+    /// Item 223 (10/12): conversa que não abriu não pune o aparelho; o número sai em 2 aparelhos.
+    #[test]
+    fn conversa_que_nao_abriu_nao_conta_falha_seguida_do_aparelho() {
+        let miss = "A conversa com 5566997108454 não abriu: o número não apareceu na busca do WhatsApp";
+        assert_eq!(NUMBER_MISS_DEVICES, 2);
+        let device = 922301;
+        for _ in 0..10 { assert!(!note_dry_failure(device, true, Some(miss)), "número ruim não tira o aparelho da vez"); }
+        // Falhas do aparelho continuam contando, e a do número no meio não zera a sequência.
+        assert!(!note_dry_failure(device, true, Some("APARELHO: agente sem resposta")));
+        assert!(!note_dry_failure(device, true, Some(miss)));
+        assert!(!note_dry_failure(device, true, Some("APARELHO: agente sem resposta")));
+        assert!(note_dry_failure(device, true, Some("APARELHO: agente sem resposta")));
+    }
+
+    /// Item 223 (10/12): a pausa de proteção só vale quando algo foi digitado na conversa.
+    #[test]
+    fn tentativa_sem_digitar_nao_paga_a_pausa_de_protecao() {
+        let d = 120_000;
+        assert_eq!(protection_pause_ms(&SendOutcome::Sent, true, false, d), d);
+        assert_eq!(protection_pause_ms(&SendOutcome::SendFailed("PARCIAL: 2 de 5".into()), true, false, d), d);
+        assert_eq!(protection_pause_ms(&SendOutcome::SendFailed("INCERTO: parte 3".into()), true, true, d), d);
+        assert_eq!(protection_pause_ms(&SendOutcome::SendFailed("A conversa com 55 não abriu".into()), true, true, d), NO_TYPING_PAUSE_MS);
+        assert_eq!(protection_pause_ms(&SendOutcome::SendFailed("Mensagem cita valores (proibido)".into()), false, false, d), NO_TYPING_PAUSE_MS);
+        assert_eq!(protection_pause_ms(&SendOutcome::SendFailed("O botão Enviar não respondeu".into()), true, false, d), d);
+        assert_eq!(protection_pause_ms(&SendOutcome::SendFailed("x".into()), false, true, 1_000), 1_000);
+    }
+
+    /// Item 223 (10/12): contato barrado antes de reservar o chip deixa o motivo no registro.
+    #[test]
+    fn contato_barrado_antes_do_envio_vai_para_o_registro() {
+        let nota = barred_before_send_note("JANAINA - GAPY", 8072, "Mensagem cita valores (proibido)");
+        assert!(nota.contains("#8072") && nota.contains("Mensagem cita valores") && nota.contains("JANAINA - GAPY"), "{}", nota);
+        let (_, db) = banco("item223_registro");
+        db.queue_add_log(1, "warning", "Disparador", &nota);
+        let gravado: i64 = db.conn().query_row("SELECT count(*) FROM ESF_AuditLog WHERE Message LIKE '%barrado antes do envio%'", [], |r| r.get(0)).unwrap();
+        assert_eq!(gravado, 1);
     }
 
     #[test]

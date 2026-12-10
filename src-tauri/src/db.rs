@@ -1269,6 +1269,7 @@ impl Database {
             EventId TEXT PRIMARY KEY, DeviceId INTEGER NOT NULL, PhoneDigits TEXT NOT NULL, ReceivedAt TEXT NOT NULL
         ); CREATE INDEX IF NOT EXISTS idx_reply_device_phone ON ESF_ReplyInbound(DeviceId,PhoneDigits,ReceivedAt);
         CREATE TABLE IF NOT EXISTS ESF_ReplyBrake (ChipId INTEGER PRIMARY KEY, UntilAt TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS ESF_ChipAutoBan (ChipId INTEGER PRIMARY KEY, UntilAt TEXT NOT NULL, CreatedAt TEXT NOT NULL DEFAULT (datetime('now')));
         CREATE TABLE IF NOT EXISTS ESF_ReplyCapture (DeviceId INTEGER PRIMARY KEY, Available INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS ESF_NetworkExtra (AttemptId INTEGER PRIMARY KEY, Extra INTEGER NOT NULL, CreatedAt TEXT NOT NULL DEFAULT (datetime('now')));")?;
         // Texto da resposta (notificação do WhatsApp): base do "WhatsApp retorno" ao negociador.
@@ -4113,6 +4114,48 @@ impl Database {
         Ok(())
     }
 
+    /// Item 223 (10/12): banimento automático (tela de conta restrita no envio) vale `hours` horas, não
+    /// para sempre; o prazo fica em `ESF_ChipAutoBan` para separar do banimento manual, que nunca é
+    /// tocado aqui (chip já banido à mão ou restrito por outro motivo continua como está).
+    pub fn auto_ban_chip(&self, chip_id: i32, hours: i64) -> Result<(), String> {
+        let conn = self.conn();
+        let until: String = conn.query_row("SELECT datetime('now',?1)", params![format!("+{} hours", hours)], |r| r.get(0)).map_err(|e| e.to_string())?;
+        let changed = conn.execute(
+            "UPDATE ESF_Chip SET Status='banido', RestrictedUntil=?1 WHERE ChipId=?2 AND ExcluidoEm IS NULL
+               AND ((Status='livre' AND RestrictedUntil IS NULL)
+                    OR (Status='banido' AND RestrictedUntil=(SELECT UntilAt FROM ESF_ChipAutoBan WHERE ChipId=?2)))",
+            params![until, chip_id],
+        ).map_err(|e| e.to_string())?;
+        if changed > 0 {
+            conn.execute("INSERT INTO ESF_ChipAutoBan(ChipId,UntilAt) VALUES (?1,?2) ON CONFLICT(ChipId) DO UPDATE SET UntilAt=excluded.UntilAt, CreatedAt=datetime('now')",
+                params![chip_id, until]).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        // Já fora do envio por outra marca (manual): continua fora, nada a gravar.
+        let out: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM ESF_Chip WHERE ChipId=?1 AND ExcluidoEm IS NULL AND (Status<>'livre' OR RestrictedUntil IS NOT NULL))",
+            params![chip_id], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if out { Ok(()) } else { Err("chip não encontrado".into()) }
+    }
+
+    /// Banimento automático vencido (o prazo passou e a marca do chip ainda é a automática)?
+    pub fn auto_ban_due(&self, chip_id: i32) -> bool {
+        self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM ESF_Chip c JOIN ESF_ChipAutoBan b ON b.ChipId=c.ChipId
+              WHERE c.ChipId=?1 AND c.Status='banido' AND c.RestrictedUntil=b.UntilAt AND b.UntilAt<=datetime('now'))",
+            params![chip_id], |r| r.get(0)).unwrap_or(false)
+    }
+
+    /// Libera o chip de um banimento automático vencido (só a marca automática; manual nunca).
+    pub fn release_auto_ban(&self, chip_id: i32) -> Result<bool, String> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE ESF_Chip SET Status='livre', RestrictedUntil=NULL WHERE ChipId=?1 AND Status='banido'
+               AND RestrictedUntil=(SELECT UntilAt FROM ESF_ChipAutoBan WHERE ChipId=?1)",
+            params![chip_id]).map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM ESF_ChipAutoBan WHERE ChipId=?1", params![chip_id]).map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
+
     pub fn move_chip(&self, chip_id: i32, target_device_id: i32) -> Result<(), String> {
         self.conn().execute(
             "UPDATE ESF_Chip SET DeviceId=?1 WHERE ChipId=?2 AND ExcluidoEm IS NULL;",
@@ -4514,7 +4557,8 @@ impl Database {
             Ok(Contact {
                 id: row.get(0)?,
                 campaign_id: row.get(1)?,
-                contact_name: row.get(2)?,
+                // Item 223: sem CNPJ/número na frente do nome (IA, {nome} e trava de valores).
+                contact_name: crate::body_vars::strip_document_prefix(&row.get::<_, String>(2)?),
                 phone: row.get(3)?,
                 status: row.get(4)?,
                 sent_at: row.get(5)?,
