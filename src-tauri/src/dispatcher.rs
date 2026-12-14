@@ -3457,6 +3457,7 @@ impl Dispatcher {
             };
             let db2 = db.clone();
             let device2 = device.clone();
+            let serial_ban = serial.clone();
             let result = spawn_blocking(move || {
                 let _network_guard = network_guard;
                 let _device_guard = _guard;
@@ -3469,7 +3470,7 @@ impl Dispatcher {
             let (sent, error) = match result { Ok(Ok(())) => (true, String::new()), Ok(Err(e)) => (false, e), Err(e) => (false, e.to_string()) };
             let _ = db.finish_chip_attempt(attempt, sent);
             if error.starts_with("CONTA_RESTRITA:") {
-                let _ = restricted_whatsapp(&db, device.id, &serial, chip_id);
+                let _ = restricted_whatsapp(&db, device.id, &serial_ban, chip_id);
             }
             let _ = db.finish_confirmation(company, &key, sent, &error);
             // A trava do aparelho foi para o spawn_blocking e solta no fim dele, antes da pausa.
@@ -3521,6 +3522,7 @@ impl Dispatcher {
             let db2 = db.clone();
             let device2 = device.clone();
             let (phone, text, package, user) = (reply.phone.clone(), reply.text.clone(), reply.package.clone(), reply.user);
+            let serial_ban = serial.clone();
             let result = spawn_blocking(move || {
                 let _network_guard = network_guard;
                 let _device_guard = _guard;
@@ -3533,7 +3535,7 @@ impl Dispatcher {
             let (sent, error) = match result { Ok(Ok(())) => (true, String::new()), Ok(Err(e)) => (false, e), Err(e) => (false, e.to_string()) };
             let _ = db.finish_chip_attempt(attempt, sent);
             if error.starts_with("CONTA_RESTRITA:") {
-                let _ = restricted_whatsapp(&db, device.id, &serial, chip_id);
+                let _ = restricted_whatsapp(&db, device.id, &serial_ban, chip_id);
             }
             let status = if sent { "enviado" } else if error.starts_with("PARCIAL:") || error.starts_with("INCERTO:") { "incerto" } else { "falha" };
             let _ = db.finish_auto_reply(reply.action_id, status, &error);
