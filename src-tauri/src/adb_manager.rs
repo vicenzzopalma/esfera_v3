@@ -2097,10 +2097,11 @@ impl AdbManager {
             .args(["-s", &target_serial, "shell", "pkill -f scrcpy"])
             .output_timeout(Duration::from_secs(8));
 
-        // Parâmetros de Inicialização Ultra-Rápida e Baixa Latência
-        let max_size = if is_wireless { "1024" } else { "1280" };
-        let fps = "60";
-        let bitrate = if is_wireless { "3M" } else { "8M" };
+        // Pelo Wi-Fi (dono 14/12: o "Ao vivo" demorava a abrir): imagem menor, 30 quadros e 2 Mb/s
+        // chegam mais rápido e não disputam a rede com o disparo; pelo USB continua a qualidade alta.
+        let max_size = if is_wireless { "800" } else { "1280" };
+        let fps = if is_wireless { "30" } else { "60" };
+        let bitrate = if is_wireless { "2M" } else { "8M" };
 
         let mut cmd = create_cmd("scrcpy");
         cmd.args([
