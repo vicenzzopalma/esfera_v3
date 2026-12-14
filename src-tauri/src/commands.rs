@@ -236,7 +236,7 @@ pub fn create_company(
     state.db.create_company_with_user_limit(&name, device_limit, user_limit)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_company(
     state: State<'_, AppState>,
     token: String,
@@ -1126,7 +1126,7 @@ pub async fn get_devices(state: State<'_, AppState>, token: String, company_id: 
     }).await.map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_hpc_capabilities(state: State<'_, AppState>, token: String) -> Result<crate::adb_manager::EsferaHardwareCaps, String> {
     validate_session(&state.sessions, &token)?;
     Ok(AdbManager::get_hardware_capabilities())
@@ -1179,7 +1179,7 @@ pub fn spintax_combinations(state: State<'_, AppState>, token: String, text: Str
 
 /// Instala o daemon kernel-level (device-agent) em um aparelho via ADB:
 /// envia o binário + scripts para /data/adb/earlypoint e executa o instalador.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn install_kernel_agent(
     state: State<'_, AppState>,
     token: String,
@@ -1283,7 +1283,7 @@ pub fn install_kernel_agent(
     ))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_hardware_uuid(state: State<'_, AppState>, token: String) -> Result<String, String> {
     validate_session(&state.sessions, &token)?;
     Ok(AdbManager::get_hardware_uuid())
@@ -1606,7 +1606,7 @@ pub async fn pair_and_connect_adb_device(
     }).await.map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn disconnect_adb_device(state: State<'_, AppState>, token: String, serial: String) -> Result<String, String> {
     authorize_device_serial(&state, &token, &serial)?;
     let result = AdbManager::disconnect_device(&serial)?;
@@ -1631,7 +1631,7 @@ pub fn delete_device(state: State<'_, AppState>, token: String, serial: String) 
     db.delete_device(&serial)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_device(state: State<'_, AppState>, token: String, mut device: Device) -> Result<(), String> {
     let session = validate_session(&state.sessions, &token)?;
     check_company_access(&session, device.company_id)?;
@@ -1780,7 +1780,7 @@ pub fn optimize_device(state: State<'_, AppState>, token: String, serial: String
     Ok(results.join("\n"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_device_ip(state: State<'_, AppState>, token: String, serial: String) -> Result<String, String> {
     authorize_device_serial(&state, &token, &serial)?;
     AdbManager::get_device_wifi_ip(&serial)
@@ -2223,7 +2223,10 @@ pub fn update_chip_status(
 ) -> Result<(), String> {
     authorize_chip(&state, &token, chip_id)?;
     let db = &state.db;
-    db.update_chip_status(chip_id, &status)
+    db.update_chip_status(chip_id, &status)?;
+    // Chip liberado na tela Aparelhos: os WhatsApp banidos do aparelho voltam junto.
+    if status == "livre" { db.clear_whatsapp_bans_of_chip(chip_id)?; }
+    Ok(())
 }
 
 #[tauri::command]
@@ -2251,7 +2254,8 @@ pub fn set_chip_restriction(
 pub fn confirm_chip_release(state: State<'_, AppState>, token: String, chip_id: i32) -> Result<(), String> {
     authorize_chip(&state, &token, chip_id)?;
     let db = &state.db;
-    db.confirm_chip_release(chip_id)
+    db.confirm_chip_release(chip_id)?;
+    db.clear_whatsapp_bans_of_chip(chip_id)
 }
 
 #[tauri::command]
@@ -3598,7 +3602,7 @@ pub async fn force_adb_connect_device(
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn inject_all_devices_immunity(token: String, state: State<'_, AppState>) -> Result<String, String> {
     let session = validate_session(&state.sessions, &token)?;
     if session.role != "master" && session.role != "gestor" { return Err("Apenas gestores podem executar esta operacao.".into()); }
@@ -3668,7 +3672,7 @@ pub fn inject_all_devices_immunity(token: String, state: State<'_, AppState>) ->
     ))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn inject_single_device_immunity(state: State<'_, AppState>, token: String, serial: String) -> Result<String, String> {
     authorize_device_serial(&state, &token, &serial)?;
     let s = serial.clone();
@@ -4430,7 +4434,7 @@ pub async fn gemini_web_logout(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reset_campaign_contacts(state: State<'_, AppState>, token: String, campaign_id: i32) -> Result<usize, String> {
     let session = validate_session(&state.sessions, &token)?;
     let company_id = state.db.get_campaign_company_id(campaign_id)
@@ -5987,7 +5991,7 @@ pub fn get_devices_with_active_user_map(
     Ok(state.db.get_devices_with_active_user_map(target_company))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn configure_device_proxy_and_antiban(
     state: State<'_, AppState>,
     token: String,
@@ -6395,7 +6399,7 @@ pub async fn trigger_manual_intent_bezier_dispatch(
     crate::dispatcher::send_manual_message(state.db.clone(), device, serial, phone, parts).await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn clear_device_temporary_contacts(
     state: State<'_, AppState>,
     token: String,

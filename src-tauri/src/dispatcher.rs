@@ -119,6 +119,34 @@ fn chip_out_of_queue(chip: &crate::db::Chip) -> bool {
     chip.status != "livre" || chip.restricted_until.is_some()
 }
 
+/// WhatsApp do envio quando o aparelho tem algum WhatsApp banido (dono 14/12): o primeiro WhatsApp
+/// instalado que não está banido. Sem banimento (ou sem ler a lista), None = o que estiver aberto.
+fn whatsapp_for_send(db: &Database, device_id: i32, serial: &str) -> Option<&'static str> {
+    let banned = db.banned_whatsapps(device_id);
+    if banned.is_empty() { return None; }
+    let installed = AdbManager::installed_whatsapps(serial);
+    allowed_whatsapps(&installed, &banned).into_iter().next().map(|(p, _)| p)
+}
+
+/// WhatsApp instalados que não estão banidos.
+fn allowed_whatsapps(installed: &[(&'static str, u32)], banned: &[(String, u32)]) -> Vec<(&'static str, u32)> {
+    installed.iter().copied().filter(|(p, u)| !banned.iter().any(|(bp, bu)| bp == p && bu == u)).collect()
+}
+
+/// Conta restrita/banida no WhatsApp `last_send_target` do aparelho: só esse WhatsApp sai (24 h). O chip
+/// (o aparelho inteiro) só sai da fila se nenhum outro WhatsApp do aparelho estiver livre. Devolve o
+/// WhatsApp que continua, se houver.
+fn restricted_whatsapp(db: &Database, device_id: i32, serial: &str, chip_id: i32) -> Option<String> {
+    let (pkg, user) = AdbManager::last_send_target(serial).unwrap_or((AdbManager::DEFAULT_WHATSAPP_PACKAGE, 0));
+    let _ = db.ban_whatsapp(device_id, pkg, user, AUTO_BAN_HOURS, "conta restrita ou banida");
+    let installed = AdbManager::installed_whatsapps(serial);
+    let left = allowed_whatsapps(&installed, &db.banned_whatsapps(device_id));
+    match left.first() {
+        Some((p, u)) => Some(if *u > 0 { format!("{} (usuário {})", p, u) } else { p.to_string() }),
+        None => { let _ = db.auto_ban_chip(chip_id, AUTO_BAN_HOURS); None }
+    }
+}
+
 /// Item 223 (10/12): prazo do banimento automático (tela de conta restrita); o manual não vence.
 pub(crate) const AUTO_BAN_HOURS: i64 = 24;
 
@@ -2228,6 +2256,16 @@ fn settle_send_error(db: &Database, campaign: &crate::db::Campaign, app_handle: 
         return Settled::Benched;
     }
     if error.starts_with("CONTA_RESTRITA:") {
+        // Dono 14/12: se outro WhatsApp do aparelho está livre, o chip não foi banido no envio e o
+        // aparelho segue por ele; só o WhatsApp restrito fica de fora.
+        if chip.as_ref().is_some_and(|c| !chip_out_of_queue(c)) && !db.banned_whatsapps(device_id).is_empty() {
+            let pkg = AdbManager::last_send_target(serial).map(|(p, _)| p).unwrap_or("WhatsApp");
+            db.queue_add_log(campaign.company_id, "warning", "Disparador", &format!(
+                "Campanha \"{}\": no aparelho {} o {} indica conta restrita ou banida e fica fora por {} h; o aparelho segue enviando pelo outro WhatsApp.",
+                campaign.name, name, pkg, AUTO_BAN_HOURS));
+            bench_device(db, campaign, app_handle, serial, 5, device_trava_notice(name, "WhatsApp restrito; trocando para o outro WhatsApp do aparelho"));
+            return Settled::Benched;
+        }
         // O chip precisa ficar marcado como banido (regravar é idempotente): sem a marca, o aparelho
         // voltaria à fila numa conta restrita. Sem conseguir gravar, falha fechada: pausa a campanha.
         let marked = match chip.as_ref() {
@@ -2692,7 +2730,12 @@ async fn dispatch_claimed_contact(
         }
         // Chip banido ou restrito no cadastro, ou descansando pelo freio de falhas: só este
         // aparelho sai da fila, sem pegar a vez na rede; a campanha segue com os outros.
-        if bench_before_send(&db_arc, &campaign, &app_handle, &serial, device_id, &target_device.name) {
+        // A reconferência da tela (adb) roda fora da tarefa async: um aparelho lento não segura os outros.
+        let (db_bench, campaign_bench, app_bench, serial_bench, name_bench) =
+            (db_arc.clone(), campaign.clone(), app_handle.clone(), serial.clone(), target_device.name.clone());
+        let benched = spawn_blocking(move || bench_before_send(&db_bench, &campaign_bench, &app_bench, &serial_bench, device_id, &name_bench))
+            .await.unwrap_or(true);
+        if benched {
             sleep(Duration::from_secs(1)).await;
             return DispatchStep::Blocked;
         }
@@ -2838,11 +2881,12 @@ async fn dispatch_claimed_contact(
                     && within_send_window()
                     && !db_last.is_opted_out(company_last, &phone2),
             );
-            let result = AdbManager::send_guarded_whatsapp_parts(&db_last, &typing_device, &serial, &phone2, &parts, &check);
+            let via = whatsapp_for_send(&db_last, device_id, &serial);
+            let result = AdbManager::send_guarded_whatsapp_parts_via(&db_last, &typing_device, &serial, &phone2, &parts, &check, via);
             record_send_source(&db_last, attempt, &serial);
             if let Err(ref e) = result {
                 if e.starts_with("CONTA_RESTRITA:") {
-                    let _ = db_last.auto_ban_chip(chip.id, AUTO_BAN_HOURS);
+                    let _ = restricted_whatsapp(&db_last, device_id, &serial, chip.id);
                 }
                 if let Some(seconds) = crate::adb_manager::restriction_secs(e) {
                     let _ = db_last.rest_chip_for_restriction(chip.id, seconds);
@@ -2878,6 +2922,7 @@ async fn dispatch_claimed_contact(
         // Falhas seguidas sem digitar nada tiram só este aparelho da vez por 5 min.
         let typed_nothing = matches!(&send_res, Ok(Err(e)) if !e.starts_with("PARADA:") && !e.starts_with("RITMO:")
             && !e.starts_with("LIMITE_CHIP:") && !e.starts_with("REDE:") && !e.starts_with("FREIO:")
+            && !device_side_miss(e) && !e.contains(AdbManager::SEM_CONVERSA) && !e.starts_with("SEM_WHATSAPP:")
             && attempt_typed_nothing(e, AdbManager::compose_touched(&failed_serial)));
         // Tela bloqueada: antes da próxima vez a tela é conferida (sem gastar contato) a cada 30 s.
         if matches!(&send_res, Ok(Err(e)) if e.starts_with(AdbManager::TELA_BLOQUEADA)) {
@@ -3255,6 +3300,19 @@ impl Dispatcher {
                 }
                 poll_delay = Duration::from_secs(2);
                 active_campaigns.sort_by_key(|c| c.id);
+                // A cada 10 min, o tempo das leituras de tela por aparelho vai para o log (dono 14/12).
+                {
+                    static LAST_DUMP_REPORT: std::sync::LazyLock<Mutex<Option<Instant>>> = std::sync::LazyLock::new(|| Mutex::new(None));
+                    let due = { let mut last = LAST_DUMP_REPORT.lock().unwrap_or_else(|e| e.into_inner());
+                        let due = last.map_or(true, |t| t.elapsed() >= Duration::from_secs(600)); if due { *last = Some(Instant::now()); } due };
+                    if due {
+                        let company = active_campaigns.first().map(|c| c.company_id).unwrap_or(1);
+                        for (serial, n, avg, max) in crate::adb_manager::take_dump_stats() {
+                            db_arc.queue_add_log(company, "info", "Leitura de tela", &format!(
+                                "Aparelho {}: {} leituras de tela nos últimos 10 min, média {} ms, maior {} ms.", serial, n, avg, max));
+                        }
+                    }
+                }
                 // Ritmo do disparo (digitação e espaçamento entre aparelhos) vem da configuração.
                 if let Ok(pace) = db_arc.dispatch_pace() {
                     AdbManager::set_typing_scale_pct(pace.typing_scale_pct as u32);
@@ -3411,7 +3469,7 @@ impl Dispatcher {
             let (sent, error) = match result { Ok(Ok(())) => (true, String::new()), Ok(Err(e)) => (false, e), Err(e) => (false, e.to_string()) };
             let _ = db.finish_chip_attempt(attempt, sent);
             if error.starts_with("CONTA_RESTRITA:") {
-                let _ = db.auto_ban_chip(chip_id, AUTO_BAN_HOURS);
+                let _ = restricted_whatsapp(&db, device.id, &serial, chip_id);
             }
             let _ = db.finish_confirmation(company, &key, sent, &error);
             // A trava do aparelho foi para o spawn_blocking e solta no fim dele, antes da pausa.
@@ -3475,7 +3533,7 @@ impl Dispatcher {
             let (sent, error) = match result { Ok(Ok(())) => (true, String::new()), Ok(Err(e)) => (false, e), Err(e) => (false, e.to_string()) };
             let _ = db.finish_chip_attempt(attempt, sent);
             if error.starts_with("CONTA_RESTRITA:") {
-                let _ = db.auto_ban_chip(chip_id, AUTO_BAN_HOURS);
+                let _ = restricted_whatsapp(&db, device.id, &serial, chip_id);
             }
             let status = if sent { "enviado" } else if error.starts_with("PARCIAL:") || error.starts_with("INCERTO:") { "incerto" } else { "falha" };
             let _ = db.finish_auto_reply(reply.action_id, status, &error);
@@ -4722,6 +4780,22 @@ mod rede_tests {
         assert!(!note_dry_attempt(950, false));
         assert!(!note_dry_attempt(950, true));
         assert!(!note_dry_attempt(950, true));
+    }
+
+    #[test]
+    fn whatsapp_banido_sai_e_o_outro_do_aparelho_continua() {
+        let instalados = vec![("com.whatsapp", 0u32), ("com.whatsapp.w4b", 0u32)];
+        // Só o WhatsApp comum banido: o Business continua.
+        let banidos = vec![("com.whatsapp".to_string(), 0u32)];
+        assert_eq!(allowed_whatsapps(&instalados, &banidos), vec![("com.whatsapp.w4b", 0)]);
+        // Clone (usuário 10) do mesmo pacote também conta como WhatsApp separado.
+        let com_clone = vec![("com.whatsapp", 0u32), ("com.whatsapp", 10u32)];
+        assert_eq!(allowed_whatsapps(&com_clone, &banidos), vec![("com.whatsapp", 10)]);
+        // Todos banidos: nada sobra e o aparelho sai da fila.
+        let todos = vec![("com.whatsapp".to_string(), 0u32), ("com.whatsapp.w4b".to_string(), 0u32)];
+        assert!(allowed_whatsapps(&instalados, &todos).is_empty());
+        assert_eq!(crate::adb_manager::installed_whatsapps_from("package:com.whatsapp\npackage:com.whatsapp.w4b\n"), vec!["com.whatsapp", "com.whatsapp.w4b"]);
+        assert_eq!(crate::adb_manager::installed_whatsapps_from("package:com.whatsapp.w4b"), vec!["com.whatsapp.w4b"]);
     }
 
     #[test]

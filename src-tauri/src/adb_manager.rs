@@ -38,6 +38,31 @@ static LAST_SEND_TARGET: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (&
 static COMPOSE_TOUCHED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
+/// Tempo das leituras de tela por aparelho desde o último resumo: (leituras, soma ms, maior ms).
+static DUMP_STATS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (u64, u64, u64)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn note_dump_time(serial: &str, ms: u64) {
+    let mut m = DUMP_STATS.lock().unwrap_or_else(|e| e.into_inner());
+    let e = m.entry(serial.to_string()).or_insert((0, 0, 0));
+    e.0 += 1; e.1 += ms; e.2 = e.2.max(ms);
+}
+
+/// Resumo das leituras de tela por aparelho (serial, leituras, média ms, maior ms) e zera a conta.
+pub fn take_dump_stats() -> Vec<(String, u64, u64, u64)> {
+    let mut m = DUMP_STATS.lock().unwrap_or_else(|e| e.into_inner());
+    let out = m.iter().map(|(s, (n, sum, max))| (s.clone(), *n, if *n > 0 { sum / n } else { 0 }, *max)).collect();
+    m.clear();
+    out
+}
+
+/// Pacotes do WhatsApp na saída de `pm list packages ... com.whatsapp` (normal e Business).
+pub(crate) fn installed_whatsapps_from(pm_output: &str) -> Vec<&'static str> {
+    AdbManager::WHATSAPP_PACKAGES.into_iter()
+        .filter(|p| pm_output.lines().any(|l| l.trim() == format!("package:{}", p)))
+        .collect()
+}
+
 /// Ritmo da digitação em % do modelo (ESF_DispatchPace); 100 até o disparo ler a configuração.
 static TYPING_SCALE_PCT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
 
@@ -4512,6 +4537,24 @@ impl AdbManager {
         if erros.is_empty() { Ok(ok.join("; ")) } else { Err(erros.into_iter().chain(ok).collect::<Vec<_>>().join("; ")) }
     }
 
+    /// Todo WhatsApp do aparelho (pacote normal ou Business, em cada usuário Android/clone). Lido uma vez
+    /// por aparelho a cada 10 min; sem leitura, devolve lista vazia (quem chama decide).
+    pub fn installed_whatsapps(serial: &str) -> Vec<(&'static str, u32)> {
+        static CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (Instant, Vec<(&'static str, u32)>)>>> =
+            std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+        if let Some((at, list)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(serial) {
+            if at.elapsed() < Duration::from_secs(600) { return list.clone(); }
+        }
+        let Ok(listed) = Self::execute_shell(serial, "pm list users", 5) else { return Vec::new(); };
+        let mut out = Vec::new();
+        for u in parse_android_users(&listed) {
+            let Ok(pkgs) = Self::execute_shell(serial, &format!("pm list packages --user {} com.whatsapp", u), 5) else { return Vec::new(); };
+            out.extend(installed_whatsapps_from(&pkgs).into_iter().map(|p| (p, u)));
+        }
+        CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(serial.to_string(), (Instant::now(), out.clone()));
+        out
+    }
+
     /// Usuários Android com algum WhatsApp instalado; sem leitura, só o principal (u0).
     fn whatsapp_users(serial: &str) -> Vec<u32> {
         let listed = Self::execute_shell(serial, "pm list users", 5).unwrap_or_default();
@@ -5600,6 +5643,15 @@ impl AdbManager {
         db: &crate::db::Database, device: &crate::db::Device, serial: &str,
         phone: &str, parts: &[String], should_continue: &dyn Fn() -> bool,
     ) -> Result<(), String> {
+        Self::send_guarded_whatsapp_parts_via(db, device, serial, phone, parts, should_continue, None)
+    }
+
+    /// Como `send_guarded_whatsapp_parts`, saindo pelo WhatsApp `package` (None = o que estiver aberto).
+    /// Dono 14/12: com um WhatsApp do aparelho banido, o disparo segue pelo outro.
+    pub(crate) fn send_guarded_whatsapp_parts_via(
+        db: &crate::db::Database, device: &crate::db::Device, serial: &str,
+        phone: &str, parts: &[String], should_continue: &dyn Fn() -> bool, package: Option<&str>,
+    ) -> Result<(), String> {
         LAST_SEND_TARGET.lock().unwrap_or_else(|e| e.into_inner()).remove(serial);
         COMPOSE_TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).remove(serial);
         let pause = |reason: String| format!("{} {}", Self::DIGITACAO_FAIL_PREFIX, reason);
@@ -5613,7 +5665,7 @@ impl AdbManager {
             .map_err(|_| pause("guarda da digitação indisponível".into()))? {
             return Err(pause(reason));
         }
-        Self::send_whatsapp_parts_observed(serial, phone, parts, None, should_continue, Some(&typing))
+        Self::send_whatsapp_parts_observed(serial, phone, parts, package, should_continue, Some(&typing))
     }
 
     /// Item 124: como `send_guarded_whatsapp_parts`, mas SÓ pelo WhatsApp `package`/`user` que disparou para o
@@ -5717,6 +5769,10 @@ impl AdbManager {
                 break;
             }
             if !in_app {
+                // Barra de notificações puxada (foco na StatusBar, .141 em 14/12): recolhe sem tocar no WhatsApp.
+                if focus_raw.contains("StatusBar") && !Self::keyguard_locked(serial) {
+                    let _ = Self::execute_shell(serial, "cmd statusbar collapse", 3);
+                }
                 let bring_fg = Self::wa_bring_fg_command(pkg, user_id);
                 let _ = Self::execute_shell(serial, &bring_fg, 3);
                 let d = Self::calculate_gaussian_delay(500, 800);
@@ -6090,6 +6146,10 @@ impl AdbManager {
                 return Err(format!("{} {}", Self::DIGITACAO_FAIL_PREFIX, reason));
             }
         }
+        // Menu de anexo aberto por cima da conversa: fecha e relê o campo antes de tocar nele.
+        let entry = if Self::dismiss_attach_menu(serial, pkg) {
+            Self::wa_entry(serial, pkg).ok_or("O campo da mensagem não está disponível depois de fechar o menu de anexo; nada foi digitado")?
+        } else { entry };
         let empty = Self::entry_empty(&entry.text);
         COMPOSE_TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).insert(serial.to_string());
         Self::soft_tap(serial, entry.cx, entry.cy)?;
@@ -6238,6 +6298,27 @@ impl AdbManager {
     }
 
     /// Fecha teclado e busca, voltando à lista de conversas.
+    /// Menu de anexo/compartilhar do WhatsApp na tela (Documento, Câmera, Galeria, Áudio...): dono 14/12,
+    /// um toque em tela velha abria esse menu na hora da busca e o aparelho saía do disparo.
+    pub(crate) fn is_attach_menu(xml: &str) -> bool {
+        let nodes = Self::ui_nodes(xml);
+        if nodes.iter().any(|n| n.rid.contains("pickfiletype") || n.rid.contains("attach_") || n.rid.ends_with(":id/attachment_picker")) {
+            return true;
+        }
+        const ROTULOS: [&str; 12] = ["Documento", "Câmera", "Galeria", "Áudio", "Localização", "Enquete",
+            "Document", "Camera", "Gallery", "Audio", "Location", "Poll"];
+        nodes.iter().filter(|n| ROTULOS.iter().any(|r| n.text.trim() == *r)).count() >= 3
+    }
+
+    /// Fecha o menu de anexo, se aberto (voltar fecha só o menu, sem sair do WhatsApp). True = havia menu.
+    fn dismiss_attach_menu(serial: &str, pkg: &str) -> bool {
+        if !Self::is_attach_menu(&Self::ui_dump(serial)) { return false; }
+        println!("[BUSCA] Menu de anexo aberto em {}: fechando e repetindo.", serial);
+        Self::wa_key_without_leaving(serial, pkg, 4, false);
+        std::thread::sleep(Duration::from_millis(500));
+        true
+    }
+
     fn wa_close_search(serial: &str, pkg: &str) {
         let search_id = format!("{}:id/search_input", pkg);
         Self::close_search_steps(
@@ -6296,6 +6377,7 @@ impl AdbManager {
     ) -> Result<bool, String> {
         let _ = (screen_w, screen_h);
         let search_id = format!("{}:id/search_input", pkg);
+        Self::dismiss_attach_menu(serial, pkg);
         let is_bar = |n: &UiNode| n.rid == format!("{}:id/search_text", pkg) || n.rid == format!("{}:id/my_search_bar", pkg);
         let mut nodes = Self::ui_nodes(&Self::ui_dump(serial));
         if !nodes.iter().any(|n| is_bar(n) || n.rid == search_id) {
@@ -6358,24 +6440,35 @@ impl AdbManager {
         };
         match hit {
             Some((x, y)) => {
-                Self::soft_tap(serial, x, y)?;
-                let d = Self::calculate_gaussian_delay(1100, 1600);
-                std::thread::sleep(Duration::from_millis(d as u64));
-                // Ap3 (w4b), 30/11: a busca dizia OK e a tela ficava na lista de conversas. Só é OK com a
-                // conversa aberta (cabeçalho ou campo de mensagem, sem o campo da busca); senão, um 2º toque.
-                for tentativa in 0..2 {
+                // Dono 14/12: relê a tela logo antes de tocar (com o adb lento, a posição lida antes já não
+                // vale) e, se um toque abriu o menu de anexo ou outra tela, fecha e tenta de novo.
+                let mut ponto = Self::search_open_point(&Self::ui_nodes(&Self::ui_dump(serial)), digits, tail).unwrap_or((x, y));
+                for tentativa in 0..3 {
+                    Self::soft_tap(serial, ponto.0, ponto.1)?;
+                    std::thread::sleep(Duration::from_millis(Self::calculate_gaussian_delay(1100, 1600) as u64));
+                    // Ap3 (w4b), 30/11: só é OK com a conversa aberta (cabeçalho ou campo de mensagem, sem a busca).
                     let deadline = Instant::now() + Duration::from_secs(4);
                     while Instant::now() < deadline {
                         if Self::conversation_opened(&Self::ui_dump(serial), pkg) { return Ok(true); }
                         std::thread::sleep(Duration::from_millis(400));
                     }
-                    if tentativa == 0 {
-                        println!("[BUSCA] Toquei no resultado de {} e a conversa não abriu; tocando de novo.", digits);
-                        Self::soft_tap(serial, x, y)?;
-                        std::thread::sleep(Duration::from_millis(Self::calculate_gaussian_delay(1100, 1600) as u64));
+                    if tentativa == 2 { break; }
+                    Self::dismiss_attach_menu(serial, pkg);
+                    match Self::search_open_point(&Self::ui_nodes(&Self::ui_dump(serial)), digits, tail) {
+                        Some(p) => ponto = p,
+                        // Resultado sumiu da tela (outra tela por cima): sem tocar às cegas.
+                        None => break,
                     }
+                    println!("[BUSCA] Toquei no resultado de {} e a conversa não abriu; relendo a tela e tocando de novo.", digits);
                 }
                 println!("[BUSCA] A conversa de {} não abriu depois de tocar no resultado.", digits);
+                // .138, 14/12: o toque caiu em "Convidar" (número sem WhatsApp): volta e marca o número.
+                if Self::wa_focus(serial).contains("Invite") {
+                    Self::wa_key_without_leaving(serial, pkg, 4, true);
+                    std::thread::sleep(Duration::from_millis(500));
+                    Self::wa_close_search(serial, pkg);
+                    return Err(format!("SEM_WHATSAPP: o número {} abriu o convite por SMS (sem WhatsApp)", digits));
+                }
                 // Ap2, 03/12: o toque abriu o aviso de conta restringida (não inicia conversa nova).
                 if let Some(seconds) = Self::temporary_restriction_secs(&Self::ui_dump(serial)) {
                     Self::wa_key_without_leaving(serial, pkg, 4, true);
@@ -6576,7 +6669,15 @@ impl AdbManager {
         }
     }
 
+    /// Leitura da tela com o tempo anotado por aparelho (dono 14/12: medir quanto cada leitura leva).
     fn ui_dump_until(serial: &str, deadline: Instant) -> String {
+        let started = Instant::now();
+        let xml = Self::ui_dump_until_raw(serial, deadline);
+        note_dump_time(serial, started.elapsed().as_millis() as u64);
+        xml
+    }
+
+    fn ui_dump_until_raw(serial: &str, deadline: Instant) -> String {
         let skip = UI_DUMP_AGENT_DOWN.lock().ok().and_then(|m| m.get(serial).copied())
             .map(|t| t.elapsed() < Duration::from_secs(60)).unwrap_or(false);
         if !skip {
@@ -7999,6 +8100,16 @@ fn keep_awake_to_restore(all: Vec<(String, KeepAwakeOriginal)>, keep: &std::coll
 #[cfg(test)]
 mod tela_do_disparo_tests {
     use super::*;
+
+    #[test]
+    fn menu_de_anexo_e_reconhecido_e_conversa_nao() {
+        let menu = r#"<hierarchy><node resource-id="" class="android.widget.TextView" text="Documento" bounds="[0,0][10,10]"></node><node resource-id="" class="android.widget.TextView" text="Câmera" bounds="[0,0][10,10]"></node><node resource-id="" class="android.widget.TextView" text="Galeria" bounds="[0,0][10,10]"></node></hierarchy>"#;
+        assert!(AdbManager::is_attach_menu(menu));
+        let picker = r#"<hierarchy><node resource-id="com.whatsapp.w4b:id/pickfiletype_gallery" class="android.widget.Button" text="" bounds="[0,0][10,10]"></node></hierarchy>"#;
+        assert!(AdbManager::is_attach_menu(picker));
+        let conversa = r#"<hierarchy><node resource-id="com.whatsapp:id/conversation_contact_name" class="android.widget.TextView" text="Esfera 5511999990000" bounds="[0,0][10,10]"></node><node resource-id="com.whatsapp:id/entry" class="android.widget.EditText" text="Galeria" bounds="[0,0][10,10]"></node></hierarchy>"#;
+        assert!(!AdbManager::is_attach_menu(conversa));
+    }
 
     #[test]
     fn etapas_do_envio_viram_detalhe_legivel() {

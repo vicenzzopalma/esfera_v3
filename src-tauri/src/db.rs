@@ -1265,6 +1265,12 @@ impl Database {
             StartSpacingMaxSec INTEGER NOT NULL DEFAULT 0,
             UpdatedAt TEXT NOT NULL DEFAULT (datetime('now'))
         ); INSERT OR IGNORE INTO ESF_DispatchPace(Id) VALUES(1);")?;
+        // Dono 14/12: banimento por WhatsApp (pacote + usuário Android) do aparelho, não do aparelho todo.
+        self.conn().execute_batch("CREATE TABLE IF NOT EXISTS ESF_WaBan (
+            DeviceId INTEGER NOT NULL, Package TEXT NOT NULL, User INTEGER NOT NULL,
+            UntilAt TEXT NOT NULL, Reason TEXT NOT NULL DEFAULT '', CreatedAt TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (DeviceId, Package, User)
+        );")?;
         self.conn().execute_batch("CREATE TABLE IF NOT EXISTS ESF_ReplyInbound (
             EventId TEXT PRIMARY KEY, DeviceId INTEGER NOT NULL, PhoneDigits TEXT NOT NULL, ReceivedAt TEXT NOT NULL
         ); CREATE INDEX IF NOT EXISTS idx_reply_device_phone ON ESF_ReplyInbound(DeviceId,PhoneDigits,ReceivedAt);
@@ -4090,6 +4096,28 @@ impl Database {
         })).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
     }
 
+    /// Marca um WhatsApp do aparelho (pacote + usuário) como restrito/banido por `hours`.
+    pub fn ban_whatsapp(&self, device_id: i32, package: &str, user: u32, hours: i64, reason: &str) -> Result<(), String> {
+        self.conn().execute(
+            "INSERT INTO ESF_WaBan(DeviceId,Package,User,UntilAt,Reason) VALUES (?1,?2,?3,datetime('now',?4),?5)
+             ON CONFLICT(DeviceId,Package,User) DO UPDATE SET UntilAt=excluded.UntilAt, Reason=excluded.Reason, CreatedAt=datetime('now')",
+            params![device_id, package, user, format!("{:+} hours", hours), reason]).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// WhatsApp do aparelho ainda banidos (prazo não vencido).
+    pub fn banned_whatsapps(&self, device_id: i32) -> Vec<(String, u32)> {
+        let conn = self.conn();
+        let Ok(mut stmt) = conn.prepare("SELECT Package, User FROM ESF_WaBan WHERE DeviceId=?1 AND UntilAt>datetime('now')") else { return Vec::new(); };
+        stmt.query_map(params![device_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))
+            .map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
+    }
+
+    /// Liberar o chip na tela Aparelhos também libera os WhatsApp do aparelho.
+    pub fn clear_whatsapp_bans_of_chip(&self, chip_id: i32) -> Result<(), String> {
+        self.conn().execute("DELETE FROM ESF_WaBan WHERE DeviceId=(SELECT DeviceId FROM ESF_Chip WHERE ChipId=?1)", params![chip_id])
+            .map(|_| ()).map_err(|e| e.to_string())
+    }
+
     pub fn update_chip_status(&self, chip_id: i32, status: &str) -> Result<(), String> {
         self.conn().execute(
             "UPDATE ESF_Chip SET Status = ?1 WHERE ChipId = ?2 AND ExcluidoEm IS NULL;",
@@ -6391,6 +6419,23 @@ impl Database {
 #[cfg(test)]
 mod tela_do_disparo_db_tests {
     use super::*;
+
+    #[test]
+    fn whatsapp_banido_fica_no_banco_e_sai_ao_liberar_o_chip() {
+        let path = std::env::temp_dir().join(format!("esfera_waban_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
+        db.conn().execute("INSERT INTO ESF_Device(AdbDeviceId,DeviceName,CompanyId) VALUES('usb-w','W',1)", []).unwrap();
+        let dev: i32 = db.conn().query_row("SELECT rowid FROM ESF_Device WHERE AdbDeviceId='usb-w'", [], |r| r.get(0)).unwrap();
+        db.conn().execute("INSERT INTO ESF_Chip(DeviceId,PhoneNumber,ChipName,Status) VALUES(?1,'11999990000','c','livre')", params![dev]).unwrap();
+        let chip: i32 = db.conn().query_row("SELECT ChipId FROM ESF_Chip WHERE DeviceId=?1", params![dev], |r| r.get(0)).unwrap();
+        db.ban_whatsapp(dev, "com.whatsapp", 0, 24, "teste").unwrap();
+        assert_eq!(db.banned_whatsapps(dev), vec![("com.whatsapp".to_string(), 0)]);
+        db.ban_whatsapp(dev, "com.whatsapp.w4b", 0, -1, "vencido").unwrap();
+        assert_eq!(db.banned_whatsapps(dev).len(), 1, "prazo vencido não conta");
+        db.clear_whatsapp_bans_of_chip(chip).unwrap();
+        assert!(db.banned_whatsapps(dev).is_empty());
+    }
 
     #[test]
     fn aparelhos_do_disparo_sao_os_de_campanha_rodando_ou_pausada() {
