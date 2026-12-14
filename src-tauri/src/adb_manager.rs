@@ -5771,7 +5771,7 @@ impl AdbManager {
             }
             if !in_app {
                 // Barra de notificações puxada (foco na StatusBar, .141 em 14/12): recolhe sem tocar no WhatsApp.
-                if focus_raw.contains("StatusBar") && !Self::keyguard_locked(serial) {
+                if (focus_raw.contains("StatusBar") || focus_raw.contains("NotificationShade")) && !Self::keyguard_locked(serial) {
                     let _ = Self::execute_shell(serial, "cmd statusbar collapse", 3);
                 }
                 let bring_fg = Self::wa_bring_fg_command(pkg, user_id);
