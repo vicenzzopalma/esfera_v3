@@ -161,6 +161,7 @@ def montar_parser() -> argparse.ArgumentParser:
     rc.add_argument("--aparelhos", help="ids separados por vírgula")
     rc.add_argument("--modelo15d")
     rc.add_argument("--modelo30d")
+    rc.add_argument("--max-atraso30d", type=int, help="maior atraso em dias que recebe o aviso de 30 dias (0 = sem limite)")
     rc.add_argument("--confirmar", action="store_true", help="exigido para ligar o envio real")
 
     a = sub.add_parser("aparelho", help="aparelhos").add_subparsers(dest="acao", required=True)
@@ -248,7 +249,8 @@ def executar(a, cli: Cliente):
         if acao == "config":
             sim = {"sim": True, "nao": False, None: None}
             corpo = {"ativa": sim[a.ativa], "simulacao": sim[a.simulacao], "modo30d": a.modo30d,
-                     "aparelhos": _lista(a.aparelhos), "modelo15d": a.modelo15d, "modelo30d": a.modelo30d}
+                     "aparelhos": _lista(a.aparelhos), "modelo15d": a.modelo15d, "modelo30d": a.modelo30d,
+                     "maxAtraso30d": a.max_atraso30d}
             corpo = {k: v for k, v in corpo.items() if v is not None}
             if not corpo:
                 raise SystemExit("Nada para mudar na régua.")

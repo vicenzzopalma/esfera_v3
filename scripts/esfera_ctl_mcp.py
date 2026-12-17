@@ -73,7 +73,7 @@ FERRAMENTAS = {
                              lambda c, a: c.chamar("POST", "/v1/regua/retomar", _q(a.get("confirmar")))),
     "esfera_regua_config": ("Muda a configuração da Régua (ligar envio real exige confirmar).",
                             _obj({"ativa": BOOL, "simulacao": BOOL, "modo30d": {"type": "string", "enum": ["confirm", "auto"]},
-                                  "aparelhos": LISTA, "modelo15d": STR, "modelo30d": STR, "confirmar": CONF}), True,
+                                  "aparelhos": LISTA, "modelo15d": STR, "modelo30d": STR, "maxAtraso30d": INT, "confirmar": CONF}), True,
                             lambda c, a: c.chamar("PATCH", "/v1/regua/config", _q(a.get("confirmar")), {k: v for k, v in a.items() if k != "confirmar"})),
     "esfera_regua_pular": ("Pula um item da fila da Régua.", _obj({"item": INT}, ["item"]), True,
                            lambda c, a: c.chamar("POST", f"/v1/regua/itens/{int(a['item'])}/pular")),

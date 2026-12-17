@@ -387,7 +387,7 @@ fn foto_campanha(c: &Campaign) -> Value {
 
 fn foto_regua(c: &LiveCadenceConfig) -> Value {
     json!({ "ativa": c.enabled, "simulacao": c.dry_run, "modo30d": c.mode_30d, "aparelhos": c.device_ids,
-            "modelo15d": c.template_15d, "modelo30d": c.template_30d, "empresa": c.company_id })
+            "modelo15d": c.template_15d, "modelo30d": c.template_30d, "maxAtraso30d": c.max_atraso_30d, "empresa": c.company_id })
 }
 
 fn lim(q: &HashMap<String, String>, chave: &str, padrao: i64, maximo: i64) -> i64 {
@@ -738,6 +738,8 @@ pub struct ReguaPatch {
     pub modelo_15d: Option<String>,
     #[serde(rename = "modelo30d")]
     pub modelo_30d: Option<String>,
+    #[serde(rename = "maxAtraso30d")]
+    pub max_atraso_30d: Option<i64>,
 }
 
 fn envio_real(c: &LiveCadenceConfig) -> bool { c.enabled && !c.dry_run }
@@ -767,6 +769,7 @@ async fn regua_editar<M: Motor>(State(ctx): C<M>, h: HeaderMap, Query(q): Q, cor
         if let Some(v) = p.aparelhos { c.device_ids = v; }
         if let Some(v) = p.modelo_15d { c.template_15d = v; }
         if let Some(v) = p.modelo_30d { c.template_30d = v; }
+        if let Some(v) = p.max_atraso_30d { c.max_atraso_30d = v; }
     }).await
 }
 

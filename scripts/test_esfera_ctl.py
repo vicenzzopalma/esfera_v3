@@ -120,6 +120,8 @@ class TestCli(Base):
         self.rodar("regua", "config", "--simulacao", "nao", "--confirmar")
         p = EsferaFake.pedidos[-1]
         self.assertEqual((p["caminho"], p["corpo"], p["q"]), ("/v1/regua/config", {"simulacao": False}, {"confirmar": "true"}))
+        self.rodar("regua", "config", "--max-atraso30d", "0")
+        self.assertEqual(EsferaFake.pedidos[-1]["corpo"], {"maxAtraso30d": 0})
         saida = Path(self.dir) / "t.png"
         codigo, _ = self.rodar("aparelho", "tela", "12", "--saida", str(saida))
         self.assertEqual(codigo, 0)

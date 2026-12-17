@@ -396,6 +396,8 @@ export interface LiveCadenceConfig {
   enabled: boolean;
   dryRun: boolean;
   mode30d: LiveCadenceMode30d;
+  /** Maior atraso (dias) que recebe o aviso de 30 dias; 0 = sem limite. */
+  maxAtraso30d: number;
   deviceIds: string[];
   template15d: string;
   template30d: string;

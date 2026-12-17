@@ -47,7 +47,7 @@ evento `controle` no SSE.
 | GET | `/regua` | leitura | config, contagem da fila, último ciclo |
 | GET | `/regua/fila?status=&limite=` | leitura | itens |
 | GET | `/regua/log?limite=` | leitura | registro |
-| PATCH | `/regua/config` | escrita | `ativa, simulacao, modo30d, aparelhos, modelo15d, modelo30d` |
+| PATCH | `/regua/config` | escrita | `ativa, simulacao, modo30d, aparelhos, modelo15d, modelo30d, maxAtraso30d` (0 = sem limite, ou de 30 para cima) |
 | POST | `/regua/pausar` | escrita | desliga |
 | POST | `/regua/retomar` | escrita | religa (envio real pede confirmar) |
 | POST | `/regua/itens/{id}/pular` | escrita | pula um item |

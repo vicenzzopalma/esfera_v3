@@ -935,9 +935,12 @@ fn check_before_parts<'a>(campaign_running: impl Fn() -> bool + 'a, allowed: imp
 /// campanha continua rodando. `from_ai`: o texto pronto veio da IA. Err começa com "PARADA:" (nada saiu,
 /// o contato volta para a fila sem contar falha).
 fn may_start_typing(db: &Database, campaign_id: i32, from_ai: bool) -> Result<(), String> {
-    let _ = from_ai;
     if !db.get_running_campaigns().map(|l| l.iter().any(|c| c.id == campaign_id)).unwrap_or(false) {
         return Err("PARADA: campanha não está mais rodando".into());
+    }
+    // Botão "Só enviar com texto gerado pela IA" ligado durante a espera: sem conseguir ler, segura.
+    if !from_ai && db.campaign_requires_ai(campaign_id).unwrap_or(true) {
+        return Err("PARADA: a campanha passou a exigir texto gerado pela IA".into());
     }
     Ok(())
 }
@@ -1766,6 +1769,21 @@ const AI_REQUIRED_PROVIDER_LIMIT: Duration = Duration::from_secs(95);
 const AI_REQUIRED_LIMIT: Duration = Duration::from_secs(240);
 const AI_REQUIRED_WITHOUT_AI: &str = "o botão “Só enviar com texto gerado pela IA” está ligado e “Reescrever mensagens com IA” está desligado. Ligue a IA ou desligue o botão";
 
+/// Um parágrafo do corpo reescrito por um provedor e conferido contra o aprovado. A regra leva só os itens
+/// fixos deste parágrafo: com os do corpo inteiro a IA copiava o telefone do vizinho e era recusada.
+async fn rewrite_approved_part(cfg: &crate::db::AiConfig, aprovado: &str) -> Result<String, String> {
+    let fixos = AiEngine::fixed_items(aprovado);
+    let copiar = if fixos.is_empty() { String::new() } else { format!("Copie letra por letra estes itens: {}. ", fixos.join(" | ")) };
+    let mut cfg = cfg.clone();
+    cfg.system_prompt = format!("{}\nTEXTO APROVADO, trate como notificação formal: mude só a redação, mantendo o tom e o conteúdo. \
+        {}Consequências citadas: com as mesmas palavras e sempre como algo a evitar, nunca como certeza. \
+        Não acrescente promessa, oferta, ameaça, prazo, saudação, despedida, sigla, número, link nem emoji.", cfg.system_prompt.trim(), copiar).trim().to_string();
+    let novo = AiEngine::rewrite_parts(std::slice::from_ref(&cfg), aprovado).await?.join(" ");
+    AiEngine::check_approved_text(aprovado, &novo)?;
+    if !ai_body_part_ok(aprovado, &novo) { return Err("a IA acrescentou algo fora do texto aprovado".into()); }
+    Ok(novo)
+}
+
 /// Texto deste contato gerado agora pela IA e conferido contra o aprovado. Só o corpo vai para a IA, com
 /// os marcadores ({PROCESSO}, {CPF PARCIAL}, {nome}); saudação, encerramento e os dados do contato entram
 /// aqui, no computador. Err = nenhum provedor devolveu texto que possa sair.
@@ -1775,11 +1793,6 @@ async fn ai_text_required(db: &Arc<Database>, campaign: &crate::db::Campaign, co
     let chain = spawn_blocking(move || campaign_ai_chain(&db2, &campaign2)).await.map_err(|_| "falha ao ler a configuração da IA".to_string())?;
     let base = message_parts(&base_with_name_placeholder(campaign));
     let corpo = ai_body_range(campaign, base.len()).filter(|r| !r.is_empty()).ok_or("a mensagem não tem corpo para a IA reescrever")?;
-    let pedido = base[corpo.clone()].join("\n\n");
-    let fixos = AiEngine::fixed_items(&pedido);
-    let regra = format!("TEXTO APROVADO, trate como notificação formal: mude só a redação, mantendo o tom e o conteúdo. \
-        Copie letra por letra estes itens: {}. Consequências citadas: com as mesmas palavras e sempre como algo a evitar, nunca como certeza. \
-        Não acrescente promessa, oferta, ameaça, prazo, saudação, despedida, sigla, número ou link.", fixos.join(" | "));
     let prazo = Instant::now() + AI_REQUIRED_LIMIT;
     let mut falhas: Vec<String> = Vec::new();
     for volta in 0..AI_REQUIRED_ROUNDS {
@@ -1788,18 +1801,8 @@ async fn ai_text_required(db: &Arc<Database>, campaign: &crate::db::Campaign, co
         for cfg in &chain {
             let resta = prazo.saturating_duration_since(Instant::now()).min(AI_REQUIRED_PROVIDER_LIMIT);
             if resta.is_zero() { break; }
-            let mut cfg = cfg.clone();
-            cfg.system_prompt = format!("{}\n{}", cfg.system_prompt.trim(), regra).trim().to_string();
-            let gerado = timeout(resta, AiEngine::rewrite_parts(std::slice::from_ref(&cfg), &pedido)).await
-                .unwrap_or_else(|_| Err("tempo esgotado".into()))
-                .and_then(|novo| {
-                    if novo.len() != corpo.len() { return Err("a IA mudou a quantidade de partes".into()); }
-                    for (i, texto) in corpo.clone().zip(&novo) {
-                        AiEngine::check_approved_text(&base[i], texto)?;
-                        if !ai_body_part_ok(&base[i], texto) { return Err("a IA acrescentou algo fora do texto aprovado".into()); }
-                    }
-                    Ok(novo)
-                });
+            let gerado = timeout(resta, futures_util::future::try_join_all(base[corpo.clone()].iter().map(|p| rewrite_approved_part(cfg, p)))).await
+                .unwrap_or_else(|_| Err("tempo esgotado".into()));
             match gerado {
                 Ok(novo) => {
                     println!("[DISPATCHER IA] Texto da campanha {} gerado por {} / {}.", campaign.id, cfg.provider, cfg.model);
@@ -2940,6 +2943,7 @@ async fn dispatch_claimed_contact(
         let db_last = db_arc.clone();
         let company_last = campaign.company_id;
         let campaign_last = campaign.id;
+        let from_ai = campaign.requires_ai();
         let contact_id_for_safety = next_contact.id;
         // O envio leva minutos (digitação): avisa que começou, para a tela não ficar
         // mostrando a última espera ("Aguardando aparelho") enquanto a mensagem sai.
@@ -2961,9 +2965,8 @@ async fn dispatch_claimed_contact(
             let _network_guard = network_guard;
             let _device_guard = device_guard;
             // Pausada enquanto esperava a vez: nada saiu, não conta tentativa nem falha.
-            if !db_last.get_running_campaigns().map(|l| l.iter().any(|c| c.id == campaign_last)).unwrap_or(false) {
-                return Err("PARADA: campanha não está mais rodando".to_string());
-            }
+            // O mesmo vale para o botão da IA ligado nesse meio-tempo.
+            may_start_typing(&db_last, campaign_last, from_ai)?;
             AdbManager::ensure_dispatch_target(&serial).map_err(|e| format!("APARELHO: {}", e))?;
             // Traz os "SAIR" capturados pelo agente agora, e revalida o descadastro no último instante.
             if !import_opt_out_from_device(&db_last, &serial, company_last) {
@@ -3011,10 +3014,7 @@ async fn dispatch_claimed_contact(
             // Antes de cada parte: dentro do horário e ainda não descadastrado. A campanha
             // rodando só conta antes da 1ª parte: pausar não corta a mensagem no meio.
             let check = check_before_parts(
-                || db_last
-                    .get_running_campaigns()
-                    .map(|l| l.iter().any(|c| c.id == campaign_last))
-                    .unwrap_or(false),
+                || may_start_typing(&db_last, campaign_last, from_ai).is_ok(),
                 || import_opt_out_from_device(&db_last, &serial, company_last)
                     && within_send_window()
                     && !db_last.is_opted_out(company_last, &phone2),

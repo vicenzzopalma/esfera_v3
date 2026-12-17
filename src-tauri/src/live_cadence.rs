@@ -218,7 +218,6 @@ fn evaluate_one(
     sent_signatures: &HashSet<(i64, String, String)>,
     max_atraso_30d: i64,
 ) -> CadenceDecision {
-    let _ = max_atraso_30d;
     let mut d = decision_base(c);
     if !SITUACOES_ACEITAS.contains(&c.situacao) {
         return block(d, "situacao_fora");
@@ -242,6 +241,7 @@ fn evaluate_one(
         return block(d, "acordo_ativo");
     }
     let stage = match d.dias_atraso {
+        n if n >= 30 && max_atraso_30d > 0 && n > max_atraso_30d => return block(d, "atraso_acima_do_limite"),
         n if n >= 30 => "30d",
         n if n >= 15 => "15d",
         _ => return block(d, "abaixo_15d"),
@@ -288,7 +288,8 @@ fn evaluate_one(
 /// Decide a régua para cada processo da carteira. `sent_signatures`: (processo, estágio,
 /// assinatura) já enviados; `recent_cnpj_sends`: último envio da régua por CNPJ (dígitos);
 /// `local_optouts`: chaves (`opt_out_key`) descartadas localmente (opt-out em qualquer empresa e
-/// números sem WhatsApp). No máximo 1 processo por CNPJ: 30d antes de 15d, o mais antigo antes.
+/// números sem WhatsApp); `max_atraso_30d`: acima desse atraso o aviso de 30 dias não sai (0 = sem
+/// limite). No máximo 1 processo por CNPJ: 30d antes de 15d, o mais antigo antes.
 pub fn evaluate_candidates(
     candidates: &[KonfiansaProcessCandidate],
     today: NaiveDate,
@@ -887,6 +888,9 @@ pub fn can_manage_cadence(role: &str) -> bool {
 pub fn validate_config(cfg: &LiveCadenceConfig) -> Result<(), String> {
     if cfg.mode_30d != "confirm" && cfg.mode_30d != "auto" {
         return Err("Modo do 30d deve ser Confirmar lote ou Automático.".into());
+    }
+    if cfg.max_atraso_30d != 0 && !(30..=3650).contains(&cfg.max_atraso_30d) {
+        return Err("Limite de atraso do aviso de 30 dias: use 0 (sem limite) ou de 30 dias para cima.".into());
     }
     if !locked_30d_template_ok(&cfg.template_30d) {
         return Err("O modelo de 30d precisa manter o bloco jurídico exato (empresa, CNPJ, processo, títulos e prazo de 48h); só o fechamento pode mudar.".into());

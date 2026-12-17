@@ -7352,6 +7352,7 @@ const CADENCE_REASONS: Record<string, string> = {
   cnpj_intervalo: "Outro processo do CNPJ há menos de 7 dias",
   cnpj_outro_processo: "Outro processo do CNPJ na frente",
   vps_sem_resposta: "VPS sem resposta para o CNPJ",
+  atraso_acima_do_limite: "Atraso acima do limite do aviso de 30+",
   virou_30d: "Passou de 30 dias (vai pelo aviso de 30+)",
   mudou_estagio: "Mudou de aviso",
   titulos_mudaram: "Títulos mudaram (novo item)",
@@ -7938,6 +7939,18 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
                   ) : (
                     <Badge variant="neutral">{draft.mode30d === "auto" ? "Automático" : "Confirmar antes de enviar"}</Badge>
                   )}
+                  <Field label="Atraso máximo (dias)" htmlFor="cadence-max-atraso" hint="Quem passou desse atraso não recebe o aviso de 30+ dias. Vazio ou 0: sem limite.">
+                    <input
+                      id="cadence-max-atraso"
+                      type="number"
+                      min={0}
+                      value={draft.maxAtraso30d || ""}
+                      onChange={(e) => patch({ maxAtraso30d: parseInt(e.target.value, 10) || 0 })}
+                      className="tabular-nums"
+                      disabled={!canManage}
+                      aria-invalid={draft.maxAtraso30d !== 0 && draft.maxAtraso30d < 30}
+                    />
+                  </Field>
                 </FormSection>
               </div>
             )}
