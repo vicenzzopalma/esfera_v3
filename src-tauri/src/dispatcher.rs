@@ -931,6 +931,17 @@ fn check_before_parts<'a>(campaign_running: impl Fn() -> bool + 'a, allowed: imp
     move || (!first.replace(false) || campaign_running()) && allowed()
 }
 
+/// Conferência do último instante, depois da espera pelo aparelho e pelo chip e antes da 1ª parte: a
+/// campanha continua rodando. `from_ai`: o texto pronto veio da IA. Err começa com "PARADA:" (nada saiu,
+/// o contato volta para a fila sem contar falha).
+fn may_start_typing(db: &Database, campaign_id: i32, from_ai: bool) -> Result<(), String> {
+    let _ = from_ai;
+    if !db.get_running_campaigns().map(|l| l.iter().any(|c| c.id == campaign_id)).unwrap_or(false) {
+        return Err("PARADA: campanha não está mais rodando".into());
+    }
+    Ok(())
+}
+
 /// Grava na tentativa por qual WhatsApp (pacote e usuário Android) o envio saiu ou tentou sair: o
 /// que `send_whatsapp_parts` escolheu. Falha aqui vai só para o log: nunca muda o resultado do envio
 /// nem o status do contato.
@@ -4608,6 +4619,37 @@ mod somente_ia_tests {
         outro.id += 1000;
         assert_eq!(prepare_or_pause(&db, &camp, &outro, &None).await, None);
         assert_eq!(campanha(&db, camp.id).status, "paused");
+    }
+
+    /// Corpo com mais de um parágrafo: cada pedido à IA leva só os itens fixos do próprio parágrafo, e
+    /// pede sem emoji (a trava de saída recusa emoji que não está no texto aprovado).
+    #[tokio::test]
+    async fn cada_paragrafo_vai_para_a_ia_so_com_os_proprios_itens_fixos() {
+        let ia = ia_falsa(None).await;
+        let (db, mut camp, contato) = montar("paragrafos", &ia, true, true);
+        camp.message = "Ligue para a central GEAP no telefone 0800 728 8300 e fale com a equipe.\n\nO atendimento da ANS Nº 323080 acontece de segunda a sexta.".into();
+        assert!(ai_text_required(&db, &camp, &contato).await.is_err());
+        let pedidos = ia.pedidos.lock().unwrap().clone();
+        let do_primeiro: Vec<_> = pedidos.iter().filter(|p| p.contains("Ligue para a central")).collect();
+        let do_segundo: Vec<_> = pedidos.iter().filter(|p| p.contains("acontece de segunda")).collect();
+        assert!(!do_primeiro.is_empty() && !do_segundo.is_empty());
+        assert!(do_primeiro.iter().all(|p| p.contains("0800 728 8300") && !p.contains("323080")), "item de outro parágrafo no primeiro");
+        assert!(do_segundo.iter().all(|p| p.contains("323080") && !p.contains("0800 728 8300") && !p.contains("GEAP")), "item de outro parágrafo no segundo");
+        assert!(pedidos.iter().all(|p| p.contains("nem emoji")), "a regra tem que pedir sem emoji");
+    }
+
+    /// Conferência do último instante, depois da espera do chip: pausar ou ligar o botão segura o texto.
+    #[tokio::test]
+    async fn ligar_o_botao_durante_a_espera_segura_o_texto_sem_ia() {
+        let ia = ia_falsa(None).await;
+        let (db, camp, _) = montar("ultimo", &ia, true, false);
+        assert!(may_start_typing(&db, camp.id, false).is_ok(), "botão desligado: pode sair o texto aprovado");
+        db.pooled_conn().unwrap().execute("UPDATE ESF_Campaign SET AiRequired=1 WHERE CampaignId=?1", [camp.id]).unwrap();
+        let e = may_start_typing(&db, camp.id, false).unwrap_err();
+        assert!(e.starts_with("PARADA:") && e.contains("IA"), "{}", e);
+        assert!(may_start_typing(&db, camp.id, true).is_ok(), "texto que veio da IA continua valendo");
+        db.set_campaign_status(camp.id, "paused").unwrap();
+        assert!(may_start_typing(&db, camp.id, true).unwrap_err().starts_with("PARADA:"));
     }
 
     /// Manual, com a IA de verdade e dados inventados. Lê só a configuração de IA do banco do Esfera, em

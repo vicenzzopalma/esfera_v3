@@ -1297,6 +1297,13 @@ pub(crate) mod testes {
         let r = s.escrever(reqwest::Method::PATCH, "/v1/regua/config?confirmar=true").json(&json!({ "ativa": true, "simulacao": false })).send().await.unwrap();
         assert_eq!(r.status(), 400);
         assert!(!m.regua_config().enabled);
+        // Limite de atraso do aviso de 30 dias: abaixo de 30 é recusado; válido fica gravado e aparece.
+        let r = s.escrever(reqwest::Method::PATCH, "/v1/regua/config").json(&json!({ "maxAtraso30d": 10 })).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        let r = s.escrever(reqwest::Method::PATCH, "/v1/regua/config").json(&json!({ "maxAtraso30d": 37 })).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(m.regua_config().max_atraso_30d, 37);
+        assert_eq!(foto_regua(&m.regua_config())["maxAtraso30d"], 37);
         assert_eq!(s.escrever(reqwest::Method::POST, "/v1/regua/retomar").send().await.unwrap().status(), 200);
         assert!(m.regua_config().enabled && m.regua_config().dry_run);
         assert_eq!(s.escrever(reqwest::Method::POST, "/v1/regua/pausar").send().await.unwrap().status(), 200);

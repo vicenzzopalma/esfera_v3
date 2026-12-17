@@ -9335,6 +9335,10 @@ pub struct LiveCadenceConfig {
     pub template_15d: String,
     pub template_30d: String,
     pub company_id: i32,
+    /// Maior atraso, em dias do título vencido mais antigo, que ainda recebe o aviso de 30 dias.
+    /// 0 = sem limite (o comportamento de antes desta opção).
+    #[serde(default)]
+    pub max_atraso_30d: i64,
     #[serde(default)]
     pub updated_at: String,
     #[serde(default)]
@@ -9351,6 +9355,7 @@ impl Default for LiveCadenceConfig {
             template_15d: crate::live_cadence::DEFAULT_TEMPLATE_15D.into(),
             template_30d: crate::live_cadence::DEFAULT_TEMPLATE_30D.into(),
             company_id: 1,
+            max_atraso_30d: 0,
             updated_at: String::new(),
             updated_by: String::new(),
         }

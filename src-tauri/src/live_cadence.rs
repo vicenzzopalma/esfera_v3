@@ -216,7 +216,9 @@ fn evaluate_one(
     vps: &HashMap<String, VpsSuppressionResult>,
     local_optouts: &HashSet<String>,
     sent_signatures: &HashSet<(i64, String, String)>,
+    max_atraso_30d: i64,
 ) -> CadenceDecision {
+    let _ = max_atraso_30d;
     let mut d = decision_base(c);
     if !SITUACOES_ACEITAS.contains(&c.situacao) {
         return block(d, "situacao_fora");
@@ -294,8 +296,9 @@ pub fn evaluate_candidates(
     local_optouts: &HashSet<String>,
     sent_signatures: &HashSet<(i64, String, String)>,
     recent_cnpj_sends: &HashMap<String, NaiveDate>,
+    max_atraso_30d: i64,
 ) -> Vec<CadenceDecision> {
-    let mut out: Vec<CadenceDecision> = candidates.iter().map(|c| evaluate_one(c, today, vps, local_optouts, sent_signatures)).collect();
+    let mut out: Vec<CadenceDecision> = candidates.iter().map(|c| evaluate_one(c, today, vps, local_optouts, sent_signatures, max_atraso_30d)).collect();
     let mut por_cnpj: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, d) in out.iter().enumerate() {
         if d.blocked.is_none() { por_cnpj.entry(d.cnpj.clone()).or_default().push(i); }
@@ -993,7 +996,7 @@ pub fn plan_cycle(
             if db.live_cadence_excluded_phone(&t) { excluidos.insert(crate::db::Database::opt_out_key(&t)); }
         }
     }
-    let decisoes = evaluate_candidates(&cands, today, &vps, &excluidos, &db.live_cadence_sent_signatures(), &db.live_cadence_recent_cnpj_sends());
+    let decisoes = evaluate_candidates(&cands, today, &vps, &excluidos, &db.live_cadence_sent_signatures(), &db.live_cadence_recent_cnpj_sends(), cfg.max_atraso_30d);
     let mut rel = CycleReport { candidatos: cands.len(), dry_run, ..Default::default() };
     let mut vistos: HashSet<(i64, String, String)> = HashSet::new();
     for d in &decisoes {
@@ -1068,7 +1071,7 @@ pub async fn run_cycle(db: Arc<Database>, force_dry_run: bool) -> Result<CycleRe
 async fn revalidate(db: &Arc<Database>, cfg: &LiveCadenceConfig, item: &LiveCadenceItem) -> Result<CadenceDecision, String> {
     let (today, cands) = fetch_portfolio_for(Some(item.processo)).await.map_err(|e| format!("konfiansa_indisponivel: {}", e))?;
     let vps = fetch_vps_for(&cands).await.map_err(|e| format!("vps_indisponivel: {}", e))?;
-    let db2 = db.clone();
+    let (db2, max_atraso_30d) = (db.clone(), cfg.max_atraso_30d);
     let decisoes = tokio::task::spawn_blocking(move || {
         let mut excluidos = HashSet::new();
         for c in &cands {
@@ -1076,7 +1079,7 @@ async fn revalidate(db: &Arc<Database>, cfg: &LiveCadenceConfig, item: &LiveCade
                 if db2.live_cadence_excluded_phone(&t) { excluidos.insert(crate::db::Database::opt_out_key(&t)); }
             }
         }
-        evaluate_candidates(&cands, today, &vps, &excluidos, &db2.live_cadence_sent_signatures(), &db2.live_cadence_recent_cnpj_sends())
+        evaluate_candidates(&cands, today, &vps, &excluidos, &db2.live_cadence_sent_signatures(), &db2.live_cadence_recent_cnpj_sends(), max_atraso_30d)
     }).await.map_err(|e| e.to_string())?;
     let d = decisoes.into_iter().find(|d| d.processo == item.processo).ok_or("ja_pago")?;
     if let Some(m) = &d.blocked { return Err(m.clone()); }
@@ -1468,7 +1471,7 @@ mod tests {
     }
 
     fn avaliar(c: &[KonfiansaProcessCandidate], vps: &HashMap<String, VpsSuppressionResult>) -> Vec<CadenceDecision> {
-        evaluate_candidates(c, hoje(), vps, &HashSet::new(), &HashSet::new(), &HashMap::new())
+        evaluate_candidates(c, hoje(), vps, &HashSet::new(), &HashSet::new(), &HashMap::new(), 0)
     }
 
     fn um(c: KonfiansaProcessCandidate) -> CadenceDecision {
@@ -1594,17 +1597,17 @@ mod tests {
         // Já enviado para a mesma assinatura: não repete.
         let mut enviados = HashSet::new();
         enviados.insert((7i64, "30d".to_string(), sig.clone()));
-        let r2 = evaluate_candidates(&[c.clone()], hoje(), &vps_limpa(CNPJ), &HashSet::new(), &enviados, &HashMap::new()).remove(0);
+        let r2 = evaluate_candidates(&[c.clone()], hoje(), &vps_limpa(CNPJ), &HashSet::new(), &enviados, &HashMap::new(), 0).remove(0);
         assert_eq!(r2.blocked.as_deref(), Some("ja_enviado"));
         // Recebeu 15d para a mesma assinatura: 30d ainda é permitido uma vez.
         let mut so15 = HashSet::new();
         so15.insert((7i64, "15d".to_string(), sig.clone()));
-        let r3 = evaluate_candidates(&[c.clone()], hoje(), &vps_limpa(CNPJ), &HashSet::new(), &so15, &HashMap::new()).remove(0);
+        let r3 = evaluate_candidates(&[c.clone()], hoje(), &vps_limpa(CNPJ), &HashSet::new(), &so15, &HashMap::new(), 0).remove(0);
         assert_eq!(r3.stage.as_deref(), Some("30d"));
         // Título novo muda a assinatura: reavalia.
         let mut c2 = c.clone();
         c2.titulos.push(titulo("C", d(2026, 11, 20)));
-        let r4 = evaluate_candidates(&[c2], hoje(), &vps_limpa(CNPJ), &HashSet::new(), &enviados, &HashMap::new()).remove(0);
+        let r4 = evaluate_candidates(&[c2], hoje(), &vps_limpa(CNPJ), &HashSet::new(), &enviados, &HashMap::new(), 0).remove(0);
         assert_eq!(r4.stage.as_deref(), Some("30d"));
         assert_ne!(r4.signature, sig);
         // Nenhum vencido em aberto: já pago.
@@ -1624,11 +1627,35 @@ mod tests {
         assert!(r.iter().filter(|x| x.processo != 2).all(|x| x.blocked.as_deref() == Some("cnpj_outro_processo")));
         let mut recentes = HashMap::new();
         recentes.insert(CNPJ.to_string(), d(2026, 11, 20));
-        let r = evaluate_candidates(&[p30.clone()], hoje(), &vps_limpa(CNPJ), &HashSet::new(), &HashSet::new(), &recentes);
+        let r = evaluate_candidates(&[p30.clone()], hoje(), &vps_limpa(CNPJ), &HashSet::new(), &HashSet::new(), &recentes, 0);
         assert_eq!(r[0].blocked.as_deref(), Some("cnpj_intervalo"), "outro processo do CNPJ há 5 dias");
         recentes.insert(CNPJ.to_string(), d(2026, 11, 18));
-        let r = evaluate_candidates(&[p30], hoje(), &vps_limpa(CNPJ), &HashSet::new(), &HashSet::new(), &recentes);
+        let r = evaluate_candidates(&[p30], hoje(), &vps_limpa(CNPJ), &HashSet::new(), &HashSet::new(), &recentes, 0);
         assert_eq!(r[0].stage.as_deref(), Some("30d"), "7 dias depois libera");
+    }
+
+    #[test]
+    fn limite_de_atraso_do_30d_segura_so_quem_passou_dele() {
+        // Hoje é 25/11: vencido em 19/10 tem 37 dias, em 18/10 tem 38.
+        let com = |venc: NaiveDate, limite: i64| evaluate_candidates(&[proc_(1, CNPJ, vec![titulo("A", venc)])], hoje(), &vps_limpa(CNPJ),
+            &HashSet::new(), &HashSet::new(), &HashMap::new(), limite).remove(0);
+        assert_eq!(com(d(2026, 10, 19), 37).stage.as_deref(), Some("30d"), "no limite ainda sai");
+        assert_eq!(com(d(2026, 10, 18), 37).blocked.as_deref(), Some("atraso_acima_do_limite"));
+        assert_eq!(com(d(2025, 1, 1), 0).stage.as_deref(), Some("30d"), "0 = sem limite, como antes");
+        assert_eq!(com(d(2026, 11, 5), 37).stage.as_deref(), Some("15d"), "não mexe no de 15 dias");
+        // O processo velho não ocupa a vez do outro processo do mesmo CNPJ que está no prazo.
+        let r = evaluate_candidates(&[proc_(1, CNPJ, vec![titulo("A", d(2026, 6, 1))]), proc_(2, CNPJ, vec![titulo("B", d(2026, 10, 25))])],
+            hoje(), &vps_limpa(CNPJ), &HashSet::new(), &HashSet::new(), &HashMap::new(), 37);
+        assert_eq!(r[0].blocked.as_deref(), Some("atraso_acima_do_limite"));
+        assert_eq!(r[1].stage.as_deref(), Some("30d"));
+        // Configuração: 0 ou a partir de 30.
+        let cfg = |n: i64| LiveCadenceConfig { max_atraso_30d: n, ..Default::default() };
+        // Configuração gravada antes desta opção: sem limite.
+        let mut antiga = serde_json::to_value(cfg(37)).unwrap();
+        assert_eq!(antiga.as_object_mut().unwrap().remove("maxAtraso30d"), Some(serde_json::json!(37)));
+        assert_eq!(serde_json::from_value::<LiveCadenceConfig>(antiga).unwrap().max_atraso_30d, 0);
+        assert!(validate_config(&cfg(0)).is_ok() && validate_config(&cfg(30)).is_ok() && validate_config(&cfg(37)).is_ok());
+        assert!(validate_config(&cfg(29)).is_err() && validate_config(&cfg(-1)).is_err());
     }
 
     #[test]
@@ -1644,7 +1671,7 @@ mod tests {
         // optout local (qualquer empresa) também só descarta o telefone.
         let mut locais = HashSet::new();
         locais.insert(crate::db::Database::opt_out_key(&tel1));
-        let r = evaluate_candidates(&[c.clone()], hoje(), &vps_limpa(CNPJ), &locais, &HashSet::new(), &HashMap::new()).remove(0);
+        let r = evaluate_candidates(&[c.clone()], hoje(), &vps_limpa(CNPJ), &locais, &HashSet::new(), &HashMap::new(), 0).remove(0);
         assert_eq!(r.phone.as_deref(), Some(tel2.as_str()));
         // Os dois em optout: bloqueia o processo.
         let mut vps2 = vps.clone();
@@ -1918,6 +1945,24 @@ mod worker_tests {
         let rel = plan_cycle(&db, Ok((hoje(), cands)), Ok(v), &cfg, false).unwrap();
         assert_eq!(rel.por_motivo.get("optout_telefone"), Some(&2));
         assert_eq!(rel.itens, 0);
+    }
+
+    #[test]
+    fn limite_de_atraso_tira_da_fila_o_aviso_ja_aprovado_e_devolve_se_o_limite_sair() {
+        let db = banco("limite_atraso");
+        let mut cfg = LiveCadenceConfig { dry_run: false, mode_30d: "auto".into(), ..Default::default() };
+        let cands = vec![candidato(1, "00000000000100", NaiveDate::from_ymd_opt(2026, 8, 1).unwrap()), candidato(2, "00000000000200", NaiveDate::from_ymd_opt(2026, 10, 20).unwrap())];
+        let v = vps(&["00000000000100", "00000000000200"]);
+        let st = |p: i64| db.live_cadence_items(50).into_iter().find(|i| i.processo == p).map(|i| (i.status, i.reason)).unwrap();
+        plan_cycle(&db, Ok((hoje(), cands.clone())), Ok(v.clone()), &cfg, false).unwrap();
+        assert_eq!((st(1).0.as_str(), st(2).0.as_str()), ("approved", "approved"), "fila acumulada, como a de 09/12");
+        cfg.max_atraso_30d = 37;
+        plan_cycle(&db, Ok((hoje(), cands.clone())), Ok(v.clone()), &cfg, false).unwrap();
+        assert_eq!(st(1), ("fora_da_varredura".to_string(), "atraso_acima_do_limite".to_string()));
+        assert_eq!(st(2).0, "approved");
+        cfg.max_atraso_30d = 0;
+        plan_cycle(&db, Ok((hoje(), cands)), Ok(v), &cfg, false).unwrap();
+        assert_eq!(st(1).0, "approved");
     }
 
     #[test]
@@ -2322,12 +2367,12 @@ mod posse_rodizio_tests {
         r.cnpj_suprimido = true;
         r.motivos_cnpj = vec!["conversa_ativa".into()];
         vps.insert(CNPJ.into(), r);
-        let d = evaluate_candidates(&[c.clone()], hoje, &vps, &HashSet::new(), &HashSet::new(), &HashMap::new()).remove(0);
+        let d = evaluate_candidates(&[c.clone()], hoje, &vps, &HashSet::new(), &HashSet::new(), &HashMap::new(), 0).remove(0);
         assert_eq!(d.blocked.as_deref(), Some("conversa_ativa"));
         let mut r = VpsSuppressionResult::default();
         r.telefones.insert("5575988052539".into(), VpsPhoneFlags { optout: true, ..Default::default() });
         vps.insert(CNPJ.into(), r);
-        let d = evaluate_candidates(&[c], hoje, &vps, &HashSet::new(), &HashSet::new(), &HashMap::new()).remove(0);
+        let d = evaluate_candidates(&[c], hoje, &vps, &HashSet::new(), &HashSet::new(), &HashMap::new(), 0).remove(0);
         assert!(d.blocked.is_some(), "opt-out do único telefone bloqueia");
     }
 }
