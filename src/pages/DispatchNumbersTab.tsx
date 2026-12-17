@@ -243,7 +243,7 @@ export default function DispatchNumbersTab() {
     <div className="space-y-8 animate-fade-in">
       <PageHeader
         title="Números de disparo"
-        description="WhatsApp que faz os disparos, quem recebe as respostas dos devedores e o que foi gravado no Konfiansa."
+        description="WhatsApp que faz os disparos, quem recebe as respostas dos devedores e os históricos já gravados no Konfiansa."
         icon={<MessageCircle size={18} />}
         actions={
           <>
@@ -497,7 +497,7 @@ function AddNumberModal({ isOpen, onClose, onCreated }: { isOpen: boolean; onClo
       isOpen={isOpen}
       onClose={close}
       title="Adicionar número de disparo"
-      description="Cria a conexão do WhatsApp na VPS. As respostas deste número entram no repasse e no histórico do Konfiansa."
+      description="Cria a conexão do WhatsApp na VPS. As respostas deste número entram no repasse."
       size="sm"
       closeOnOverlayClick={!saving}
       closeOnEsc={!saving}
@@ -878,7 +878,7 @@ function HistoriesSection({ histories, error, onRetry }: { histories: KonfiansaH
       <SectionHeader
         icon={<FileText size={16} />}
         title="Históricos no Konfiansa"
-        description={`Conversas gravadas no processo do devedor (as ${HISTORY_LIMIT} mais recentes). A conversa vai depois de 1 h parada ou logo após o SAIR.`}
+        description={`O registro do histórico é feito por uma pessoa no Konfiansa. Aqui ficam só os que o Esfera já tinha gravado (os ${HISTORY_LIMIT} mais recentes).`}
         actions={
           <SegmentedControl
             ariaLabel="Filtrar por status"
@@ -911,7 +911,7 @@ function HistoriesSection({ histories, error, onRetry }: { histories: KonfiansaH
           title={list.length === 0 ? "Nenhum histórico ainda" : "Nenhum histórico com este status"}
           description={
             list.length === 0
-              ? "Quando um devedor disparado conversar e a conversa fechar, ela aparece aqui."
+              ? "O Esfera não grava históricos. O registro é feito por uma pessoa no Konfiansa."
               : "Escolha outro filtro para ver os demais."
           }
         />

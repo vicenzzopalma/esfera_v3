@@ -60,7 +60,6 @@ export interface KonfiansaPortfolioResult {
   query_ms: number;
   cached: boolean;
   cache_age_ms: number;
-  modo: string;
   hoje: string;
   situacoes_disponiveis: { codigo: number; nome: string; quantidade: number; bloqueada: boolean }[];
 }
@@ -133,14 +132,7 @@ export function KonfiansaImportButton({
 }) {
   const { user } = useAuth();
   const [open, setOpen] = useState(false);
-  const warmed = useRef(false);
   const allowed = user?.role === "master" || user?.role === "gestor";
-  // Abre a conexão quente assim que o botão aparece: o clique já encontra o Konfiansa conectado.
-  useEffect(() => {
-    if (!allowed || warmed.current) return;
-    warmed.current = true;
-    api("konfiansa_fast_warmup").catch(() => {});
-  }, [allowed]);
   if (!allowed || !campaign) return null;
   return (
     <>
@@ -309,7 +301,7 @@ export default function KonfiansaImportModal({
           </span>
           {result && !loading && (
             <span className="text-tertiary">
-              consulta {fmt(result.query_ms)} ms · ponte {result.modo} · {result.hoje}
+              consulta {fmt(result.query_ms)} ms · {result.hoje}
             </span>
           )}
           <span className="flex-1" />

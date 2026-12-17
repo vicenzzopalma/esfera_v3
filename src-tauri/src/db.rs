@@ -7521,10 +7521,11 @@ mod teto_por_envios_tests {
 }
 
 // ============================================================
-// Histórico do WhatsApp do disparo -> Konfiansa (registro de prova)
+// Mensagens do WhatsApp do disparo e registro de prova dos históricos já gravados no Konfiansa.
+// Desde 17/12/2026 o Esfera não grava mais: ESF_KonfiansaHistory só é lida (prova do passado).
 // ============================================================
 
-/// Mensagem da Evolution guardada para o histórico (só de contatos disparados pelo Esfera).
+/// Mensagem da Evolution guardada (só de contatos disparados pelo Esfera).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WaMessageRow {
     pub msg_id: String,
@@ -7539,7 +7540,7 @@ pub struct WaMessageRow {
     pub owner: String,
 }
 
-/// Uma conversa enviada (ou a enviar) ao Konfiansa e o que aconteceu com ela.
+/// Uma conversa que o Esfera gravou (ou tentou gravar) no Konfiansa até 17/12/2026.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KonfiansaHistoryRow {
@@ -7564,23 +7565,6 @@ pub struct KonfiansaHistoryRow {
     /// Histórico externo formal ('' = não gravar) e o tipo dele no Konfiansa.
     pub texto_externo: String,
     pub tipo_externo: i32,
-}
-
-/// Envio confirmado do disparo e o aparelho/WhatsApp que enviou (histórico do disparo no Konfiansa).
-#[derive(Debug, Clone, PartialEq)]
-pub struct SentDispatch {
-    pub contact_id: i64,
-    pub campaign_id: i32,
-    pub phone: String,
-    pub sent_ts: i64,
-    pub message: String,
-    pub name: String,
-    /// rowid do ESF_Device que enviou (0 = desconhecido: conversa só com o envio).
-    pub device_id: i64,
-    pub package: String,
-    pub user: i64,
-    /// Número do chip que enviou ('' = desconhecido).
-    pub origem: String,
 }
 
 /// Contato já disparado: campanha mais recente, nome, telefone e primeiro envio (unix).
@@ -7636,60 +7620,11 @@ impl Database {
         Ok(n)
     }
 
-    /// Conversas com mensagens ainda fora de um histórico: (chave, telefone, campanha, 1ª, última, quantidade).
-    pub fn open_wa_conversations(&self) -> Result<Vec<(String, String, i32, i64, i64, i64)>, String> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT PhoneKey, max(Phone), max(CampaignId), min(Ts), max(Ts), count(*) FROM ESF_WaMessage
-             WHERE HistoryId IS NULL GROUP BY PhoneKey").map_err(|e| e.to_string())?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>>>().map_err(|e| e.to_string())
-    }
-
     /// O número pediu SAIR depois de `since_ts` (unix)?
     pub fn opted_out_since(&self, phone_key: &str, since_ts: i64) -> bool {
         self.conn().query_row(
             "SELECT 1 FROM ESF_OptOut WHERE PhoneDigits=?1 AND CAST(strftime('%s', CreatedAt) AS INTEGER) >= ?2 LIMIT 1",
             params![phone_key, since_ts], |_| Ok(())).is_ok()
-    }
-
-    pub fn open_wa_messages(&self, phone_key: &str) -> Result<Vec<WaMessageRow>, String> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT MsgId,Ts,PhoneKey,Phone,FromMe,PushName,Text,CampaignId,Owner FROM ESF_WaMessage
-             WHERE PhoneKey=?1 AND HistoryId IS NULL ORDER BY Ts, MsgId").map_err(|e| e.to_string())?;
-        let rows = stmt.query_map(params![phone_key], |r| Ok(WaMessageRow {
-            msg_id: r.get(0)?, ts: r.get(1)?, phone_key: r.get(2)?, phone: r.get(3)?, from_me: r.get(4)?,
-            push_name: r.get(5)?, text: r.get(6)?, campaign_id: r.get(7)?, owner: r.get(8)?,
-        })).map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>>>().map_err(|e| e.to_string())
-    }
-
-    /// Fecha a conversa num histórico pendente e liga a ele exatamente estas mensagens.
-    pub fn create_konfiansa_history(&self, msgs: &[WaMessageRow], motivo: &str, texto: &str) -> Result<i64, String> {
-        self.create_konfiansa_history_full(msgs, motivo, texto, "", 0)
-    }
-
-    /// Como `create_konfiansa_history`, com o histórico externo formal junto.
-    pub fn create_konfiansa_history_full(&self, msgs: &[WaMessageRow], motivo: &str, texto: &str, texto_externo: &str, tipo_externo: i32) -> Result<i64, String> {
-        let first = msgs.first().ok_or("conversa sem mensagens")?;
-        let last = msgs.last().unwrap();
-        let conn = self.conn();
-        conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
-        let result = (|| -> Result<i64> {
-            conn.execute(
-                "INSERT INTO ESF_KonfiansaHistory(PhoneKey,Phone,CampaignId,Motivo,FirstTs,LastTs,Mensagens,Texto,TextoExterno,TipoExterno) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                params![first.phone_key, first.phone, last.campaign_id, motivo, first.ts, last.ts, msgs.len() as i64, texto, texto_externo, tipo_externo])?;
-            let id = conn.last_insert_rowid();
-            for m in msgs {
-                conn.execute("UPDATE ESF_WaMessage SET HistoryId=?1 WHERE MsgId=?2 AND HistoryId IS NULL", params![id, m.msg_id])?;
-            }
-            Ok(id)
-        })();
-        match result {
-            Ok(id) => { conn.execute_batch("COMMIT").map_err(|e| e.to_string())?; Ok(id) }
-            Err(e) => { let _ = conn.execute_batch("ROLLBACK"); Err(e.to_string()) }
-        }
     }
 
     fn konfiansa_history_rows(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Result<Vec<KonfiansaHistoryRow>, String> {
@@ -7704,28 +7639,8 @@ impl Database {
         rows.collect::<Result<Vec<_>>>().map_err(|e| e.to_string())
     }
 
-    /// Históricos a gravar agora: pendentes e erros cuja nova tentativa já venceu.
-    pub fn konfiansa_histories_due(&self) -> Result<Vec<KonfiansaHistoryRow>, String> {
-        self.konfiansa_history_rows(&format!(
-            "SELECT {} FROM ESF_KonfiansaHistory WHERE Status IN ('pendente','erro') AND Tentativas < 20
-             AND (ProximaTentativa IS NULL OR ProximaTentativa <= datetime('now')) ORDER BY HistoryId LIMIT 20", KONFIANSA_HISTORY_COLS), &[])
-    }
-
     pub fn list_konfiansa_histories(&self, limit: i64) -> Result<Vec<KonfiansaHistoryRow>, String> {
         self.konfiansa_history_rows(&format!("SELECT {} FROM ESF_KonfiansaHistory ORDER BY HistoryId DESC LIMIT ?1", KONFIANSA_HISTORY_COLS), &[&limit])
-    }
-
-    /// Resultado da gravação. Erro volta a tentar com espera crescente (2, 4, 8... até 60 min).
-    pub fn finish_konfiansa_history(&self, id: i64, status: &str, processos: &str, erro: &str) -> Result<(), String> {
-        let erro: String = erro.chars().take(1000).collect();
-        let sql = if status == "erro" {
-            "UPDATE ESF_KonfiansaHistory SET Status=?2, Processos=?3, Erro=?4, Tentativas=Tentativas+1,
-               ProximaTentativa=datetime('now', '+' || min(60, 2 << min(Tentativas, 5)) || ' minutes') WHERE HistoryId=?1"
-        } else {
-            "UPDATE ESF_KonfiansaHistory SET Status=?2, Processos=?3, Erro=?4, Tentativas=Tentativas+1, ProximaTentativa=NULL,
-               GravadoEm=CASE WHEN ?2='gravado' THEN datetime('now') ELSE GravadoEm END WHERE HistoryId=?1"
-        };
-        self.conn().execute(sql, params![id, status, processos, erro]).map(|_| ()).map_err(|e| e.to_string())
     }
 
     pub fn campaign_konfiansa_credor(&self, campaign_id: i32) -> i32 {
@@ -7742,145 +7657,6 @@ impl Database {
         let conn = self.conn();
         let Ok(mut stmt) = conn.prepare("SELECT Phone FROM ESF_Contact WHERE CampaignId=?1 AND ExcluidoEm IS NULL AND Status IN ('sent','replied','partial','incomplete') ORDER BY SentAt DESC LIMIT ?2") else { return vec![]; };
         stmt.query_map(params![campaign_id, limit], |r| r.get::<_, String>(0)).map(|rows| rows.filter_map(|r| r.ok()).collect()).unwrap_or_default()
-    }
-
-    /// Disparos confirmados (sent/replied) enviados entre `desde` (UTC, como SentAt) e `ate_ts` (unix),
-    /// com o aparelho e o WhatsApp que enviaram (para ler as respostas só daquela conversa).
-    /// Envio incerto (partial) fica de fora.
-    pub fn sent_dispatches_between(&self, desde: &str, ate_ts: i64) -> Result<Vec<SentDispatch>, String> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT ContactId, CampaignId, Phone, CAST(strftime('%s', SentAt) AS INTEGER), COALESCE(SentMessage,''), COALESCE(ContactName,'') FROM ESF_Contact
-             WHERE ExcluidoEm IS NULL AND SentAt IS NOT NULL AND Status IN ('sent','replied') AND SentAt >= ?1
-               AND CAST(strftime('%s', SentAt) AS INTEGER) <= ?2 ORDER BY SentAt, ContactId").map_err(|e| e.to_string())?;
-        let rows = stmt.query_map(params![desde, ate_ts], |r| Ok(SentDispatch {
-            contact_id: r.get(0)?, campaign_id: r.get(1)?, phone: r.get(2)?, sent_ts: r.get(3)?, message: r.get(4)?, name: r.get(5)?,
-            device_id: 0, package: String::new(), user: 0, origem: String::new(),
-        })).map_err(|e| e.to_string())?;
-        let mut out = rows.collect::<Result<Vec<_>>>().map_err(|e| e.to_string())?;
-        let mut origem = conn.prepare(
-            "SELECT a.SourceDeviceId, a.SourcePackage, a.SourceUser, COALESCE(NULLIF(a.SourceNumber,''), c.PhoneNumber, '')
-             FROM ESF_ChipAttempt a LEFT JOIN ESF_Chip c ON c.ChipId=a.ChipId
-             WHERE a.CampaignId=?1 AND a.PhoneDigits=?2 AND a.Outcome='enviado' AND a.SourceDeviceId IS NOT NULL
-             ORDER BY a.AttemptId DESC LIMIT 1").map_err(|e| e.to_string())?;
-        for e in out.iter_mut() {
-            let key = Self::opt_out_key(&e.phone);
-            if let Ok((dev, pkg, user, num)) = origem.query_row(params![e.campaign_id, key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))) {
-                e.device_id = dev;
-                e.package = pkg;
-                e.user = user;
-                e.origem = num;
-            }
-        }
-        Ok(out)
-    }
-
-    /// Respostas capturadas no aparelho `device_id`, no WhatsApp (pacote e usuário Android) que
-    /// enviou, SÓ do telefone `phone_key`, a partir de `since_ts` (unix): (EventId, unix, chave, texto, tipo).
-    pub fn device_replies(&self, device_id: i64, package: &str, user: i64, phone_key: &str, since_ts: i64) -> Result<Vec<(String, i64, String, String, String)>, String> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT EventId, CAST(strftime('%s', ReceivedAt) AS INTEGER), PhoneDigits, Text, Kind FROM ESF_ReplyInbound
-             WHERE DeviceId=?1 AND Package=?2 AND User=?3 AND PhoneDigits=?4 AND CAST(strftime('%s', ReceivedAt) AS INTEGER) >= ?5
-             ORDER BY ReceivedAt, EventId").map_err(|e| e.to_string())?;
-        let rows = stmt.query_map(params![device_id, package, user, phone_key, since_ts], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
-            .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>>>().map_err(|e| e.to_string())
-    }
-
-    fn ensure_audio_transcript_table(&self) -> Result<(), String> {
-        self.conn().execute_batch(
-            "CREATE TABLE IF NOT EXISTS ESF_AudioTranscript (EventId TEXT PRIMARY KEY, Texto TEXT NOT NULL,
-               Fonte TEXT NOT NULL DEFAULT '', CreatedAt TEXT NOT NULL DEFAULT (datetime('now')))").map_err(|e| e.to_string())
-    }
-
-    /// Transcrições já feitas das notas de voz (EventId da resposta capturada -> texto).
-    pub fn audio_transcripts(&self, event_ids: &[String]) -> Result<std::collections::HashMap<String, String>, String> {
-        self.ensure_audio_transcript_table()?;
-        let conn = self.conn();
-        let mut out = std::collections::HashMap::new();
-        let mut stmt = conn.prepare("SELECT Texto FROM ESF_AudioTranscript WHERE EventId=?1").map_err(|e| e.to_string())?;
-        for id in event_ids {
-            if let Ok(t) = stmt.query_row(params![id], |r| r.get::<_, String>(0)) { out.insert(id.clone(), t); }
-        }
-        Ok(out)
-    }
-
-    /// Guarda a transcrição de uma nota de voz (uma vez só por EventId).
-    pub fn save_audio_transcript(&self, event_id: &str, texto: &str, fonte: &str) -> Result<(), String> {
-        self.ensure_audio_transcript_table()?;
-        self.conn().execute("INSERT OR IGNORE INTO ESF_AudioTranscript(EventId,Texto,Fonte) VALUES(?1,?2,?3)", params![event_id, texto, fonte])
-            .map(|_| ()).map_err(|e| e.to_string())
-    }
-
-    /// Notas de voz (de qualquer contato) recebidas no mesmo WhatsApp do aparelho a até `janela_s` do horário:
-    /// (chave do telefone, unix), em ordem de chegada.
-    pub fn voice_replies_near(&self, device_id: i64, package: &str, user: i64, ts: i64, janela_s: i64) -> Vec<(String, i64)> {
-        let conn = self.conn();
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT PhoneDigits, CAST(strftime('%s', ReceivedAt) AS INTEGER) FROM ESF_ReplyInbound WHERE DeviceId=?1 AND Package=?2 AND User=?3
-               AND lower(Text) LIKE '%mensagem de voz%' AND abs(CAST(strftime('%s', ReceivedAt) AS INTEGER) - ?4) <= ?5 ORDER BY ReceivedAt, EventId")
-            else { return vec![] };
-        stmt.query_map(params![device_id, package, user, ts, janela_s], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-            .map(|rows| rows.filter_map(|r| r.ok()).collect()).unwrap_or_default()
-    }
-
-    /// Endereço ADB do aparelho (rowid do ESF_Device).
-    pub fn device_serial(&self, device_id: i64) -> Option<String> {
-        self.conn().query_row("SELECT COALESCE(NULLIF(CurrentAdbAddress,''), AdbDeviceId) FROM ESF_Device WHERE rowid=?1",
-            params![device_id], |r| r.get::<_, Option<String>>(0)).ok().flatten().filter(|s| !s.trim().is_empty())
-    }
-
-    /// (PhoneKey, CampaignId) que já têm histórico do Konfiansa (de conversa ou de disparo).
-    pub fn konfiansa_history_keys(&self) -> Result<std::collections::HashSet<(String, i32)>, String> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT PhoneKey, CampaignId FROM ESF_KonfiansaHistory").map_err(|e| e.to_string())?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?))).map_err(|e| e.to_string())?;
-        rows.collect::<Result<std::collections::HashSet<_>>>().map_err(|e| e.to_string())
-    }
-
-    /// Números nossos (chips, número de retorno, WhatsApp de disparo da Evolution e origens dos envios),
-    /// pela chave do telefone: histórico nunca cita um deles como telefone do devedor.
-    pub fn team_phone_keys(&self) -> std::collections::HashSet<String> {
-        let conn = self.conn();
-        let mut out = std::collections::HashSet::new();
-        for sql in [
-            "SELECT PhoneNumber FROM ESF_Chip WHERE PhoneNumber<>''",
-            "SELECT ReturnNumber FROM ESF_Campaign WHERE ReturnNumber<>''",
-            "SELECT DISTINCT Owner FROM ESF_WaMessage WHERE Owner<>''",
-            "SELECT DISTINCT SourceNumber FROM ESF_ChipAttempt WHERE SourceNumber<>''",
-        ] {
-            let Ok(mut stmt) = conn.prepare(sql) else { continue };
-            let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else { continue };
-            for n in rows.flatten() {
-                // ReturnNumber pode ser lista ("*" = qualquer): vale cada número com dígitos suficientes.
-                for parte in n.split(|c: char| matches!(c, ',' | ';' | ' ' | '|')) {
-                    let key = Self::opt_out_key(parte);
-                    if key.len() >= 10 { out.insert(key); }
-                }
-            }
-        }
-        out
-    }
-
-    /// Histórico pendente de um disparo, uma vez só por (telefone, campanha). None = já existia.
-    pub fn create_dispatch_history(&self, phone_key: &str, phone: &str, campaign_id: i32, sent_ts: i64, texto: &str, texto_externo: &str, tipo_externo: i32) -> Result<Option<i64>, String> {
-        let conn = self.conn();
-        conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
-        let result = (|| -> Result<Option<i64>> {
-            let existe: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM ESF_KonfiansaHistory WHERE PhoneKey=?1 AND CampaignId=?2)",
-                params![phone_key, campaign_id], |r| r.get(0))?;
-            if existe { return Ok(None); }
-            conn.execute(
-                "INSERT INTO ESF_KonfiansaHistory(PhoneKey,Phone,CampaignId,Motivo,FirstTs,LastTs,Mensagens,Texto,TextoExterno,TipoExterno) VALUES(?1,?2,?3,'disparo',?4,?4,0,?5,?6,?7)",
-                params![phone_key, phone, campaign_id, sent_ts, texto, texto_externo, tipo_externo])?;
-            Ok(Some(conn.last_insert_rowid()))
-        })();
-        match result {
-            Ok(id) => { conn.execute_batch("COMMIT").map_err(|e| e.to_string())?; Ok(id) }
-            Err(e) => { let _ = conn.execute_batch("ROLLBACK"); Err(e.to_string()) }
-        }
     }
 
     /// Linha do tempo local de um devedor (aba Central): envios do disparo, SAIR/descadastro,
@@ -7953,7 +7729,7 @@ impl Database {
             }
             drop(stmt);
 
-            // 3) Respostas no WhatsApp do disparo (Evolution), já guardadas para o Konfiansa.
+            // 3) Respostas no WhatsApp do disparo (Evolution).
             let mut stmt = conn.prepare(
                 "SELECT m.Ts, m.Text FROM ESF_WaMessage m LEFT JOIN ESF_Campaign k ON k.CampaignId=m.CampaignId
                  WHERE m.PhoneKey=?1 AND m.FromMe=0 AND (?2 IS NULL OR k.CompanyId=?2) ORDER BY m.Ts DESC LIMIT 100").map_err(|e| e.to_string())?;
@@ -7979,7 +7755,7 @@ impl Database {
                     "gravado" => ("Histórico gravado no Konfiansa", format!("{} Processo(s): {}.", conversa, processos.replace(';', ", "))),
                     "sem_processo" => ("Histórico não gravado: sem processo no Konfiansa", conversa),
                     "erro" => ("Histórico com erro no Konfiansa", format!("{} {}", conversa, central_resumo(&erro, 160))),
-                    _ => ("Histórico aguardando gravação no Konfiansa", conversa),
+                    _ => ("Histórico não gravado pelo Esfera: registro feito por uma pessoa no Konfiansa", conversa),
                 };
                 out.push(CentralEventoLocal { ts: ts.unwrap_or(0), origem: "konfiansa_hist", titulo: titulo.into(), detalhe });
             }
@@ -8015,93 +7791,16 @@ mod historico_konfiansa_db_tests {
     }
 
     #[test]
-    fn mensagens_sem_duplicar_e_historico_com_prova() {
+    fn mensagens_sem_duplicar_e_prova_antiga_legivel() {
         let path = std::env::temp_dir().join(format!("esfera_hist_konf_{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
         assert_eq!(db.store_wa_messages(&[msg("a", 100, true, "Oi"), msg("b", 160, false, "Olá")]).unwrap(), 2);
         assert_eq!(db.store_wa_messages(&[msg("a", 100, true, "Oi")]).unwrap(), 0);
-        let open = db.open_wa_conversations().unwrap();
-        assert_eq!(open.len(), 1);
-        assert_eq!((open[0].3, open[0].4, open[0].5), (100, 160, 2));
-        let msgs = db.open_wa_messages("1191703561").unwrap();
-        let id = db.create_konfiansa_history(&msgs, "silencio", "texto").unwrap();
-        assert!(db.open_wa_conversations().unwrap().is_empty());
-        assert_eq!(db.konfiansa_histories_due().unwrap().len(), 1);
-        db.finish_konfiansa_history(id, "erro", "", "Konfiansa fora do ar").unwrap();
-        // Erro espera a próxima tentativa; não volta na hora.
-        assert!(db.konfiansa_histories_due().unwrap().is_empty());
-        db.finish_konfiansa_history(id, "gravado", "2600064762#6", "").unwrap();
+        // O registro de prova do que já foi gravado continua legível.
+        db.conn().execute("INSERT INTO ESF_KonfiansaHistory(PhoneKey,Phone,CampaignId,Motivo,FirstTs,LastTs,Mensagens,Texto,Status,Processos) VALUES('1191703561','5511991703561',16,'silencio',100,160,2,'texto','gravado','1#2')", []).unwrap();
         let row = &db.list_konfiansa_histories(10).unwrap()[0];
-        assert_eq!((row.status.as_str(), row.processos.as_str(), row.tentativas), ("gravado", "2600064762#6", 2));
-        assert!(row.gravado_em.is_some());
-        // Mensagem nova depois do histórico abre outra conversa.
-        db.store_wa_messages(&[msg("c", 9000, false, "Ok")]).unwrap();
-        assert_eq!(db.open_wa_messages("1191703561").unwrap().len(), 1);
-    }
-
-    #[test]
-    fn disparo_vira_historico_uma_vez_so_e_so_envio_confirmado_desde_o_corte() {
-        let path = std::env::temp_dir().join(format!("esfera_hist_disparo_{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
-        {
-            let conn = db.conn();
-            for (fone, status, quando) in [
-                ("+5521999990001", "sent", "2026-11-27 14:00:00"),
-                ("+5521999990002", "partial", "2026-11-27 14:01:00"),   // envio incerto: fora
-                ("+5521999990003", "failed", "2026-11-27 14:02:00"),    // falhou: fora
-                ("+5521999990004", "sent", "2026-11-25 14:00:00"),      // antes do corte: fora
-                ("+5521999990005", "replied", "2026-11-27 15:00:00"),
-            ] {
-                conn.execute("INSERT INTO ESF_Contact(CampaignId,ContactName,Phone,Status,SentAt,SentMessage) VALUES(22,'X',?1,?2,?3,'Oi')",
-                    params![fone, status, quando]).unwrap();
-            }
-            conn.execute("INSERT INTO ESF_ChipAttempt(ChipId,CompanyId,CampaignId,PhoneDigits,Outcome,SourceNumber,SourceDeviceId,SourcePackage,SourceUser) VALUES(1,1,22,'2199990001','enviado','5547996271722',7,'com.whatsapp.w4b',0)", []).unwrap();
-            // Respostas no aparelho 7: só a do mesmo telefone, no mesmo WhatsApp, depois do envio entra.
-            for (ev, fone, quando, pacote) in [
-                ("r1", "2199990001", "2026-11-27 14:03:00", "com.whatsapp.w4b"),
-                ("r2", "2199990009", "2026-11-27 14:04:00", "com.whatsapp.w4b"),  // outro devedor
-                ("r3", "2199990001", "2026-11-27 14:05:00", "com.whatsapp"),      // outro WhatsApp do aparelho
-                ("r4", "2199990001", "2026-11-27 13:00:00", "com.whatsapp.w4b"),  // antes do envio
-            ] {
-                conn.execute("INSERT INTO ESF_ReplyInbound(EventId,DeviceId,PhoneDigits,ReceivedAt,Text,Package,User,Kind) VALUES(?1,7,?2,?3,'Quem fala?',?4,0,'text')",
-                    params![ev, fone, quando, pacote]).unwrap();
-            }
-        }
-        let ate = chrono::NaiveDate::from_ymd_opt(2026, 11, 28).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
-        let envios = db.sent_dispatches_between("2026-11-26 00:00:00", ate).unwrap();
-        let fones: Vec<&str> = envios.iter().map(|e| e.phone.as_str()).collect();
-        assert_eq!(fones, vec!["+5521999990001", "+5521999990005"]);
-        let e = &envios[0];
-        assert_eq!((e.device_id, e.package.as_str(), e.user, e.origem.as_str(), e.message.as_str()), (7, "com.whatsapp.w4b", 0, "5547996271722", "Oi"));
-        assert_eq!(envios[1].device_id, 0, "sem tentativa registrada: aparelho desconhecido");
-        let r = db.device_replies(e.device_id, &e.package, e.user, &Database::opt_out_key(&e.phone), e.sent_ts - 60).unwrap();
-        assert_eq!(r.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["r1"]);
-        // Transcrição da nota de voz: guardada uma vez só por EventId.
-        assert!(db.audio_transcripts(&["v1".into()]).unwrap().is_empty());
-        db.save_audio_transcript("v1", "Olha, como eu verifiquei", "veritas+midia").unwrap();
-        db.save_audio_transcript("v1", "outro texto", "adb").unwrap();
-        assert_eq!(db.audio_transcripts(&["v1".into(), "v2".into()]).unwrap().get("v1").map(String::as_str), Some("Olha, como eu verifiquei"));
-        // Notas de voz perto do horário no mesmo WhatsApp (de qualquer contato) — prova do arquivo.
-        {
-            let conn = db.conn();
-            for (ev, fone, quando) in [("n1", "2199990001", "2026-11-27 14:10:00"), ("n2", "2199990009", "2026-11-27 14:14:00"), ("n3", "2199990001", "2026-11-27 18:00:00")] {
-                conn.execute("INSERT INTO ESF_ReplyInbound(EventId,DeviceId,PhoneDigits,ReceivedAt,Text,Package,User,Kind) VALUES(?1,7,?2,?3,'\u{1F3A4} Mensagem de voz (0:08)','com.whatsapp.w4b',0,'media')",
-                    params![ev, fone, quando]).unwrap();
-            }
-        }
-        let t = chrono::NaiveDate::from_ymd_opt(2026, 11, 27).unwrap().and_hms_opt(14, 10, 0).unwrap().and_utc().timestamp();
-        let perto = db.voice_replies_near(7, "com.whatsapp.w4b", 0, t, 600);
-        assert_eq!(perto.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["2199990001", "2199990009"], "a do outro devedor 4 min depois aparece");
-        assert_eq!(db.voice_replies_near(7, "com.whatsapp.w4b", 0, t + 4 * 3600 - 600, 600).len(), 1);
-        assert!(db.team_phone_keys().contains(&Database::opt_out_key("5547996271722")));
-        let key = Database::opt_out_key("+5521999990001");
-        assert!(db.create_dispatch_history(&key, "+5521999990001", 22, 1, "interno", "externo", 63).unwrap().is_some());
-        assert!(db.create_dispatch_history(&key, "+5521999990001", 22, 1, "interno", "externo", 63).unwrap().is_none(), "nunca duplica");
-        assert!(db.konfiansa_history_keys().unwrap().contains(&(key, 22)));
-        let row = &db.konfiansa_histories_due().unwrap()[0];
-        assert_eq!((row.motivo.as_str(), row.mensagens, row.status.as_str()), ("disparo", 0, "pendente"));
+        assert_eq!((row.status.as_str(), row.processos.as_str(), row.mensagens), ("gravado", "1#2", 2));
     }
 
     #[test]
@@ -8140,9 +7839,7 @@ mod historico_konfiansa_db_tests {
         db.set_sent_message(ana.id, "Olá Ana,\n tudo bem?").unwrap();
         db.add_opt_out(1, "11991703561", "SAIR").unwrap();
         db.store_wa_messages(&[msg("r1", 2_000_000_000, false, "SAIR")]).unwrap();
-        let msgs = db.open_wa_messages("1191703561").unwrap();
-        let h = db.create_konfiansa_history(&msgs, "recusa", "texto").unwrap();
-        db.finish_konfiansa_history(h, "gravado", "1#2", "").unwrap();
+        db.conn().execute("INSERT INTO ESF_KonfiansaHistory(PhoneKey,Phone,CampaignId,Motivo,FirstTs,LastTs,Mensagens,Texto,Status,Processos,GravadoEm) VALUES('1191703561','5511991703561',?1,'recusa',1,2,1,'texto','gravado','1#2',datetime('now'))", params![c]).unwrap();
 
         // Telefone com 55 e 9º dígito acha o mesmo devedor.
         let ev = db.central_devedor_eventos(Some("5511991703561"), None, None, 200).unwrap();
@@ -8411,7 +8108,7 @@ mod veritas_campaign_tests {
 }
 
 // ------------------------------------------------------------------
-// "WhatsApp retorno": respostas ao disparo -> negociador / grupo da equipe -> Konfiansa
+// "WhatsApp retorno": respostas ao disparo -> negociador / grupo da equipe
 // ------------------------------------------------------------------
 
 /// Uma resposta do devedor a um disparo de campanha com retorno ligado.
@@ -8508,7 +8205,7 @@ impl Database {
             out.push(ReturnReply { company_id: company, campaign_id: campaign, phone_key: key, phone, channel: "celular".into(),
                 device_id: device, source, received_at: at, text });
         }
-        // Evolution: as mensagens do devedor já guardadas para o histórico (já ligadas à campanha).
+        // Evolution: as mensagens do devedor já guardadas (já ligadas à campanha).
         let mut stmt = conn.prepare(
             "SELECT c.CompanyId, m.CampaignId, m.PhoneKey, m.Phone, m.Owner, c.ReturnNumber, datetime(m.Ts,'unixepoch'), m.Text
              FROM ESF_WaMessage m JOIN ESF_Campaign c ON c.CampaignId=m.CampaignId AND c.ExcluidoEm IS NULL AND c.ReturnNumber<>''
@@ -8538,13 +8235,13 @@ impl Database {
             params![first.company_id, first.campaign_id, first.phone_key, last_at, conversa_json]).map(|_| ()).map_err(|e| e.to_string())
     }
 
-    /// Casos com algo a fazer: aguardando há `quiet_secs` sem resposta nova, ou já encaminhados
-    /// com histórico pendente. Respeita a próxima tentativa depois de um erro.
+    /// Casos a encaminhar: aguardando há `quiet_secs` sem resposta nova. Respeita a próxima
+    /// tentativa depois de um erro.
     pub fn return_cases_due(&self, quiet_secs: i64) -> Result<Vec<ReturnCase>, String> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {} FROM ESF_ReturnCase WHERE ProximaTentativa <= datetime('now')
-               AND ((Status='aguardando' AND LastReplyAt <= datetime('now', ?1)) OR Status='encaminhado')
+               AND Status='aguardando' AND LastReplyAt <= datetime('now', ?1)
              ORDER BY CaseId LIMIT 20", RETURN_CASE_COLS)).map_err(|e| e.to_string())?;
         let rows = stmt.query_map(params![format!("-{} seconds", quiet_secs)], return_case_row).map_err(|e| e.to_string())?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
@@ -8581,23 +8278,11 @@ impl Database {
                 WHERE CaseId=?1 AND Status='enviando'", params![case_id, ids, interno]).map(|_| ()).map_err(|e| e.to_string())
     }
 
-    /// Guarda o que já foi gravado no Konfiansa (e o externo escrito pela IA), para não repetir.
-    pub fn return_case_history(&self, case_id: i64, externo: &str, gravados: &str, status: &str) -> Result<(), String> {
-        self.conn().execute("UPDATE ESF_ReturnCase SET Externo=?2, Gravados=?3, Status=?4, Erro='', UpdatedAt=datetime('now') WHERE CaseId=?1",
-            params![case_id, externo, gravados, status]).map(|_| ()).map_err(|e| e.to_string())
-    }
-
     /// "enviando" que sobrou de um envio interrompido vira "incerto" (para o operador conferir).
     pub fn return_cases_mark_uncertain(&self) -> Result<usize, String> {
         self.conn().execute("UPDATE ESF_ReturnCase SET Status='incerto', Erro='Envio interrompido: confira se o aviso chegou antes de repetir.',
                 UpdatedAt=datetime('now') WHERE Status='enviando' AND UpdatedAt <= datetime('now','-10 minutes')", [])
             .map_err(|e| e.to_string())
-    }
-
-    /// Há caso de retorno encaminhado para este telefone? (o histórico da Evolution não grava externo em dobro)
-    pub fn return_case_exists(&self, phone_key: &str) -> bool {
-        self.conn().query_row("SELECT 1 FROM ESF_ReturnCase WHERE PhoneKey=?1 AND Status IN ('enviando','encaminhado','gravado','incerto') LIMIT 1",
-            params![phone_key], |_| Ok(())).is_ok()
     }
 
     /// Próxima pessoa do rodízio (posição de 0 a n-1) e avança a fila, numa transação.
@@ -8932,7 +8617,7 @@ mod retorno_db_tests {
         assert_eq!(db.return_case(id).unwrap().conversa, "[[\"a\"]]", "caso já encaminhado não muda");
         db.return_case_sent(id, "MSG1", "interno").unwrap();
         assert_eq!(db.return_case(id).unwrap().status, "encaminhado");
-        assert!(db.return_case_exists("2799990001"));
+        assert!(db.return_cases_due(180).unwrap().is_empty(), "encaminhado é o fim: o histórico é registrado por uma pessoa");
         let pos: Vec<usize> = (0..4).map(|_| db.return_rotation_next("598", 3).unwrap()).collect();
         assert_eq!(pos, vec![0, 1, 2, 0]);
     }
@@ -9968,10 +9653,6 @@ impl Database {
         tx.commit().map_err(|e| e.to_string())
     }
 
-    /// Referência do histórico gravado no Konfiansa (ou o erro), no item.
-    pub fn live_cadence_set_history(&self, item_id: i64, history: &str) {
-        let _ = self.conn().execute("UPDATE ESF_LiveCadenceItem SET HistoryRef=?2, UpdatedAt=datetime('now') WHERE ItemId=?1", params![item_id, history]);
-    }
 }
 
 #[cfg(test)]

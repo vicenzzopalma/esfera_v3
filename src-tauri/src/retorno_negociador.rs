@@ -1,4 +1,4 @@
-// "WhatsApp retorno": o devedor respondeu ao disparo -> aviso ao negociador -> Konfiansa.
+// "WhatsApp retorno": o devedor respondeu ao disparo -> aviso ao negociador.
 //
 // A cada minuto (só com `retorno_negociador_enabled`):
 // 1. Junta as respostas dos disparos das campanhas com retorno ligado: notificação do WhatsApp
@@ -10,8 +10,8 @@
 //    Carteira sem negociador (MARCELA, REGINA, vazio...): vai ao grupo da equipe, em rodízio,
 //    citando de quem é a vez — SÓ para o credor da equipe (Tecnoponto). Outro credor sem
 //    negociador não vai a ninguém (fica "sem_destino").
-// 4. Grava no Konfiansa o histórico interno (quem recebeu + conversa) e o externo, escrito
-//    pelo Qwen do Groq.
+// 4. O histórico no processo é registrado por uma pessoa no Konfiansa (dono, 17/12/2026): aqui o
+//    Konfiansa só é lido.
 // Nada vai ao devedor. SAIR segue no descadastro. Um caso por devedor e campanha, marcado
 // "enviando" antes do envio: envio interrompido vira "incerto" e nunca é repetido sozinho.
 use std::collections::BTreeMap;
@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use crate::config::AppConfig;
 use crate::db::{Database, ReturnCase, ReturnReply};
-use crate::konfiansa_history::{fmt_phone, sem_emoji};
+use crate::evolution_sync::{fmt_phone, sem_emoji};
 use crate::veritas_crm::{normalizar, CrmChip};
 
 /// Espera a pessoa terminar de escrever antes de encaminhar.
@@ -187,7 +187,7 @@ pub fn mensagem(a: &Aviso, pessoa_da_vez: Option<&str>) -> String {
     }
 }
 
-/// Histórico interno: quem recebeu e a conversa.
+/// Resumo do repasse (quem recebeu e a conversa), guardado no caso.
 pub fn texto_interno(a: &Aviso, para: &str) -> String {
     let quando = brasilia(&a.primeira);
     let dia = quando.map(|d| d.format("%d/%m").to_string()).unwrap_or_default();
@@ -196,50 +196,56 @@ pub fn texto_interno(a: &Aviso, para: &str) -> String {
         fmt_phone(&a.chip), dia, hora, para, a.conversa.join("\n"))
 }
 
-/// Fatos do histórico externo (o credor vê): sem nomes de funcionários, sem valores.
-pub fn fatos_externo(a: &Aviso) -> String {
-    let dia = brasilia(&a.primeira).map(|d| d.format("%d/%m/%Y").to_string()).unwrap_or_default();
-    format!("Canal WhatsApp; data do contato {}; número de origem {}; telefone do devedor {}; o devedor respondeu ao contato de cobrança \
-        feito em nome do credor {}; a solicitação foi direcionada ao negociador responsável, que dará o retorno ao devedor.",
-        dia, fmt_phone(&a.chip), fmt_phone(&a.telefone), a.credor)
+// ------------------------------------------------------------------
+// Konfiansa (só leitura), CRM e envio (efeitos)
+// ------------------------------------------------------------------
+
+/// Variações do número como o Konfiansa pode guardar: DDD + número, com e sem o nono dígito.
+pub fn phone_variants(phone: &str) -> Vec<String> {
+    let d: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
+    let d = if (d.len() == 12 || d.len() == 13) && d.starts_with("55") { d[2..].to_string() } else { d };
+    let mut v = vec![d.clone()];
+    if d.len() == 11 && d.as_bytes()[2] == b'9' { v.push(format!("{}{}", &d[..2], &d[3..])); }
+    if d.len() == 10 { v.push(format!("{}9{}", &d[..2], &d[2..])); }
+    v
 }
 
-const EXTERNO_SISTEMA: &str = "Você escreve histórico externo de cobrança em português do Brasil, lido pelo credor: formal, \
-terceira pessoa do plural (ex.: realizamos), um único parágrafo de duas ou três frases. Inclua exatamente a data, os números de \
-telefone e o canal WhatsApp, e diga que a solicitação foi direcionada ao negociador responsável. Escreva como um escritório \
-de cobrança, bem formal e bem escrito (ex.: 'Na data de hoje, o devedor retornou o nosso contato por meio do WhatsApp ...'; \
-é só um exemplo do tom, não um modelo). O contato é por mensagem: nunca diga ligação, chamada, telefonema nem ligando. Nunca \
-cite valores, nunca use a palavra robô, não use emoji, não cite nomes de pessoas, não acrescente fatos, prazos ou promessas. \
-Responda só com o texto.";
-
-/// Resposta da IA serve? Regras do histórico externo + nada de "robô".
-pub fn externo_ok(base: &str, texto: &str) -> bool {
-    let t = normalizar(texto);
-    crate::konfiansa_history::external_ok(base, crate::konfiansa_history::TIPO_CONTATO_EFETIVO, texto)
-        && !t.contains("robo") && !t.contains("<think")
-}
-
-/// Tira o raciocínio que o Qwen às vezes devolve antes do texto.
-pub fn sem_raciocinio(s: &str) -> String {
-    let mut out = s.to_string();
-    while let (Some(i), Some(j)) = (out.find("<think>"), out.find("</think>")) {
-        if j < i { break; }
-        out = format!("{}{}", &out[..i], &out[j + "</think>".len()..]);
+/// Credor da campanha no Konfiansa: o mais comum entre os processos dos contatos já enviados.
+fn campaign_credor(db: &Database, campaign_id: i32) -> Result<i32, String> {
+    let salvo = db.campaign_konfiansa_credor(campaign_id);
+    if salvo > 0 { return Ok(salvo); }
+    let phones = db.campaign_sent_phones(campaign_id, 30);
+    let nums: Vec<String> = phones.iter().flat_map(|p| phone_variants(p)).filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).collect();
+    if nums.is_empty() { return Err("Credor da campanha não identificado no Konfiansa (nenhum telefone enviado).".into()); }
+    let l = nums.iter().map(|n| format!("'{}'", n)).collect::<Vec<_>>().join(",");
+    let rows = crate::konfiansa_sql::query(&format!(
+        "SELECT ISNULL(t.NumTelefoneExporta, ISNULL(t.NumDDD,'')+ISNULL(t.NumTelefone,'')) AS Fone, p.CodCliente AS Credor \
+         FROM ClienteTelefone t JOIN Processo p ON p.CodDevedor=t.CodCliente \
+         WHERE t.NumTelefoneExporta IN ({l}) OR ISNULL(t.NumDDD,'')+ISNULL(t.NumTelefone,'') IN ({l})", l = l))?;
+    let mut por_credor: BTreeMap<i32, std::collections::HashSet<String>> = BTreeMap::new();
+    for r in &rows {
+        let (Some(fone), Some(credor)) = (r.get("Fone").and_then(Value::as_str), r.get("Credor").and_then(Value::as_i64)) else { continue };
+        por_credor.entry(credor as i32).or_default().insert(Database::opt_out_key(fone));
     }
-    sem_emoji(&out).split_whitespace().collect::<Vec<_>>().join(" ")
+    let achados: std::collections::HashSet<String> = por_credor.values().flatten().cloned().collect();
+    let Some((credor, fones)) = por_credor.into_iter().max_by_key(|(_, f)| f.len()) else {
+        return Err("Credor da campanha não identificado no Konfiansa (nenhum telefone enviado encontrado).".into());
+    };
+    if fones.len() < 3.min(achados.len()).max(1) || fones.len() * 2 < achados.len() {
+        return Err("Credor da campanha não identificado no Konfiansa (telefones em credores diferentes).".into());
+    }
+    db.set_campaign_konfiansa_credor(campaign_id, credor)?;
+    println!("[RETORNO] Campanha {} usa o credor {} ({} de {} telefones).", campaign_id, credor, fones.len(), achados.len());
+    Ok(credor)
 }
-
-// ------------------------------------------------------------------
-// Konfiansa, CRM, IA e envio (efeitos)
-// ------------------------------------------------------------------
 
 fn konfiansa_processos(phone: &str, credor: i32) -> Result<Vec<KProc>, String> {
-    let nums: Vec<String> = crate::konfiansa_history::phone_variants(phone).into_iter()
+    let nums: Vec<String> = phone_variants(phone).into_iter()
         .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).collect();
     if nums.is_empty() { return Ok(vec![]); }
     let l = nums.iter().map(|n| format!("'{}'", n)).collect::<Vec<_>>().join(",");
     // Do Usuario só a coluna de ligação e o login (a tabela tem senhas).
-    let rows = crate::konfiansa_history::konfiansa_query(&format!(
+    let rows = crate::konfiansa_sql::query(&format!(
         "SELECT p.CodProcesso AS Processo, p.CodCliente AS Credor, cr.NomCliente AS CredorNome, p.CodDevedor AS Devedor, \
          dv.NomCliente AS Nome, dv.NumCpfCnpj AS Doc, ISNULL(u.Usuario,'') AS Cobrador, ISNULL(s.DesProcessoSituacao,'') AS Situacao, \
          CASE WHEN p.DtaEncerrado IS NULL THEN 0 ELSE 1 END AS Encerrado \
@@ -257,24 +263,6 @@ fn konfiansa_processos(phone: &str, credor: i32) -> Result<Vec<KProc>, String> {
     out.sort_by_key(|p| p.processo);
     out.dedup_by_key(|p| p.processo);
     Ok(out)
-}
-
-async fn externo_por_ia(db: &Arc<Database>, company: i32, modelo: &str, base: &str) -> Result<String, String> {
-    let db2 = db.clone();
-    let (key, endpoint) = tokio::task::spawn_blocking(move || db2.get_ai_provider_key(company, "groq").or_else(|| db2.get_ai_provider_key(1, "groq")))
-        .await.map_err(|e| e.to_string())?
-        .map(|(k, ep, _)| (k, ep)).filter(|(k, _)| !k.trim().is_empty())
-        .ok_or("Chave do Groq não configurada (Configurações > IA).")?;
-    let endpoint = if endpoint.contains("groq.com") { endpoint } else { "https://api.groq.com/openai/v1/chat/completions".to_string() };
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(90)).build().map_err(|e| e.to_string())?;
-    let corpo = serde_json::json!({"model": modelo, "temperature": 0.3, "max_tokens": 700, "messages": [
-        {"role": "system", "content": EXTERNO_SISTEMA},
-        {"role": "user", "content": format!("Fatos: {}\nEscreva o histórico externo para o credor.", base)}]});
-    let resp = client.post(&endpoint).bearer_auth(key.trim()).json(&corpo).send().await.map_err(|_| "Groq não respondeu.".to_string())?;
-    if !resp.status().is_success() { return Err(format!("Groq respondeu HTTP {}", resp.status().as_u16())); }
-    let v: Value = resp.json().await.map_err(|_| "Resposta do Groq ilegível.".to_string())?;
-    let texto = sem_raciocinio(v.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or(""));
-    if externo_ok(base, &texto) { Ok(texto) } else { Err("texto do Groq fora do padrão do histórico externo".into()) }
 }
 
 /// Envia o aviso pela Evolution do hub (instância que está no grupo). Devolve o id da mensagem.
@@ -327,7 +315,7 @@ async fn encaminhar(db: &Arc<Database>, cfg: &AppConfig, c: &ReturnCase) -> Resu
 
     let (db2, campanha, fone) = (db.clone(), c.campaign_id, c.phone.clone());
     let (credor, rows, contato) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let credor = crate::konfiansa_history::campaign_credor(&db2, campanha)?;
+        let credor = campaign_credor(&db2, campanha)?;
         let rows = konfiansa_processos(&fone, credor)?;
         Ok((credor, rows, db2.campaign_contact_name(campanha, &Database::opt_out_key(&fone))))
     }).await.map_err(|e| e.to_string())??;
@@ -378,44 +366,6 @@ async fn encaminhar(db: &Arc<Database>, cfg: &AppConfig, c: &ReturnCase) -> Resu
     db.return_case_sent(c.case_id, &ids.join(","), &texto_interno(&aviso, &para))
 }
 
-/// Grava o interno e o externo nos processos do caso encaminhado (uma vez cada).
-async fn gravar_historicos(db: &Arc<Database>, cfg: &AppConfig, c: &ReturnCase) -> Result<(), String> {
-    let processos: Vec<i64> = c.processos.split(',').filter_map(|p| p.trim().parse().ok()).collect();
-    if processos.is_empty() { return db.return_case_finish(c.case_id, "gravado", "Sem processo para o histórico."); }
-    let externo = if c.externo.trim().is_empty() {
-        let conversa: Vec<(String, String)> = serde_json::from_str(&c.conversa).unwrap_or_default();
-        let aviso = Aviso { empresa: String::new(), doc: String::new(), telefone: c.phone.clone(), credor: credor_do_texto(&c.mensagem),
-            processos: processos.clone(), carteira: String::new(), chip: c.source.clone(), conversa: conversa_linhas(&conversa),
-            primeira: c.first_reply_at.clone() };
-        externo_por_ia(db, c.company_id, &cfg.retorno_ia_modelo, &fatos_externo(&aviso)).await?
-    } else { c.externo.clone() };
-    let (interno, ext, gravados) = (c.interno.clone(), externo.clone(), c.gravados.clone());
-    let feitos = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let usuario: String = crate::config::load_config().konfiansa_logon.trim().to_uppercase().chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')).collect();
-        let usuario = if usuario.is_empty() { "AUTOMACAO".to_string() } else { usuario };
-        let mut feitos: Vec<String> = gravados.split(';').filter(|x| !x.is_empty()).map(str::to_string).collect();
-        for p in processos {
-            if feitos.iter().any(|f| f.starts_with(&format!("{}#", p))) { continue; }
-            let i = crate::konfiansa_history::insert_once(p, crate::konfiansa_history::HISTORICO_TIPO, false,
-                &crate::konfiansa_history::sql_text(&sem_emoji(&interno)), &usuario)?;
-            let e = crate::konfiansa_history::insert_once(p, crate::konfiansa_history::TIPO_CONTATO_EFETIVO, true,
-                &crate::konfiansa_history::sql_text(&sem_emoji(&ext)), &usuario)?;
-            feitos.push(format!("{}#{}+ext{}", p, i, e));
-        }
-        Ok(feitos.join(";"))
-    }).await.map_err(|e| e.to_string())?;
-    match feitos {
-        Ok(g) => db.return_case_history(c.case_id, &externo, &g, "gravado"),
-        Err(e) => { db.return_case_history(c.case_id, &externo, &c.gravados, "encaminhado")?; Err(e) }
-    }
-}
-
-/// O credor curto já está no aviso enviado ("... respondeu ao disparo do Tecnoponto pedindo ...").
-fn credor_do_texto(msg: &str) -> String {
-    msg.split("respondeu ao disparo do ").nth(1).and_then(|r| r.split(" pedindo contato").next()).unwrap_or("").trim().to_string()
-}
-
 async fn tick(db: &Arc<Database>) -> Result<(), String> {
     let mut cfg = crate::config::load_config();
     if !cfg.retorno_negociador_enabled { return Ok(()); }
@@ -430,8 +380,7 @@ async fn tick(db: &Arc<Database>) -> Result<(), String> {
         coletar(&db2, &desde)
     }).await.map_err(|e| e.to_string())??;
     for c in db.return_cases_due(QUIET_SECS)? {
-        let r = if c.status == "aguardando" { encaminhar(db, &cfg, &c).await } else { gravar_historicos(db, &cfg, &c).await };
-        if let Err(e) = r {
+        if let Err(e) = encaminhar(db, &cfg, &c).await {
             eprintln!("[RETORNO] Caso {} ({}): {}", c.case_id, fmt_phone(&c.phone), e);
             db.return_case_retry(c.case_id, &e)?;
         }
@@ -493,10 +442,6 @@ Conversa: [09:27] De onde [09:27] Qual empresa vcs representam");
         assert_eq!(texto_interno(&aviso, "ao grupo da equipe (vez de Pessoa A)"),
             "Cliente respondeu ao disparo pelo número (47) 99999-0366 em 11/11 às 09:27; encaminhado ao grupo da equipe (vez de Pessoa A).\n\
 Conversa:\n[09:27] De onde\n[09:27] Qual empresa vcs representam");
-        let fatos = fatos_externo(&aviso);
-        assert!(fatos.contains("11/11/2026") && fatos.contains("(27) 99999-0001") && fatos.contains("(47) 99999-0366") && fatos.contains("Tecnoponto"), "{}", fatos);
-        assert!(!fatos.contains("REGINA") && !fatos.contains("Pessoa"));
-        assert_eq!(credor_do_texto(&mensagem(&aviso, None)), "Tecnoponto");
     }
 
     #[test]
@@ -542,16 +487,16 @@ Conversa:\n[09:27] De onde\n[09:27] Qual empresa vcs representam");
     }
 
     #[test]
-    fn documento_horario_e_ia() {
+    fn documento_horario_e_sair() {
         assert_eq!(documento("43625143844"), ("CPF".to_string(), "436.251.438-44".to_string()));
         assert_eq!(brasilia("2026-11-11 12:27:23").unwrap().format("%d/%m %H:%M").to_string(), "11/11 09:27");
         assert_eq!(brasilia("2026-11-11 01:00:00").unwrap().format("%d/%m %H:%M").to_string(), "10/11 22:00");
-        assert_eq!(sem_raciocinio("<think>pensando</think> Em 11/11/2026 realizamos 😀 contato."), "Em 11/11/2026 realizamos contato.");
-        let base = "Canal WhatsApp; data do contato 11/11/2026; número de origem (47) 99999-0366; telefone do devedor (27) 99999-0001; ...";
-        let bom = "Em 11/11/2026, o devedor respondeu pelo WhatsApp, do telefone (27) 99999-0001 ao número (47) 99999-0366; a solicitação foi direcionada ao negociador responsável.";
-        assert!(externo_ok(base, bom));
-        assert!(!externo_ok(base, &bom.replace("negociador responsável", "robô")));
-        assert!(!externo_ok(base, "O devedor respondeu e foi ao negociador."), "sem data e telefones não serve");
         assert!(crate::dispatcher::local_opt_out("SAIR") && !crate::dispatcher::local_opt_out("Qual empresa vcs representam"));
+    }
+
+    #[test]
+    fn variacoes_do_numero_com_e_sem_nono_digito() {
+        assert_eq!(phone_variants("+5511991703561"), vec!["11991703561", "1191703561"]);
+        assert_eq!(phone_variants("1191703561"), vec!["1191703561", "11991703561"]);
     }
 }

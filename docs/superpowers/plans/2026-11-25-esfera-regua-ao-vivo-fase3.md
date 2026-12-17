@@ -1,5 +1,7 @@
 # Régua Ao Vivo 15d/30d da Carteira da Marcela + Integração (Fase 3 — Esfera v3) Implementation Plan
 
+> **Substituído em 17/12/2026 (ordem do dono):** o Esfera não grava mais nada no Konfiansa e não usa mais a ponte (`KonfiansaBridge`). A leitura é só por `SELECT` com o usuário `Konfiansa_BI` (`src-tauri/src/konfiansa_sql.rs`) e o histórico é registrado por uma pessoa. O que este documento diz sobre ponte, sessão e gravação de histórico não vale mais.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Integrar Fase 1 + Fase 2B sobre `atualizacoes-2026-11-04` e implementar no Esfera v3 o motor contínuo **Régua Ao Vivo (15d e 30d)** da carteira da Marcela (Tecnoponto, credor `598`) com envio em bolha única preservando quebras de linha, consulta ao Konfiansa, travas fail-closed via VPS, variação leve por IA com bloco jurídico travado, histórico Konfiansa `63`/`100` interno+externo, modo Dry-run e painel de controle/aprovação na aba Campanhas.

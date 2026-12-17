@@ -1,5 +1,7 @@
 # Item 67 · Régua Ao Vivo pelo motor de envio, com posse e rodízio
 
+> **Substituído em 17/12/2026 (ordem do dono):** o Esfera não grava mais nada no Konfiansa e não usa mais a ponte (`KonfiansaBridge`). A leitura é só por `SELECT` com o usuário `Konfiansa_BI` (`src-tauri/src/konfiansa_sql.rs`) e o histórico é registrado por uma pessoa. O que este documento diz sobre ponte, sessão e gravação de histórico não vale mais.
+
 Branch `vicenzzopalma/regua-motor-envio-posse`, base `atualizacoes-2026-11-04` (`f106246`). Nenhuma mensagem real enviada, nenhum aparelho tocado, tela da Régua intocada.
 
 ## 1. Como o motor de campanha escolhe o aparelho hoje (base `f106246`)

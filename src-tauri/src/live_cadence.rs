@@ -777,16 +777,16 @@ pub fn fetch_marcela_portfolio() -> Result<(NaiveDate, Vec<KonfiansaProcessCandi
 
 /// Carteira inteira ou um processo só.
 pub fn fetch_marcela_portfolio_for(processo: Option<i64>) -> Result<(NaiveDate, Vec<KonfiansaProcessCandidate>), String> {
-    let titulos = crate::konfiansa_history::konfiansa_query(&query_marcela_portfolio_sql_for(MARCELA_CREDOR, MARCELA_COBRADOR, processo))?;
+    let titulos = crate::konfiansa_sql::query(&query_marcela_portfolio_sql_for(MARCELA_CREDOR, MARCELA_COBRADOR, processo))?;
     let processos: Vec<i64> = titulos.iter().filter_map(|r| v_i64(r, "Processo")).collect::<HashSet<_>>().into_iter().collect();
     let devedores: Vec<i64> = titulos.iter().filter_map(|r| v_i64(r, "Devedor")).collect::<HashSet<_>>().into_iter().collect();
     let mut cobrancas = Vec::new();
     for lote in processos.chunks(400) {
-        cobrancas.extend(crate::konfiansa_history::konfiansa_query(&query_charges_sql(lote))?);
+        cobrancas.extend(crate::konfiansa_sql::query(&query_charges_sql(lote))?);
     }
     let mut telefones = Vec::new();
     for lote in devedores.chunks(400) {
-        telefones.extend(crate::konfiansa_history::konfiansa_query(&query_phones_sql(lote))?);
+        telefones.extend(crate::konfiansa_sql::query(&query_phones_sql(lote))?);
     }
     parse_portfolio(&titulos, &cobrancas, &telefones)
 }
@@ -1223,19 +1223,7 @@ pub async fn send_approved_items(db: Arc<Database>) -> Result<usize, String> {
                     return Err(e);
                 }
                 enviados += 1;
-                let logon = crate::config::load_config().konfiansa_logon;
-                let it = item.clone();
-                let hist = tokio::task::spawn_blocking(move || {
-                    crate::konfiansa_history::record_cadence_history(it.processo, it.situacao, &it.stage, &it.phone, &it.titulos, &logon)
-                }).await.map_err(|e| e.to_string()).and_then(|r| r);
-                match hist {
-                    Ok(r) => db.live_cadence_set_history(item.item_id, &r),
-                    Err(e) => {
-                        db.live_cadence_set_history(item.item_id, &format!("erro: {}", e));
-                        db.live_cadence_log("erro", "historico_konfiansa", &format!("processo {}: {}", item.processo, e));
-                    }
-                }
-                db.live_cadence_log("info", "enviado", &format!("processo {} estágio {}", item.processo, item.stage));
+                db.live_cadence_log("info", "enviado", &format!("processo {} estágio {} (registrar no Konfiansa à mão)", item.processo, item.stage));
             }
             Err(e) if e.starts_with("SEM_WHATSAPP") => {
                 let _ = db.add_no_whatsapp(device.company_id, &item.phone, "regua_ao_vivo");
@@ -1486,6 +1474,13 @@ mod tests {
     fn um(c: KonfiansaProcessCandidate) -> CadenceDecision {
         let cnpj = c.cnpj.clone();
         avaliar(&[c], &vps_limpa(&cnpj)).remove(0)
+    }
+
+    #[test]
+    fn live_cadence_consultas_passam_na_trava_de_somente_leitura() {
+        for sql in [query_marcela_portfolio_sql(598, 151), query_marcela_portfolio_sql_for(598, 151, Some(1)), query_charges_sql(&[1, 2]), query_phones_sql(&[1, 2])] {
+            assert_eq!(crate::konfiansa_sql::validar_somente_leitura(&sql), Ok(()), "{}", sql);
+        }
     }
 
     #[test]

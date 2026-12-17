@@ -1,11 +1,9 @@
 // ============================================================
-// Esfera v3 — Konfiansa "quase-API" para Campanhas (konfiansa_fast.rs)
+// Esfera v3 — carteira do Konfiansa para Campanhas, somente leitura (konfiansa_fast.rs)
 //
 // Puxa a carteira de um cobrador (padrão: Marcela, CodCobrador 151) direto do Konfiansa para a
 // importação de contatos da campanha, com latência mínima:
-//   1. Ponte quente: o KonfiansaBridge.exe roda em `--serve` e mantém a conexão WCF autenticada
-//      aberta (PING a cada minuto parado, reconexão automática, encerra após 15 min sem uso).
-//      Se o modo quente falhar, cai na ponte fria de sempre (um processo por consulta).
+//   1. SELECT direto no banco com o usuário Konfiansa_BI (konfiansa_sql.rs), uma conexão por consulta.
 //   2. Consulta única somente leitura (um SELECT em lote, sem N+1) que já traz títulos vencidos em
 //      aberto, acordo vivo, pagamento recente e os celulares ordenados por qualificação.
 //   3. Cache em memória de 60 s (por cobrador/credor), invalidado pelo "Atualizar agora".
@@ -21,8 +19,6 @@
 // ============================================================
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
-use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -84,8 +80,6 @@ pub struct RawPortfolio {
     pub processos: Vec<RawProcess>,
     /// Tempo da consulta no Konfiansa.
     pub query_ms: u64,
-    /// "quente" (ponte persistente) ou "frio" (um processo por consulta).
-    pub modo: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -167,7 +161,6 @@ pub struct PortfolioResult {
     pub query_ms: u64,
     pub cached: bool,
     pub cache_age_ms: u64,
-    pub modo: String,
     pub hoje: String,
     pub situacoes_disponiveis: Vec<SituacaoResumo>,
 }
@@ -567,170 +560,13 @@ static FETCH_LOCK: Mutex<()> = Mutex::new(());
 static VPS_CACHE: std::sync::LazyLock<Mutex<TtlCache<String, VpsSuppressionResult>>> =
     std::sync::LazyLock::new(|| Mutex::new(TtlCache::new(CACHE_TTL)));
 
-// ------------------------------------------------------------------
-// Ponte quente (KonfiansaBridge.exe --serve)
-// ------------------------------------------------------------------
-
-struct Worker {
-    child: std::process::Child,
-    stdin: std::process::ChildStdin,
-    rx: Receiver<String>,
-    /// Último pedido do usuário (desliga após 15 min parado).
-    last_used: Instant,
-    /// Última conversa com a ponte, incluindo PING.
-    last_io: Instant,
-}
-
-impl Worker {
-    fn request(&mut self, line: &str, timeout: Duration) -> Result<Value, String> {
-        self.stdin.write_all(line.as_bytes()).and_then(|_| self.stdin.write_all(b"\n")).and_then(|_| self.stdin.flush())
-            .map_err(|_| "ponte do Konfiansa fechou".to_string())?;
-        let resp = self.rx.recv_timeout(timeout).map_err(|_| "ponte do Konfiansa sem resposta".to_string())?;
-        self.last_io = Instant::now();
-        serde_json::from_str::<Value>(&resp).map_err(|_| "resposta ilegível da ponte do Konfiansa".to_string())
-    }
-
-    fn stop(mut self) {
-        let _ = self.stdin.write_all(b"QUIT\n");
-        let _ = self.stdin.flush();
-        std::thread::sleep(Duration::from_millis(200));
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
-const QUERY_TIMEOUT: Duration = Duration::from_secs(90);
-const PING_IDLE: Duration = Duration::from_secs(60);
-const SHUTDOWN_IDLE: Duration = Duration::from_secs(15 * 60);
-
-/// Cópia da ponte só para o modo quente: o processo aberto trava o .exe, e a ponte fria (ou outra
-/// versão do Esfera) precisa poder recompilar o KonfiansaBridge.exe a qualquer momento.
-fn serve_exe() -> Result<std::path::PathBuf, String> {
-    let exe = crate::konfiansa_history::ensure_bridge()?;
-    let copia = crate::konfiansa_history::bridge_dir().join("KonfiansaBridgeServe.exe");
-    let igual = std::fs::read(&copia).ok().is_some_and(|c| std::fs::read(&exe).ok().as_deref() == Some(c.as_slice()));
-    if !igual {
-        std::fs::copy(&exe, &copia).map_err(|e| format!("cópia da ponte quente do Konfiansa: {}", e))?;
-    }
-    Ok(copia)
-}
-
-fn spawn_worker() -> Result<Worker, String> {
-    use std::process::Stdio;
-    let cfg = crate::config::load_config();
-    if cfg.konfiansa_win_user.trim().is_empty() || cfg.konfiansa_win_pass.is_empty() || cfg.konfiansa_logon.trim().is_empty() {
-        return Err("Credenciais do Konfiansa não configuradas (konfiansa_win_user, konfiansa_win_pass, konfiansa_logon).".into());
-    }
-    let exe = serve_exe()?;
-    let mut child = crate::adb_manager::create_cmd(&exe)
-        .arg("--serve")
-        .env("KONFIANSA_WIN_USER", cfg.konfiansa_win_user.trim())
-        .env("KONFIANSA_WIN_PASS", &cfg.konfiansa_win_pass)
-        .env("KONFIANSA_LOGON", cfg.konfiansa_logon.trim())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("ponte do Konfiansa: {}", e))?;
-    let stdin = child.stdin.take().ok_or("ponte do Konfiansa sem entrada")?;
-    let stdout = child.stdout.take().ok_or("ponte do Konfiansa sem saída")?;
-    let (tx, rx) = mpsc::channel::<String>();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            let Ok(line) = line else { break };
-            if tx.send(line).is_err() { break; }
-        }
-    });
-    let ready = rx.recv_timeout(Duration::from_secs(60)).map_err(|_| "ponte do Konfiansa não abriu a conexão".to_string());
-    let ready = ready.and_then(|l| serde_json::from_str::<Value>(&l).map_err(|_| "ponte do Konfiansa respondeu errado ao abrir".to_string()));
-    match ready {
-        Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {}
-        Ok(v) => {
-            let _ = child.kill();
-            return Err(format!("Konfiansa: {}", v.get("error").and_then(Value::as_str).unwrap_or("falha ao conectar")));
-        }
-        Err(e) => {
-            let _ = child.kill();
-            return Err(e);
-        }
-    }
-    start_keepalive();
-    let now = Instant::now();
-    Ok(Worker { child, stdin, rx, last_used: now, last_io: now })
-}
-
-/// Mantém a conexão viva (PING) e desliga a ponte depois de 15 min sem uso.
-fn start_keepalive() {
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        std::thread::spawn(|| loop {
-            std::thread::sleep(Duration::from_secs(20));
-            let Ok(mut g) = WORKER.try_lock() else { continue };
-            let Some(w) = g.as_mut() else { continue };
-            if w.last_used.elapsed() >= SHUTDOWN_IDLE {
-                if let Some(w) = g.take() { w.stop(); }
-            } else if w.last_io.elapsed() >= PING_IDLE {
-                let ok = w.request("PING", Duration::from_secs(30)).ok()
-                    .and_then(|v| v.get("ok").and_then(Value::as_bool)) == Some(true);
-                if !ok {
-                    if let Some(w) = g.take() { w.stop(); }
-                }
-            }
-        });
-    });
-}
-
-/// Consulta pela ponte quente. Queda da ponte: abre outra e repete uma vez. Erro do SQL volta
-/// direto (a ponte continua aberta). `Err((msg, true))` = a ponte quente não funcionou.
-fn warm_query(sql: &str) -> Result<Vec<Value>, (String, bool)> {
-    use base64::Engine;
-    let line = base64::engine::general_purpose::STANDARD.encode(sql.as_bytes());
-    let mut g = WORKER.lock().unwrap_or_else(|e| e.into_inner());
-    let mut last = String::new();
-    for _ in 0..2 {
-        if g.is_none() {
-            *g = Some(spawn_worker().map_err(|e| (e, true))?);
-        }
-        let w = g.as_mut().expect("ponte");
-        w.last_used = Instant::now();
-        match w.request(&line, QUERY_TIMEOUT) {
-            Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
-                return v.get("rows").and_then(Value::as_array).cloned().ok_or(("Konfiansa respondeu sem linhas.".into(), false));
-            }
-            Ok(v) => return Err((format!("Konfiansa: {}", v.get("error").and_then(Value::as_str).unwrap_or("erro")), false)),
-            Err(e) => {
-                last = e;
-                if let Some(w) = g.take() { w.stop(); }
-            }
-        }
-    }
-    Err((last, true))
-}
-
-/// Consulta somente leitura com a menor latência possível: ponte quente; se ela não abrir, a fria.
-pub fn fast_query(sql: &str) -> Result<(Vec<Value>, &'static str), String> {
-    match warm_query(sql) {
-        Ok(rows) => Ok((rows, "quente")),
-        Err((e, false)) => Err(e),
-        Err((_, true)) => crate::konfiansa_history::konfiansa_query(sql).map(|r| (r, "frio")),
-    }
-}
-
 /// Lê a carteira (sem cache).
 pub fn fetch_raw(cobrador: i64, credor: Option<i64>) -> Result<RawPortfolio, String> {
     let t0 = Instant::now();
-    let (rows, modo) = fast_query(&portfolio_sql(cobrador, credor))?;
+    let rows = crate::konfiansa_sql::query(&portfolio_sql(cobrador, credor))?;
     let query_ms = t0.elapsed().as_millis() as u64;
     let (hoje, processos) = parse_rows(&rows)?;
-    Ok(RawPortfolio { hoje, processos, query_ms, modo: modo.to_string() })
-}
-
-/// Pré-aquece a ponte (abre a conexão) sem consultar nada.
-pub fn warmup() -> Result<(), String> {
-    let mut g = WORKER.lock().unwrap_or_else(|e| e.into_inner());
-    if g.is_none() { *g = Some(spawn_worker()?); }
-    Ok(())
+    Ok(RawPortfolio { hoje, processos, query_ms })
 }
 
 // ------------------------------------------------------------------
@@ -807,7 +643,6 @@ pub async fn fetch_portfolio(db: Arc<crate::db::Database>, opts: FetchOptions) -
         query_ms: raw.query_ms,
         cached,
         cache_age_ms: age.as_millis() as u64,
-        modo: raw.modo.clone(),
         hoje: raw.hoje.format("%d/%m/%Y").to_string(),
         situacoes_disponiveis: situacoes_resumo(&raw),
     })
@@ -852,7 +687,7 @@ mod tests {
     }
 
     fn carteira(ps: Vec<RawProcess>) -> RawPortfolio {
-        RawPortfolio { hoje: hoje(), processos: ps, query_ms: 1, modo: "quente".into() }
+        RawPortfolio { hoje: hoje(), processos: ps, query_ms: 1 }
     }
 
     fn opts() -> FetchOptions {
@@ -1051,6 +886,7 @@ mod tests {
 
     #[test]
     fn konfiansa_fast_sql_somente_leitura_em_lote() {
+        assert_eq!(crate::konfiansa_sql::validar_somente_leitura(&portfolio_sql(151, Some(598))), Ok(()));
         let sql = portfolio_sql(151, None);
         let up = sql.to_uppercase();
         for proibida in ["INSERT ", "UPDATE ", "DELETE ", "MERGE ", "DROP ", "ALTER ", "EXEC", " INTO ", "TRUNCATE"] {

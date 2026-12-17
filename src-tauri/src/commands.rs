@@ -2343,7 +2343,7 @@ pub fn import_campaign_contacts(
     db.import_contacts_full(campaign_id, rows)
 }
 
-/// Registro de prova do histórico no Konfiansa: cada conversa, se foi gravada, onde e o erro.
+/// Registro de prova dos históricos que o Esfera gravou no Konfiansa até 17/12/2026 (só leitura).
 #[tauri::command]
 pub fn get_konfiansa_histories(state: State<'_, AppState>, token: String, limit: Option<i64>) -> Result<Vec<crate::db::KonfiansaHistoryRow>, String> {
     let session = validate_session(&state.sessions, &token)?;
@@ -2395,7 +2395,7 @@ pub fn dispatch_hub_error(status: u16, body: &str) -> String {
     }
 }
 
-/// Chama o hub da VPS (HTTPS com o certificado fixado, como o histórico do Konfiansa).
+/// Chama o hub da VPS (HTTPS com o certificado fixado, como a lista de disparados).
 async fn dispatch_hub(method: reqwest::Method, path: &str, body: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
     dispatch_hub_timeout(method, path, body, 60).await
 }
@@ -2499,7 +2499,6 @@ pub struct CentralLocalDados {
     pub chips: Vec<(Chip, crate::db::NetworkChipStatus)>,
     pub janela: SendWindowStatus,
     pub enviadas_hoje: Option<i64>,
-    pub konfiansa_ligado: bool,
     pub historicos: Vec<crate::db::KonfiansaHistoryRow>,
 }
 
@@ -2546,8 +2545,6 @@ fn central_aparelho_na_campanha(d: &Device, c: &Campaign) -> bool {
 
 /// Envios mínimos para o freio por respostas julgar o chip (o mesmo REPLY_SAMPLE do db.rs).
 const CENTRAL_FREIO_AMOSTRA: usize = 30;
-/// Histórico do Konfiansa com erro só vira pendência nestes dias (mesma janela do painel).
-const CENTRAL_HIST_ERRO_SECS: i64 = 3 * 86_400;
 
 /// Freio de verdade: chip pausado (ainda valendo) ou ritmo reduzido com envios suficientes para julgar.
 /// Chip novo, com poucos envios, nunca entra.
@@ -2665,40 +2662,17 @@ pub fn central_local(d: &CentralLocalDados, agora: chrono::DateTime<chrono::Utc>
     }
     let disparo = serde_json::json!({ "id": "disparo", "nome": "Disparo", "estado": estado, "detalhe": detalhe, "numeros": numeros, "acoes": acoes });
 
-    // Históricos do Konfiansa.
-    let conta = |s: &str| d.historicos.iter().filter(|h| h.status == s).count();
-    let (erros, pendentes, sem_processo) = (conta("erro"), conta("pendente"), conta("sem_processo"));
-    let gravados_24h = d.historicos.iter().filter(|h| h.status == "gravado"
-        && h.gravado_em.as_deref().and_then(central_parse_utc).map_or(false, |t| (agora - t).num_seconds() <= 86_400)).count();
-    // Lista vem do mais novo: o último resultado decide se a gravação está caída.
-    let ultimo_resultado = d.historicos.iter().find(|h| h.status != "pendente").map(|h| h.status.as_str());
-    let (k_estado, k_detalhe) = if !d.konfiansa_ligado {
-        ("pausado", "Desligado nas Configurações: as conversas do disparo não vão para o Konfiansa.".to_string())
-    } else if ultimo_resultado == Some("erro") {
-        ("caido", format!("A última gravação falhou. {} conversa(s) com erro esperando nova tentativa.", erros))
-    } else {
-        ("ok", format!("{} conversa(s) gravada(s) nas últimas 24 h; {} aguardando.", gravados_24h, pendentes))
-    };
+    // Históricos do Konfiansa: o Esfera não grava mais (dono, 17/12/2026); mostra só o que já foi gravado.
+    let conta = |st: &str| d.historicos.iter().filter(|h| h.status == st).count();
     let konfiansa = serde_json::json!({
-        "id": "konfiansa_hist", "nome": "Históricos no Konfiansa", "estado": k_estado, "detalhe": k_detalhe,
+        "id": "konfiansa_hist", "nome": "Históricos no Konfiansa", "estado": "pausado",
+        "detalhe": "O registro do histórico é feito por uma pessoa no Konfiansa. Aqui fica só o que o Esfera já tinha gravado.",
         "numeros": [
-            { "rotulo": "Gravados em 24 h", "valor": gravados_24h },
-            { "rotulo": "Aguardando", "valor": pendentes },
-            { "rotulo": "Com erro", "valor": erros },
-            { "rotulo": "Sem processo", "valor": sem_processo },
+            { "rotulo": "Já gravados", "valor": conta("gravado") },
+            { "rotulo": "Sem processo", "valor": conta("sem_processo") },
         ],
         "acoes": [central_abrir("Ver históricos", "/dispatch-numbers")],
     });
-    for h in d.historicos.iter().filter(|h| h.status == "erro").take(20) {
-        // Data ilegível conta como antiga: não prende pendência para sempre.
-        let Some(quando) = central_parse_utc(&h.created_at) else { continue };
-        if (agora - quando).num_seconds() > CENTRAL_HIST_ERRO_SECS { continue; }
-        let desistiu = h.tentativas >= 20;
-        pend.push(central_pendencia(format!("konfiansa_hist:{}", h.history_id), "konfiansa_hist", if desistiu { "alta" } else { "media" },
-            format!("Histórico de {} não gravado no Konfiansa", crate::konfiansa_history::fmt_phone(&h.phone)),
-            format!("{}{}", if desistiu { "Tentativas esgotadas. " } else { "Vai tentar de novo sozinho. " }, crate::db::central_resumo(&h.erro, 160)),
-            central_iso(quando), Some(h.phone.clone()), vec![central_abrir("Ver históricos", "/dispatch-numbers")]));
-    }
     (vec![disparo, konfiansa], pend)
 }
 
@@ -2854,7 +2828,6 @@ fn central_ler_local(db: &Database, empresa: Option<i32>) -> CentralLocalDados {
         campanhas, aparelhos, chips,
         janela: send_window_status_at(chrono::Local::now().naive_local()),
         enviadas_hoje,
-        konfiansa_ligado: config::load_config().konfiansa_history_enabled,
         historicos,
     }
 }
@@ -3025,7 +2998,6 @@ mod central_tests {
             chips: vec![chip(10, 1, "livre", "reduzido"), chip(11, 4, "livre", "reduzido"), chip(12, 3, "banido", "normal")],
             janela: janela(true),
             enviadas_hoje: Some(42),
-            konfiansa_ligado: true,
             historicos: vec![historico(3, "pendente", 0), historico(2, "gravado", 1), historico(1, "erro", 3)],
         }
     }
@@ -3049,8 +3021,7 @@ mod central_tests {
         assert!(ids.contains(&"disparo:chip:10:freio".to_string()));
         assert!(!ids.contains(&"disparo:chip:11:freio".to_string()), "freio fora de campanha só conta no cartão");
         assert!(ids.contains(&"disparo:chip:12:banido".to_string()));
-        assert!(ids.contains(&"konfiansa_hist:1".to_string()));
-        assert!(!ids.contains(&"konfiansa_hist:2".to_string()));
+        assert!(!ids.iter().any(|i| i.starts_with("konfiansa_hist:")), "o Esfera não grava mais: erro antigo não vira pendência");
         let a2 = pend.iter().find(|p| p["id"] == "aparelho:offline:2").unwrap();
         assert_eq!((a2["gravidade"].as_str(), a2["origem"].as_str()), (Some("alta"), Some("aparelho")));
         assert_eq!(a2["acoes"][0], json!({"acao": "local:reconectar_aparelho", "rotulo": "Reconectar", "params": {"serial": "A2", "companyId": 1}, "perigosa": false, "confirmar": null}));
@@ -3059,15 +3030,13 @@ mod central_tests {
         let c2 = pend.iter().find(|p| p["id"] == "disparo:campanha:2:pausa").unwrap();
         assert_eq!((c2["acoes"][0]["acao"].as_str(), c2["acoes"][0]["perigosa"].as_bool()), (Some("local:retomar_campanha"), Some(true)));
         assert_eq!(c2["acoes"][0]["params"]["campaignId"], 2);
-        let k = pend.iter().find(|p| p["id"] == "konfiansa_hist:1").unwrap();
-        assert_eq!(k["devedor"]["telefone"], "5575988052539");
-        assert_eq!(autos[1]["estado"], "ok");
-        assert!(autos[1]["detalhe"].as_str().unwrap().contains("1 conversa(s) gravada(s)"));
+        assert_eq!(autos[1]["estado"], "pausado");
+        assert!(autos[1]["detalhe"].as_str().unwrap().contains("feito por uma pessoa"));
         assert!(autos[0]["acoes"].as_array().unwrap().iter().any(|a| a["acao"] == "local:pausar_campanha" && a["params"]["campaignId"] == 1));
     }
 
     #[test]
-    fn estados_do_disparo_e_do_konfiansa() {
+    fn estados_do_disparo() {
         let mut d = dados();
         d.janela = janela(false);
         assert_eq!(central_local(&d, agora()).0[0]["estado"], "pausado");
@@ -3077,14 +3046,6 @@ mod central_tests {
         let mut d = dados();
         d.campanhas.retain(|c| c.status != "running");
         assert_eq!(central_local(&d, agora()).0[0]["estado"], "pausado");
-        let mut d = dados();
-        d.historicos = vec![historico(5, "erro", 20), historico(4, "gravado", 1)];
-        let (autos, pend) = central_local(&d, agora());
-        assert_eq!(autos[1]["estado"], "caido");
-        assert_eq!(pend.iter().find(|p| p["id"] == "konfiansa_hist:5").unwrap()["gravidade"], "alta");
-        let mut d = dados();
-        d.konfiansa_ligado = false;
-        assert_eq!(central_local(&d, agora()).0[1]["estado"], "pausado");
     }
 
     #[test]
@@ -3205,14 +3166,11 @@ mod central_tests {
         let mut pausa_vencida = chip(22, 2, "pausado", "normal");
         pausa_vencida.0.restricted_until = Some("2026-11-08 10:00:00".into());
         d.chips = vec![novo, pausado, pausa_vencida];
-        d.historicos = vec![historico(9, "erro", 3)];
-        d.historicos[0].created_at = "2026-11-05 10:00:00".into();
         let (autos, pend) = central_local(&d, agora());
         let ids = ids(&pend);
         assert!(!ids.contains(&"disparo:chip:20:freio".to_string()), "chip novo com poucos envios não é freio");
         assert!(ids.contains(&"disparo:chip:21:freio".to_string()));
         assert!(!ids.contains(&"disparo:chip:22:freio".to_string()));
-        assert!(!ids.contains(&"konfiansa_hist:9".to_string()), "erro de mais de 3 dias não vira pendência");
         assert!(autos[0]["numeros"].as_array().unwrap().iter().any(|n| n["rotulo"] == "Chips em freio" && n["valor"] == 1));
     }
 
@@ -7115,7 +7073,7 @@ pub fn skip_live_cadence_item(state: State<'_, AppState>, token: String, item_id
 }
 
 // ------------------------------------------------------------------
-// Konfiansa "quase-API" para Campanhas (konfiansa_fast.rs)
+// Carteira do Konfiansa para Campanhas, só leitura (konfiansa_fast.rs)
 // ------------------------------------------------------------------
 
 /// Carteira do cobrador (padrão: Marcela) pronta para importar na campanha: fora de Acordo e de
@@ -7146,13 +7104,6 @@ pub async fn konfiansa_fast_fetch_portfolio(
         force_refresh,
     };
     crate::konfiansa_fast::fetch_portfolio(state.db.clone(), opts).await
-}
-
-/// Abre a conexão quente com o Konfiansa antes da primeira consulta (sem ler dados).
-#[tauri::command]
-pub async fn konfiansa_fast_warmup(state: State<'_, AppState>, token: String) -> Result<(), String> {
-    require_cadence_manager(&state, &token)?;
-    tokio::task::spawn_blocking(crate::konfiansa_fast::warmup).await.map_err(|e| e.to_string())?
 }
 
 // Item #40: na sincronização de aparelhos, o ID físico lido no transporte é a única prova.

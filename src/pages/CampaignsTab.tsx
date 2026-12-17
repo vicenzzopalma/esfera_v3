@@ -4640,7 +4640,7 @@ function ReturnNumberSelector({ companyId, devices, selected, value, onChange }:
   const missingNumbers = selectedDevices.filter((d) => !options.some((o) => o.deviceId === d.id));
   const uniqueOptions = options.filter((option, index, rows) => rows.findIndex((r) => r.phone === option.phone) === index);
   return (
-    <FormSection title="WhatsApp retorno" description="Resposta de quem esta campanha enviou, pelo número que enviou: SAIR vai ao descadastro; o resto vai ao negociador do processo (ou ao grupo da equipe, em rodízio) e vira histórico no Konfiansa. Nada é enviado ao devedor.">
+    <FormSection title="WhatsApp retorno" description="Resposta de quem esta campanha enviou, pelo número que enviou: SAIR vai ao descadastro; o resto vai ao negociador do processo (ou ao grupo da equipe, em rodízio). O histórico é registrado por uma pessoa no Konfiansa. Nada é enviado ao devedor.">
       <label className="block space-y-2 text-sm">
         <span>Número do retorno</span>
         <select className="w-full rounded-lg border border-border bg-surface px-3 py-2" value={matchingOption?.phone || value} onChange={(e) => onChange(e.target.value)}>
@@ -7741,7 +7741,7 @@ export function LiveCadenceModal({ isOpen, onClose, companyId }: { isOpen: boole
           {dirty && <Badge variant="warning">Não salvo</Badge>}
         </span>
       }
-      description="Lembrete de 15 dias e Aviso de Negativação e Protesto de 30 dias, lidos do Konfiansa e conferidos na VPS antes de cada envio."
+      description="Lembrete de 15 dias e Aviso de Negativação e Protesto de 30 dias, lidos do Konfiansa e conferidos na VPS antes de cada envio. O histórico do envio é registrado por uma pessoa no Konfiansa."
       closeOnOverlayClick={false}
       footer={footer}
     >

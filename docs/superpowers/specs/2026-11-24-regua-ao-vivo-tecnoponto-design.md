@@ -1,5 +1,7 @@
 # Design: Identificador Universal de Corpo e Régua Ao Vivo 15d/30d (Tecnoponto / Carteira da Marcela)
 
+> **Substituído em 17/12/2026 (ordem do dono):** o Esfera não grava mais nada no Konfiansa e não usa mais a ponte (`KonfiansaBridge`). A leitura é só por `SELECT` com o usuário `Konfiansa_BI` (`src-tauri/src/konfiansa_sql.rs`) e o histórico é registrado por uma pessoa. O que este documento diz sobre ponte, sessão e gravação de histórico não vale mais.
+
 **Data:** 24/11/2026  
 **Status:** Pronto para aprovação final do dono (pós Builder Check)  
 **Repositórios envolvidos:** Esfera v3 (`D:\Novo\Esfera v3`) e PAFIXA-ATENDIMENTO (`E:\PAFIXA-ATENDIMENTO` / VPS)  

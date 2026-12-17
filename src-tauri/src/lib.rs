@@ -31,7 +31,8 @@ mod spintax;
 mod tunnel_server;
 mod typing_quality;
 pub mod veritas_crm;
-pub mod konfiansa_history;
+pub mod evolution_sync;
+pub mod konfiansa_sql;
 pub mod live_cadence;
 pub mod konfiansa_fast;
 pub mod retorno_negociador;
@@ -186,7 +187,7 @@ pub fn run() {
             dispatcher::Dispatcher::start_persistent_adb_keepalive_loop(db_arc_clone.clone());
             dispatcher::Dispatcher::start_opt_out_import_loop(db_arc_clone.clone());
             dispatcher::Dispatcher::start_agent_update_loop(db_arc_clone.clone());
-            konfiansa_history::start(db_arc_clone.clone());
+            evolution_sync::start(db_arc_clone.clone());
             retorno_negociador::start(db_arc_clone.clone());
             live_cadence::start_worker(db_arc_clone.clone());
             // Cópia de segurança dos contatos: ao aparecer online e a cada 6 horas, um aparelho por vez.
@@ -279,7 +280,6 @@ pub fn run() {
             skip_live_cadence_item,
             live_cadence_synthetic_30d_test,
             konfiansa_fast_fetch_portfolio,
-            konfiansa_fast_warmup,
             get_campaign_sent_report,
             get_konfiansa_histories,
             // Números de disparo (Evolution + repasse, via hub)
