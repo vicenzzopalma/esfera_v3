@@ -333,11 +333,154 @@ impl AiEngine {
         Ok(())
     }
 
-    /// ESQUELETO
-    pub fn fixed_items(_aprovado: &str) -> Vec<String> { Vec::new() }
+    fn is_sentence_end(token: &str) -> bool {
+        token.ends_with(['.', '!', '?', ':', ';'])
+    }
 
-    /// ESQUELETO
-    pub fn check_approved_text(_aprovado: &str, _novo: &str) -> Result<(), String> { Ok(()) }
+    /// Números do texto como estão escritos, um por trecho: "0800 728 8300", "(47) 99675-5648", "323080".
+    fn number_phrases(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut atual: Vec<&str> = Vec::new();
+        let mut fecha = |atual: &mut Vec<&str>| {
+            if atual.is_empty() { return; }
+            let frase = atual.join(" ").trim_end_matches(['.', ',', ';', ':', '!', '?']).to_string();
+            atual.clear();
+            // Parênteses em volta do número inteiro não mudam o número; o do DDD fica.
+            let frase = match frase.strip_prefix('(').and_then(|f| f.strip_suffix(')')) {
+                Some(dentro) if !dentro.contains(')') => dentro.to_string(),
+                _ => frase.clone(),
+            };
+            out.push(frase);
+        };
+        for token in text.split_whitespace() {
+            if token.chars().any(|c| c.is_ascii_digit()) {
+                atual.push(token);
+                if token.ends_with(['.', ',', ';', ':', '!', '?']) { fecha(&mut atual); }
+            } else {
+                fecha(&mut atual);
+            }
+        }
+        fecha(&mut atual);
+        out
+    }
+
+    /// Número com a sigla que o identifica: "ANS Nº 323080".
+    fn labeled_numbers(text: &str) -> Vec<String> {
+        const ROTULOS: [&str; 6] = ["nº", "n°", "n.º", "n.", "número", "numero"];
+        let tokens: Vec<&str> = text.split_whitespace().collect();
+        let mut out = Vec::new();
+        for (i, token) in tokens.iter().enumerate() {
+            if !token.chars().any(|c| c.is_ascii_digit()) || i == 0 || !ROTULOS.contains(&tokens[i - 1].to_lowercase().as_str()) { continue; }
+            let inicio = if i >= 2 && Self::is_acronym(tokens[i - 2]) { i - 2 } else { i - 1 };
+            out.push(tokens[inicio..=i].join(" ").trim_end_matches(['.', ',', ';', ':', '!', '?']).to_string());
+        }
+        out
+    }
+
+    /// Sigla: duas ou mais letras, todas maiúsculas, sem pontuação colada.
+    fn is_acronym(w: &str) -> bool {
+        w.chars().count() >= 2 && w.chars().all(|c| c.is_alphabetic() && c.is_uppercase())
+    }
+
+    /// Nomes próprios e siglas como estão escritos: "GEAP Autogestão em Saúde", "Banco do Brasil", "SAIR".
+    fn proper_names(text: &str) -> Vec<String> {
+        const LIGA: [&str; 7] = ["de", "do", "da", "dos", "das", "em", "e"];
+        const FORA: [&str; 3] = ["nº", "n°", "n.º"];
+        let tokens: Vec<&str> = text.split_whitespace().collect();
+        let limpo = |t: &str| t.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+        let nome = |i: usize| {
+            let w = limpo(tokens[i]);
+            if FORA.contains(&w.to_lowercase().as_str()) || w.chars().any(|c| c.is_ascii_digit()) { return false; }
+            let inicio_de_frase = i == 0 || Self::is_sentence_end(tokens[i - 1]);
+            Self::is_acronym(&w) || (!inicio_de_frase && w.chars().count() >= 2 && w.chars().next().map_or(false, char::is_uppercase))
+        };
+        let solto = |i: usize| tokens[i].ends_with(char::is_alphanumeric);
+        let mut out: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < tokens.len() {
+            if !nome(i) { i += 1; continue; }
+            let mut fim = i;
+            while solto(fim) && fim + 1 < tokens.len() {
+                if nome(fim + 1) { fim += 1; }
+                else if fim + 2 < tokens.len() && LIGA.contains(&tokens[fim + 1]) && nome(fim + 2) { fim += 2; }
+                else { break; }
+            }
+            let frase = (i..=fim).map(|j| limpo(tokens[j])).collect::<Vec<_>>().join(" ");
+            if !out.contains(&frase) { out.push(frase); }
+            i = fim + 1;
+        }
+        out
+    }
+
+    /// Texto sem os marcadores de planilha, para não confundir {CPF PARCIAL} com sigla ou número.
+    fn without_markers(text: &str) -> String {
+        let mut t = text.to_string();
+        for m in crate::body_vars::find_unresolved_markers(text) { t = t.replace(&m, " \u{1} "); }
+        t
+    }
+
+    /// Itens do texto aprovado que a IA tem que repetir letra por letra: marcadores da planilha,
+    /// telefones e números, nomes próprios e siglas (GEAP, ANS, SAIR).
+    pub fn fixed_items(aprovado: &str) -> Vec<String> {
+        let limpo = Self::without_markers(aprovado);
+        let mut out: Vec<String> = Vec::new();
+        for item in crate::body_vars::find_unresolved_markers(aprovado).into_iter()
+            .chain(Self::labeled_numbers(&limpo)).chain(Self::number_phrases(&limpo)).chain(Self::proper_names(&limpo)) {
+            if !out.contains(&item) { out.push(item); }
+        }
+        out
+    }
+
+    /// Conferência do texto gerado contra o aprovado, para a campanha que só envia com IA. Qualquer
+    /// diferença no que é fixo, ou promessa, ameaça, certeza, link ou valor novo, conta como falha da IA.
+    pub fn check_approved_text(aprovado: &str, novo: &str) -> Result<(), String> {
+        let junta = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (aprovado, novo) = (junta(aprovado), junta(novo));
+        if novo.is_empty() { return Err("a IA devolveu texto vazio".into()); }
+        if aprovado.to_lowercase() == novo.to_lowercase() { return Err("a IA devolveu o texto sem mudar nada".into()); }
+        Self::validate_rewrite(&aprovado, &novo)?;
+
+        // Marcadores: os mesmos, na mesma quantidade e com a mesma escrita.
+        let (antes, depois) = (crate::body_vars::find_unresolved_markers(&aprovado), crate::body_vars::find_unresolved_markers(&novo));
+        if let Some(m) = antes.iter().chain(&depois).find(|m| aprovado.matches(m.as_str()).count() != novo.matches(m.as_str()).count()) {
+            return Err(format!("a IA mudou o marcador {}", m));
+        }
+        let (a, n) = (Self::without_markers(&aprovado), Self::without_markers(&novo));
+        let ordenados = |t: &str| { let mut v = Self::number_phrases(t); v.sort(); v };
+        if ordenados(&a) != ordenados(&n) { return Err("a IA mudou um telefone ou número".into()); }
+        if let Some(r) = Self::labeled_numbers(&a).iter().find(|r| !n.contains(r.as_str())) { return Err(format!("a IA mudou “{}”", r)); }
+        let palavras = |t: &str| -> Vec<String> { t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect() };
+        let (pa, pn) = (palavras(&a), palavras(&n));
+        if let Some(nome) = Self::proper_names(&a).iter().find(|nome| {
+            let alvo = palavras(nome);
+            !pn.windows(alvo.len()).any(|w| w == alvo.as_slice())
+        }) { return Err(format!("a IA mudou ou tirou “{}”", nome)); }
+        if let Some(w) = pn.iter().find(|w| Self::is_acronym(w) && !pa.contains(w)) { return Err(format!("a IA acrescentou “{}”", w)); }
+
+        // Ameaça, promessa e cobrança: só com a palavra exata do texto aprovado.
+        const SENSIVEIS: &[&str] = &[
+            "negativ", "protest", "judicia", "juridic", "process", "penhor", "bloque", "suspens", "suspend", "cancel", "serasa", "inadimpl",
+            "restri", "advogad", "mult", "juro", "prejudic", "prejuiz", "consequenc", "sanc", "penal", "perd", "imediat", "urgen", "ultim",
+            "prazo", "obrigat", "obrigac", "risco", "cobranc", "execuc", "acarret", "ocasion", "implic", "resultar", "evitavel", "deve", "devid", "divid",
+            "encerra", "interromp", "corte", "acao", "acoes", "medidas", "irregular", "sujeit", "grave",
+            "garant", "descont", "abat", "isenc", "isent", "parcel", "especia", "oportunidad", "vantag", "vantaj", "aprovad", "promet", "assegur",
+            "gratu", "gratis", "facilit", "exclusiv", "melhor", "quitad", "benefici", "perdao",
+        ];
+        const CERTEZA: &[&str] = &["sera", "serao", "havera", "ocorrera", "ficara", "ficarao", "tera", "terao", "ira", "irao", "iremos", "vai", "vao", "vamos", "causara", "gerara", "sofrera", "seguira", "resulta"];
+        let dobra = |v: &[String]| -> Vec<String> { v.iter().map(|w| crate::body_vars::normalize_var_key(w)).collect() };
+        let (fa, fnovo) = (dobra(&pa), dobra(&pn));
+        if let Some(i) = fnovo.iter().position(|w| !fa.contains(w) && (CERTEZA.contains(&w.as_str()) || SENSIVEIS.iter().any(|s| w.starts_with(s)))) {
+            return Err(format!("a IA acrescentou promessa, ameaça ou certeza (“{}”)", pn[i]));
+        }
+        // "evite transtornos como..." não pode virar afirmação de que eles vão acontecer.
+        if fa.iter().any(|w| w.starts_with("evit")) && !fnovo.iter().any(|w| ["evit", "previn", "preven"].iter().any(|s| w.starts_with(s))) {
+            return Err("a IA tirou o “evite” antes das consequências".into());
+        }
+        if crate::dispatcher::find_link(&novo).is_some() && crate::dispatcher::find_link(&aprovado).is_none() {
+            return Err("a IA acrescentou um link".into());
+        }
+        Ok(())
+    }
 
     fn trim_token_punct(raw: &str) -> &str {
         raw.trim_matches(|c: char| {

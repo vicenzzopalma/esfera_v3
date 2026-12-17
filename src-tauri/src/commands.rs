@@ -1880,7 +1880,7 @@ pub(crate) fn soft_delete_campaign_core(state: &AppState, campaign_id: i32) -> R
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_campaign_status(
     state: State<'_, AppState>,
     token: String,
@@ -4463,7 +4463,8 @@ fn campaign_message_error_with_columns(campaign: &crate::db::Campaign, hourly: i
     }))
 }
 
-#[tauri::command]
+/// Fora da thread da tela: com "Só enviar com texto gerado pela IA" o início espera a IA responder.
+#[tauri::command(async)]
 pub fn start_campaign(state: State<'_, AppState>, token: String, campaign_id: i32) -> Result<(), String> {
     let session = validate_session(&state.sessions, &token)?;
     let company_id = state.db.get_campaign_company_id(campaign_id)
@@ -4497,7 +4498,8 @@ pub(crate) fn start_campaign_core(state: &AppState, campaign_id: i32) -> Result<
     if campaign.delay_max < campaign.delay_min {
         return Err("Intervalo de envio inválido: o máximo deve ser maior ou igual ao mínimo.".to_string());
     }
-    if campaign.use_ai {
+    // Com "Só enviar com texto gerado pela IA" a prova é gerar o texto de verdade, no fim destas travas.
+    if campaign.use_ai && !campaign.requires_ai() {
         let config_opt = db.get_ai_config(company_id);
         let effective_provider = if !campaign.ai_provider.is_empty() {
             campaign.ai_provider.clone()
@@ -4531,6 +4533,7 @@ pub(crate) fn start_campaign_core(state: &AppState, campaign_id: i32) -> Result<
     if !db.get_devices(campaign.company_id).iter().any(|d| d.status == "online" && campaign.device_ids.iter().any(|id| d.esfera_device_id.as_deref() == Some(id.as_str()) || d.serial == *id)) {
         return Err("Nenhum dos aparelhos selecionados está online.".to_string());
     }
+    crate::dispatcher::check_ai_before_start(db, &campaign)?;
     // Iniciar/retomar é a revisão do operador: o freio de falhas recomeça a contar nos aparelhos da campanha.
     for d in db.get_devices(campaign.company_id).iter().filter(|d| campaign.device_ids.iter().any(|id| d.esfera_device_id.as_deref() == Some(id.as_str()) || d.serial == *id)) {
         for chip in db.get_chips(d.id) { let _ = db.reset_chip_brake(chip.id); }

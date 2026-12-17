@@ -381,7 +381,7 @@ fn foto_campanha(c: &Campaign) -> Value {
         "saudacao": c.greeting, "mensagem": c.message, "encerramento": c.closing,
         "intervaloMin": c.delay_min, "intervaloMax": c.delay_max, "aparelhos": c.device_ids,
         "numeroRetorno": c.return_number, "contatos": c.contacts_count, "enviados": c.sent_count, "falhas": c.failed_count,
-        "empresa": c.company_id,
+        "empresa": c.company_id, "usaIa": c.use_ai, "soEnviarComIa": c.requires_ai(),
     })
 }
 
@@ -647,6 +647,8 @@ pub struct CampanhaPatch {
     pub intervalo_max: Option<i32>,
     pub aparelhos: Option<Vec<String>>,
     pub numero_retorno: Option<String>,
+    /// Botão "Só enviar com texto gerado pela IA".
+    pub so_enviar_com_ia: Option<bool>,
 }
 
 /// Aplica o patch; devolve se mexeu em mensagem/intervalo (aí a validação da tela confere tudo).
@@ -660,6 +662,7 @@ pub fn aplicar_patch(c: &mut Campaign, p: CampanhaPatch) -> bool {
     if let Some(v) = p.intervalo_max { c.delay_max = v; conferir = true; }
     if let Some(v) = p.aparelhos { c.device_ids = v; }
     if let Some(v) = p.numero_retorno { c.return_number = v; }
+    if let Some(v) = p.so_enviar_com_ia { c.ai_required = Some(v); }
     conferir
 }
 
@@ -702,6 +705,9 @@ async fn editar_campanha<M: Motor>(State(ctx): C<M>, h: HeaderMap, Path(id): Pat
     let Json(patch) = match corpo { Ok(j) => j, Err(e) => return erro(StatusCode::BAD_REQUEST, format!("Corpo inválido: {}", e.body_text())) };
     let Some(c) = carregar_campanha(&ctx, id).await else { return erro(StatusCode::NOT_FOUND, "Campanha não encontrada.") };
     let antes = Some(foto_campanha(&c));
+    if patch.so_enviar_com_ia == Some(true) && !c.use_ai {
+        return erro(StatusCode::BAD_REQUEST, "“Só enviar com texto gerado pela IA” precisa de “Reescrever mensagens com IA” ligado na campanha (ligue na tela).");
+    }
     let mut nova = c.clone();
     let conferir = aplicar_patch(&mut nova, patch);
     escrever(&ctx, &ator, "editar campanha", format!("campanha {} ({})", id, c.name), c.company_id, antes,

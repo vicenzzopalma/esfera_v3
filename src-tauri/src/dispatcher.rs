@@ -1166,6 +1166,8 @@ fn campaign_fingerprint(c: &crate::db::Campaign) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (&c.greeting, &c.message, &c.closing, c.use_spintax, c.use_ai, &c.ai_provider, &c.ai_model, &c.ai_prompt).hash(&mut h);
+    // Só entra ligado: as variações já guardadas das campanhas antigas continuam valendo.
+    if c.requires_ai() { "somente_ia".hash(&mut h); }
     h.finish()
 }
 
@@ -1389,6 +1391,28 @@ impl Drop for PoolWorkerGuard {
     }
 }
 
+/// Provedores de IA desta campanha, na ordem de tentativa.
+fn campaign_ai_chain(db: &Database, campaign: &crate::db::Campaign) -> Vec<crate::db::AiConfig> {
+    let mut config = db.get_ai_config(campaign.company_id).unwrap_or_else(|| crate::db::AiConfig {
+        company_id: campaign.company_id,
+        provider: if campaign.ai_provider.is_empty() { "groq".to_string() } else { campaign.ai_provider.clone() },
+        model: if campaign.ai_model.is_empty() { "openai/gpt-oss-120b".to_string() } else { campaign.ai_model.clone() },
+        temperature: 0.7, system_prompt: String::new(), api_key: String::new(), endpoint: String::new(),
+    });
+    if !campaign.ai_provider.is_empty() && campaign.ai_provider != config.provider {
+        config.provider = campaign.ai_provider.clone();
+        config.endpoint = String::new();
+        if let Some((saved_key, saved_ep, saved_model)) = db.get_ai_provider_key(campaign.company_id, &campaign.ai_provider) {
+            config.api_key = saved_key;
+            if !saved_ep.is_empty() { config.endpoint = saved_ep; }
+            if !saved_model.is_empty() && campaign.ai_model.trim().is_empty() { config.model = saved_model; }
+        } else { config.api_key = String::new(); }
+    }
+    if !campaign.ai_model.trim().is_empty() { config.model = campaign.ai_model.clone(); }
+    if !campaign.ai_prompt.trim().is_empty() { config.system_prompt = campaign.ai_prompt.clone(); }
+    build_ai_fallback_chain(db, campaign.company_id, &config)
+}
+
 fn schedule_ai_pool(db: Arc<Database>, campaign: crate::db::Campaign) {
     let key = (campaign.id, campaign_fingerprint(&campaign));
     let needs_more = AI_VARIANT_POOLS.lock().map(|pools| pool_needs_more(&campaign, pools.get(&key))).unwrap_or(false);
@@ -1404,26 +1428,7 @@ fn schedule_ai_pool(db: Arc<Database>, campaign: crate::db::Campaign) {
         let _guard = PoolWorkerGuard(key);
         let db2 = db.clone();
         let campaign2 = campaign.clone();
-        let chain = match spawn_blocking(move || {
-            let mut config = db2.get_ai_config(campaign2.company_id).unwrap_or_else(|| crate::db::AiConfig {
-                company_id: campaign2.company_id,
-                provider: if campaign2.ai_provider.is_empty() { "groq".to_string() } else { campaign2.ai_provider.clone() },
-                model: if campaign2.ai_model.is_empty() { "openai/gpt-oss-120b".to_string() } else { campaign2.ai_model.clone() },
-                temperature: 0.7, system_prompt: String::new(), api_key: String::new(), endpoint: String::new(),
-            });
-            if !campaign2.ai_provider.is_empty() && campaign2.ai_provider != config.provider {
-                config.provider = campaign2.ai_provider.clone();
-                config.endpoint = String::new();
-                if let Some((saved_key, saved_ep, saved_model)) = db2.get_ai_provider_key(campaign2.company_id, &campaign2.ai_provider) {
-                    config.api_key = saved_key;
-                    if !saved_ep.is_empty() { config.endpoint = saved_ep; }
-                    if !saved_model.is_empty() && campaign2.ai_model.trim().is_empty() { config.model = saved_model; }
-                } else { config.api_key = String::new(); }
-            }
-            if !campaign2.ai_model.trim().is_empty() { config.model = campaign2.ai_model.clone(); }
-            if !campaign2.ai_prompt.trim().is_empty() { config.system_prompt = campaign2.ai_prompt.clone(); }
-            build_ai_fallback_chain(&db2, campaign2.company_id, &config)
-        }).await {
+        let chain = match spawn_blocking(move || campaign_ai_chain(&db2, &campaign2)).await {
             Ok(chain) => chain,
             Err(_) => return,
         };
@@ -1468,6 +1473,8 @@ fn pooled_ai_message(campaign: &crate::db::Campaign, contact_name: &str) -> Opti
 struct BuiltMessage {
     text: String,
     fallback: bool,
+    /// Campanha que só envia com IA e a IA falhou: não há texto que possa sair, só o motivo.
+    ai_error: Option<String>,
 }
 
 /// Quanto a montagem espera o banco de variações encher (o mesmo teto da cadeia de IA mais lenta).
@@ -1491,7 +1498,7 @@ fn upgrade_fallback(campaign: &crate::db::Campaign, contact: &crate::db::Contact
         return built;
     }
     match pooled_ai_message(campaign, &contact.contact_name).and_then(|ai| ai_variant_for_contact(campaign, &ai, contact)) {
-        Some(text) => BuiltMessage { text, fallback: false },
+        Some(text) => BuiltMessage { text, fallback: false, ai_error: None },
         None => built,
     }
 }
@@ -1689,6 +1696,13 @@ async fn build_message_with_wait(
     _app_handle: Option<AppHandle>,
     wait: Duration,
 ) -> BuiltMessage {
+    if campaign.requires_ai() {
+        let (text, ai_error) = match ai_text_required(&db_arc, &campaign, &next_contact).await {
+            Ok(text) => (text, None),
+            Err(e) => (String::new(), Some(e)),
+        };
+        return BuiltMessage { text, fallback: false, ai_error };
+    }
     // Monta o texto base: saudação + corpo + despedida, com Spintax resolvido
     let campaign_text = {
         let mut full = String::new();
@@ -1720,25 +1734,103 @@ async fn build_message_with_wait(
         if let Some(ai) = ai_variant_waiting(&db_arc, &campaign, &next_contact.contact_name, wait).await {
             // A variação só vale se manteve os marcadores da planilha e, preenchida, não sobrou nenhum.
             if let Some(text) = ai_variant_for_contact(&campaign, &ai, &next_contact) {
-                return BuiltMessage { text, fallback: false };
+                return BuiltMessage { text, fallback: false, ai_error: None };
             }
-            return BuiltMessage { text: AiEngine::replace_contact_name(&campaign_text, &next_contact.contact_name), fallback: false };
+            return BuiltMessage { text: AiEngine::replace_contact_name(&campaign_text, &next_contact.contact_name), fallback: false, ai_error: None };
         }
         // Nenhuma IA respondeu no prazo: sai o texto original (regra de sempre), marcado para ser
         // trocado pela variação se ela ficar pronta antes do envio.
         eprintln!("[DISPATCHER IA] Nenhuma variação da IA em {} s; texto original para {}.", wait.as_secs(), next_contact.phone);
-        return BuiltMessage { text: AiEngine::replace_contact_name(&campaign_text, &next_contact.contact_name), fallback: true };
+        return BuiltMessage { text: AiEngine::replace_contact_name(&campaign_text, &next_contact.contact_name), fallback: true, ai_error: None };
     }
-    BuiltMessage { text: AiEngine::replace_contact_name(&campaign_text, &next_contact.contact_name), fallback: false }
+    BuiltMessage { text: AiEngine::replace_contact_name(&campaign_text, &next_contact.contact_name), fallback: false, ai_error: None }
 }
 
-/// ESQUELETO
-async fn prepare_or_pause(db: &Arc<Database>, campaign: &crate::db::Campaign, contact: &crate::db::Contact, app: &Option<AppHandle>) -> Option<String> {
-    Some(build_message_with_wait(db.clone(), campaign.clone(), contact.clone(), app.clone(), Duration::from_millis(300)).await.text)
+/// Campanha que só envia com IA: voltas pela lista de provedores antes de desistir do contato.
+const AI_REQUIRED_ROUNDS: usize = 2;
+/// Espera entre uma volta e outra.
+const AI_REQUIRED_GAP: Duration = Duration::from_secs(2);
+/// Teto de um provedor e teto de tudo, para o aparelho não ficar preso numa IA lenta.
+const AI_REQUIRED_PROVIDER_LIMIT: Duration = Duration::from_secs(95);
+const AI_REQUIRED_LIMIT: Duration = Duration::from_secs(240);
+const AI_REQUIRED_WITHOUT_AI: &str = "o botão “Só enviar com texto gerado pela IA” está ligado e “Reescrever mensagens com IA” está desligado. Ligue a IA ou desligue o botão";
+
+/// Texto deste contato gerado agora pela IA e conferido contra o aprovado. Só o corpo vai para a IA, com
+/// os marcadores ({PROCESSO}, {CPF PARCIAL}, {nome}); saudação, encerramento e os dados do contato entram
+/// aqui, no computador. Err = nenhum provedor devolveu texto que possa sair.
+async fn ai_text_required(db: &Arc<Database>, campaign: &crate::db::Campaign, contact: &crate::db::Contact) -> Result<String, String> {
+    if !campaign.use_ai { return Err(AI_REQUIRED_WITHOUT_AI.into()); }
+    let (db2, campaign2) = (db.clone(), campaign.clone());
+    let chain = spawn_blocking(move || campaign_ai_chain(&db2, &campaign2)).await.map_err(|_| "falha ao ler a configuração da IA".to_string())?;
+    let base = message_parts(&base_with_name_placeholder(campaign));
+    let corpo = ai_body_range(campaign, base.len()).filter(|r| !r.is_empty()).ok_or("a mensagem não tem corpo para a IA reescrever")?;
+    let pedido = base[corpo.clone()].join("\n\n");
+    let fixos = AiEngine::fixed_items(&pedido);
+    let regra = format!("TEXTO APROVADO, trate como notificação formal: mude só a redação, mantendo o tom e o conteúdo. \
+        Copie letra por letra estes itens: {}. Consequências citadas: com as mesmas palavras e sempre como algo a evitar, nunca como certeza. \
+        Não acrescente promessa, oferta, ameaça, prazo, saudação, despedida, sigla, número ou link.", fixos.join(" | "));
+    let prazo = Instant::now() + AI_REQUIRED_LIMIT;
+    let mut falhas: Vec<String> = Vec::new();
+    for volta in 0..AI_REQUIRED_ROUNDS {
+        if volta > 0 { sleep(AI_REQUIRED_GAP).await; }
+        falhas.clear();
+        for cfg in &chain {
+            let resta = prazo.saturating_duration_since(Instant::now()).min(AI_REQUIRED_PROVIDER_LIMIT);
+            if resta.is_zero() { break; }
+            let mut cfg = cfg.clone();
+            cfg.system_prompt = format!("{}\n{}", cfg.system_prompt.trim(), regra).trim().to_string();
+            let gerado = timeout(resta, AiEngine::rewrite_parts(std::slice::from_ref(&cfg), &pedido)).await
+                .unwrap_or_else(|_| Err("tempo esgotado".into()))
+                .and_then(|novo| {
+                    if novo.len() != corpo.len() { return Err("a IA mudou a quantidade de partes".into()); }
+                    for (i, texto) in corpo.clone().zip(&novo) {
+                        AiEngine::check_approved_text(&base[i], texto)?;
+                        if !ai_body_part_ok(&base[i], texto) { return Err("a IA acrescentou algo fora do texto aprovado".into()); }
+                    }
+                    Ok(novo)
+                });
+            match gerado {
+                Ok(novo) => {
+                    println!("[DISPATCHER IA] Texto da campanha {} gerado por {} / {}.", campaign.id, cfg.provider, cfg.model);
+                    let mut partes = base.clone();
+                    for (i, texto) in corpo.clone().zip(novo) { partes[i] = texto; }
+                    // Marcador sem valor continua no texto: a trava final bloqueia só este contato.
+                    let texto = crate::body_vars::render_contact_vars(&partes.join("\n\n"), &contact.contact_name, &contact.extra_fields);
+                    return Ok(AiEngine::replace_contact_name(&texto, &contact.contact_name));
+                }
+                Err(e) => {
+                    eprintln!("[DISPATCHER IA] {} não gerou o texto da campanha {}: {}", cfg.provider, campaign.id, e);
+                    let e = e.strip_prefix(&format!("{}: ", cfg.provider)).unwrap_or(&e);
+                    falhas.push(format!("{}: {}", cfg.provider, e.chars().take(80).collect::<String>()));
+                }
+            }
+        }
+    }
+    Err(if falhas.is_empty() { "nenhum provedor de IA respondeu no prazo".into() } else { falhas.join("; ") })
 }
 
-/// ESQUELETO
-pub(crate) fn check_ai_before_start(_db: &Arc<Database>, _campaign: &crate::db::Campaign) -> Result<(), String> { Ok(()) }
+/// Motivo que a tela mostra quando a IA não gerou o texto.
+fn ai_required_reason(falha: &str) -> String {
+    if falha == AI_REQUIRED_WITHOUT_AI { return format!("Sem IA, nada foi enviado: {}.", falha); }
+    format!("A IA não gerou o texto, então nada foi enviado. O contato continua na fila: confira a IA e retome. Para enviar o texto aprovado sem IA, desligue “Só enviar com texto gerado pela IA”. Detalhe: {}", falha)
+}
+
+/// Iniciar ou retomar com o botão ligado: a IA tem que gerar agora o texto do próximo contato. O texto fica
+/// guardado para ele. Bloqueia quem chama, por isso não pode rodar na thread da tela.
+pub(crate) fn check_ai_before_start(db: &Arc<Database>, campaign: &crate::db::Campaign) -> Result<(), String> {
+    if !campaign.requires_ai() { return Ok(()); }
+    if !campaign.use_ai { return Err(ai_required_reason(AI_REQUIRED_WITHOUT_AI)); }
+    let contact = db.try_get_pending_contacts(campaign.id, 1).map_err(|e| e.to_string())?.into_iter().next()
+        .ok_or("Não há contatos pendentes nesta campanha.")?;
+    let (db, campaign) = (db.clone(), campaign.clone());
+    std::thread::spawn(move || {
+        let text = tauri::async_runtime::block_on(ai_text_required(&db, &campaign, &contact)).map_err(|e| ai_required_reason(&e))?;
+        if let Ok(mut m) = RETRY_MESSAGES.lock() {
+            m.insert((campaign.id, contact.id), (campaign_fingerprint(&campaign), contact.contact_name.clone(), text));
+        }
+        Ok(())
+    }).join().unwrap_or_else(|_| Err("Falha interna ao testar a IA; nada foi enviado.".into()))
+}
 
 /// Versão da IA para este contato: só vale se manteve todos os marcadores de planilha do modelo
 /// e, preenchida com os dados do contato, não sobrou marcador. Senão, usa o texto original.
@@ -2481,6 +2573,66 @@ async fn maintain_campaign_without_device(
     sleep(Duration::from_secs(campaign.delay_min.max(15) as u64)).await;
 }
 
+/// Texto pronto para este contato: o guardado da tentativa anterior, o pré-carregado ou um novo. None =
+/// campanha que só envia com IA e a IA não gerou o texto; a campanha sai daqui pausada com o motivo.
+async fn prepare_or_pause(
+    db_arc: &Arc<Database>,
+    campaign: &crate::db::Campaign,
+    next_contact: &crate::db::Contact,
+    app_handle: &Option<AppHandle>,
+) -> Option<String> {
+    // Mantém a mesma variação quando a tentativa volta sem enviar, sem apagar contatos reivindicados por outro aparelho.
+    let fingerprint = campaign_fingerprint(campaign);
+    let cached = RETRY_MESSAGES.lock().ok().and_then(|mut m| {
+        let reg = CONTACT_CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|&(campaign_id, contact_id), _| {
+            campaign_id != campaign.id || contact_id == next_contact.id || reg.is_contact_claimed(campaign_id, contact_id)
+        });
+        drop(reg);
+        m.get(&(campaign.id, next_contact.id))
+            .filter(|(fp, name, _)| *fp == fingerprint && *name == next_contact.contact_name)
+            .map(|(_, _, text)| text.clone())
+    });
+    // Mensagem: usa a pré-carregada durante a pausa do contato anterior, se houver.
+    let prefetched = if cached.is_none() { PREFETCHED_MESSAGES.lock().ok().and_then(|mut m| m.remove(&(campaign.id, next_contact.id))) } else { None };
+    if let Some(text) = cached { return Some(text); }
+    let da_pre_carga = prefetched.is_some();
+    let mut built = match prefetched {
+        // Só vale se a campanha não mudou desde a pré-carga (texto, spintax, IA). Se a IA
+        // ainda está enchendo o banco, espera essa pré-carga em vez de refazer do zero.
+        Some((fp, handle)) if fp == fingerprint => match handle.await {
+            Ok(m) => {
+                println!("[DISPATCHER] Mensagem de {} já estava pronta (pré-carregada).", next_contact.phone);
+                m
+            }
+            Err(_) => build_message(db_arc.clone(), campaign.clone(), next_contact.clone(), app_handle.clone()).await,
+        },
+        Some((_, handle)) => {
+            handle.abort();
+            println!("[DISPATCHER] Campanha editada depois da pré-carga: refazendo a mensagem de {}.", next_contact.phone);
+            build_message(db_arc.clone(), campaign.clone(), next_contact.clone(), app_handle.clone()).await
+        }
+        None => build_message(db_arc.clone(), campaign.clone(), next_contact.clone(), app_handle.clone()).await,
+    };
+    // A pré-carga falhou minutos atrás; a IA pode ter voltado. Só ela ganha uma segunda chance.
+    if built.ai_error.is_some() && da_pre_carga {
+        built = build_message(db_arc.clone(), campaign.clone(), next_contact.clone(), app_handle.clone()).await;
+    }
+    if let Some(falha) = built.ai_error.take() {
+        pause_campaign_with_reason(db_arc, campaign, app_handle, &ai_required_reason(&falha), None);
+        return None;
+    }
+    // A IA atrasou e a variação ficou pronta depois: troca o original por ela.
+    let built = upgrade_fallback(campaign, next_contact, built);
+    // O original não fica guardado para a nova tentativa: ela espera a IA de novo.
+    if !built.fallback {
+        if let Ok(mut m) = RETRY_MESSAGES.lock() {
+            m.insert((campaign.id, next_contact.id), (fingerprint, next_contact.contact_name.clone(), built.text.clone()));
+        }
+    }
+    Some(built.text)
+}
+
 /// Trata um contato já reivindicado para `target_device`. A reivindicação vive até o fim do
 /// tratamento (inclusive `record_contact_send_failure` após a pausa).
 async fn dispatch_claimed_contact(
@@ -2577,48 +2729,15 @@ async fn dispatch_claimed_contact(
     let lookup_ms = lookup_started.elapsed().as_millis();
     let preparation_started = Instant::now();
 
-    // Mantém a mesma variação quando a tentativa volta sem enviar, sem apagar contatos reivindicados por outro aparelho.
-    let fingerprint = campaign_fingerprint(&campaign);
-    let cached = RETRY_MESSAGES.lock().ok().and_then(|mut m| {
-        let reg = CONTACT_CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
-        m.retain(|&(campaign_id, contact_id), _| {
-            campaign_id != campaign.id || contact_id == next_contact.id || reg.is_contact_claimed(campaign_id, contact_id)
-        });
-        drop(reg);
-        m.get(&(campaign.id, next_contact.id))
-            .filter(|(fp, name, _)| *fp == fingerprint && *name == next_contact.contact_name)
-            .map(|(_, _, text)| text.clone())
-    });
-    // Mensagem: usa a pré-carregada durante a pausa do contato anterior, se houver.
-    let prefetched = if cached.is_none() { PREFETCHED_MESSAGES.lock().ok().and_then(|mut m| m.remove(&(campaign.id, next_contact.id))) } else { None };
-    let message_to_send = if let Some(text) = cached { text } else {
-        let built = match prefetched {
-            // Só vale se a campanha não mudou desde a pré-carga (texto, spintax, IA). Se a IA
-            // ainda está enchendo o banco, espera essa pré-carga em vez de refazer do zero.
-            Some((fp, handle)) if fp == campaign_fingerprint(&campaign) => match handle.await {
-                Ok(m) => {
-                    println!("[DISPATCHER] Mensagem de {} já estava pronta (pré-carregada).", next_contact.phone);
-                    m
-                }
-                Err(_) => build_message(db_arc.clone(), campaign.clone(), next_contact.clone(), app_handle.clone()).await,
-            },
-            Some((_, handle)) => {
-                handle.abort();
-                println!("[DISPATCHER] Campanha editada depois da pré-carga: refazendo a mensagem de {}.", next_contact.phone);
-                build_message(db_arc.clone(), campaign.clone(), next_contact.clone(), app_handle.clone()).await
-            }
-            None => build_message(db_arc.clone(), campaign.clone(), next_contact.clone(), app_handle.clone()).await,
-        };
-        // A IA atrasou e a variação ficou pronta depois: troca o original por ela.
-        let built = upgrade_fallback(&campaign, &next_contact, built);
-        // O original não fica guardado para a nova tentativa: ela espera a IA de novo.
-        if !built.fallback {
-            if let Ok(mut m) = RETRY_MESSAGES.lock() {
-                m.insert((campaign.id, next_contact.id), (fingerprint, next_contact.contact_name.clone(), built.text.clone()));
-            }
-        }
-        built.text
+    // Campanha que só envia com IA e a IA falhou: pausada com o motivo, contato ainda pendente.
+    let Some(message_to_send) = prepare_or_pause(&db_arc, &campaign, &next_contact, &app_handle).await else {
+        return DispatchStep::Blocked;
     };
+    // Botão ligado com este contato já em preparo: o texto pronto não veio da IA, refaz na próxima volta.
+    if !campaign.requires_ai() && db_arc.campaign_requires_ai(campaign.id).unwrap_or(true) {
+        sleep(Duration::from_secs(1)).await;
+        return DispatchStep::Blocked;
+    }
 
     // Trava final do corpo, antes de reservar chip: marcador sem valor (ou link vindo da
     // planilha) bloqueia só este contato, sem digitar e sem gastar cota do chip.
@@ -4381,6 +4500,9 @@ mod somente_ia_tests {
         let _ = std::fs::remove_file(&path);
         let db = Arc::new(Database::init(path.to_string_lossy().as_ref()).unwrap());
         db.save_ai_config(&AiConfig { company_id: 1, provider: "openai".into(), model: "teste".into(), temperature: 0.7, system_prompt: String::new(), api_key: "chave".into(), endpoint: ia.url.clone() }).unwrap();
+        static PROXIMA: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(995_000);
+        db.pooled_conn().unwrap().execute("INSERT INTO ESF_Campaign(CampaignId,CampaignName,CompanyId,ExcluidoEm) VALUES(?1,'reserva de id',1,'x')",
+            [PROXIMA.fetch_add(10, std::sync::atomic::Ordering::SeqCst)]).unwrap();
         let id = db.create_campaign(&Campaign { id: 0, return_number: String::new(), name: "Teste GEAP".into(), greeting: SAUDACAO.into(), message: CORPO_GEAP.into(), closing: FIM.into(),
             delay_min: 30, delay_max: 60, use_spintax: false, use_ai, ai_model: String::new(), ai_provider: String::new(), ai_prompt: String::new(), device_ids: vec![], status: "running".into(),
             contacts_count: 0, sent_count: 0, failed_count: 0, company_id: 1, updated_at: String::new(), pause_reason: None, ai_required: Some(ai_required) }).unwrap();
@@ -4486,6 +4608,39 @@ mod somente_ia_tests {
         outro.id += 1000;
         assert_eq!(prepare_or_pause(&db, &camp, &outro, &None).await, None);
         assert_eq!(campanha(&db, camp.id).status, "paused");
+    }
+
+    /// Manual, com a IA de verdade e dados inventados. Lê só a configuração de IA do banco do Esfera, em
+    /// modo somente leitura: ESFERA_DB_RO=<esfera.db> cargo test --lib somente_ia_ao_vivo -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn somente_ia_ao_vivo() {
+        let ro = rusqlite::Connection::open_with_flags(std::env::var("ESFERA_DB_RO").expect("defina ESFERA_DB_RO"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let ia = ia_falsa(None).await;
+        let (db, camp, contato) = montar("ao_vivo", &ia, true, true);
+        let cfg = ro.query_row("SELECT Provider, Model, Temperature, SystemPrompt, ApiKey, Endpoint FROM ESF_AiConfig WHERE CompanyId=1", [], |r| Ok(AiConfig {
+            company_id: 1, provider: r.get(0)?, model: r.get(1)?, temperature: r.get(2)?, system_prompt: r.get(3)?, api_key: r.get(4)?, endpoint: r.get(5)? })).unwrap();
+        db.save_ai_config(&cfg).unwrap();
+        let mut st = ro.prepare("SELECT Provider, ApiKey, Endpoint, Model FROM ESF_AiProviderKey WHERE CompanyId=1").unwrap();
+        let chaves: Vec<(String, String, String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().filter_map(|r| r.ok()).collect();
+        for (p, k, e, m) in &chaves { db.save_ai_provider_key(1, p, k, e, m).unwrap(); }
+        // Situação de cada provedor, um por vez.
+        for cfg in campaign_ai_chain(&db, &camp) {
+            let t = Instant::now();
+            let r = timeout(AI_REQUIRED_PROVIDER_LIMIT, AiEngine::rewrite_parts(std::slice::from_ref(&cfg), "Olá, entre em contato conosco quando puder.")).await;
+            let r = match r { Ok(Ok(_)) => "respondeu".to_string(), Ok(Err(e)) => format!("FALHOU: {}", e), Err(_) => "FALHOU: tempo".into() };
+            println!("PROVEDOR {} / {}: {} em {:.1} s", cfg.provider, cfg.model, r, t.elapsed().as_secs_f32());
+        }
+        for (i, (nome, processo, cpf)) in [("MARIA INVENTADA DA SILVA", "111/222333", "***444555**"), ("JOSE FICTICIO PEREIRA", "222/333444", "***555666**"), ("ANA EXEMPLO DE SOUZA", "333/444555", "***666777**")].iter().enumerate() {
+            let mut c = contato.clone();
+            c.contact_name = nome.to_string();
+            c.extra_fields = [("PROCESSO", *processo), ("CPF PARCIAL", *cpf)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let t = Instant::now();
+            let r = ai_text_required(&db, &camp, &c).await;
+            println!("EXEMPLO {} ({:.1} s): {}\n", i + 1, t.elapsed().as_secs_f32(), r.unwrap_or_else(|e| format!("FALHOU: {}", e)));
+        }
+        drop(db);
+        let _ = std::fs::remove_file(std::env::temp_dir().join(format!("esfera_somente_ia_ao_vivo_{}.db", std::process::id())));
     }
 
     #[test]
@@ -4598,7 +4753,7 @@ mod ai_wait_tests {
     fn original_da_pre_carga_vira_variacao_quando_ela_fica_pronta() {
         let campaign = campanha(990_004);
         let key = (campaign.id, campaign_fingerprint(&campaign));
-        let original = BuiltMessage { text: "Oi Lia\n\nCorpo original".into(), fallback: true };
+        let original = BuiltMessage { text: "Oi Lia\n\nCorpo original".into(), fallback: true, ai_error: None };
         let mantido = upgrade_fallback(&campaign, &contato("Lia"), original);
         assert_eq!(mantido.text, "Oi Lia\n\nCorpo original");
         assert!(mantido.fallback);
@@ -4606,7 +4761,7 @@ mod ai_wait_tests {
         let trocado = upgrade_fallback(&campaign, &contato("Lia"), mantido);
         assert_eq!(trocado.text, "Oi Lia\n\nCorpo reescrito");
         assert!(!trocado.fallback);
-        let da_ia = BuiltMessage { text: "Texto da IA".into(), fallback: false };
+        let da_ia = BuiltMessage { text: "Texto da IA".into(), fallback: false, ai_error: None };
         assert_eq!(upgrade_fallback(&campaign, &contato("Lia"), da_ia).text, "Texto da IA");
     }
 
