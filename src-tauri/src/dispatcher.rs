@@ -4570,7 +4570,7 @@ mod somente_ia_tests {
         assert!(continua_pendente(&db, &contato));
         // Outro provedor da cadeia com texto bom: segue, sem cair no texto aprovado.
         let boa = ia_falsa(Some(CORPO_GEAP_IA)).await;
-        db.save_ai_provider_key(1, "cloudflare", "chave", &boa.url, "teste").unwrap();
+        db.save_ai_provider_key(1, "requesty", "chave", &boa.url, "teste").unwrap();
         db.set_campaign_status(camp.id, "running").unwrap();
         let texto = prepare_or_pause(&db, &campanha(&db, camp.id), &contato, &None).await.unwrap();
         assert!(texto.contains(CORPO_GEAP_IA) && !texto.contains(CORPO_GEAP));
