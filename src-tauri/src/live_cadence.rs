@@ -1951,6 +1951,20 @@ mod worker_tests {
         assert_eq!(rel.itens, 0);
     }
 
+    /// Manual: varredura de verdade em simulação (nada é enviado), numa CÓPIA do banco; mostra só contagens.
+    /// ESFERA_DB_COPIA=<cópia.db> cargo test --lib regua_previa_ao_vivo -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn regua_previa_ao_vivo() {
+        let path = std::env::var("ESFERA_DB_COPIA").expect("defina ESFERA_DB_COPIA");
+        assert!(path.to_lowercase().replace('/', "\\").starts_with("e:\\temp\\"), "use uma cópia em E:\\Temp, nunca o banco do Esfera");
+        let db = Arc::new(Database::init(&path).unwrap());
+        let rel = run_cycle(db.clone(), true).await.unwrap();
+        println!("PREVIA {}", serde_json::to_string(&rel).unwrap());
+        let fila = |st: &str| db.live_cadence_items_with_status(st).into_iter().fold(std::collections::BTreeMap::<String, usize>::new(), |mut m, i| { *m.entry(i.stage).or_default() += 1; m });
+        println!("FILA aprovados {:?} novos {:?}", fila("approved"), fila("dry_run"));
+    }
+
     #[test]
     fn limite_de_atraso_tira_da_fila_o_aviso_ja_aprovado_e_devolve_se_o_limite_sair() {
         let db = banco("limite_atraso");
