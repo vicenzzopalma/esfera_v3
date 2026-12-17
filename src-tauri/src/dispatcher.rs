@@ -1732,6 +1732,14 @@ async fn build_message_with_wait(
     BuiltMessage { text: AiEngine::replace_contact_name(&campaign_text, &next_contact.contact_name), fallback: false }
 }
 
+/// ESQUELETO
+async fn prepare_or_pause(db: &Arc<Database>, campaign: &crate::db::Campaign, contact: &crate::db::Contact, app: &Option<AppHandle>) -> Option<String> {
+    Some(build_message_with_wait(db.clone(), campaign.clone(), contact.clone(), app.clone(), Duration::from_millis(300)).await.text)
+}
+
+/// ESQUELETO
+pub(crate) fn check_ai_before_start(_db: &Arc<Database>, _campaign: &crate::db::Campaign) -> Result<(), String> { Ok(()) }
+
 /// Versão da IA para este contato: só vale se manteve todos os marcadores de planilha do modelo
 /// e, preenchida com os dados do contato, não sobrou marcador. Senão, usa o texto original.
 /// O banco da IA só vê o modelo: os valores de cada contato entram aqui, depois da IA.
@@ -4335,6 +4343,163 @@ mod variant_pool_tests {
     }
 }
 
+/// Botão "Só enviar com texto gerado pela IA", com uma IA de mentira local (nenhuma rede externa).
+#[cfg(test)]
+mod somente_ia_tests {
+    use super::*;
+    use crate::ai_engine::texto_aprovado_tests::{CORPO_GEAP, CORPO_GEAP_IA};
+    use crate::db::{AiConfig, Campaign, Contact};
+
+    const SAUDACAO: &str = "Sr.(a) {NOME DEVEDOR}, processo {PROCESSO}, CPF {CPF PARCIAL}. Esperamos encontrá-lo(a) bem!";
+    const FIM: &str = "Caso já tenha efetuado o pagamento, por gentileza, desconsidere esta notificação. Dúvidas: WhatsApp Realess (47) 99675-5648 ou telefone 0800 000 3959. Tenha um excelente dia! Para deixar de receber mensagens por este canal, responda SAIR.";
+
+    /// IA de mentira: devolve `resposta` (None = 503) e guarda o que recebeu.
+    struct IaFalsa { url: String, resposta: Arc<Mutex<Option<String>>>, pedidos: Arc<Mutex<Vec<String>>> }
+
+    async fn ia_falsa(resposta: Option<&str>) -> IaFalsa {
+        let (r, p) = (Arc::new(Mutex::new(resposta.map(String::from))), Arc::new(Mutex::new(Vec::new())));
+        let (r2, p2) = (r.clone(), p.clone());
+        let rota = axum::Router::new().fallback(move |corpo: String| {
+            let (r, p) = (r2.clone(), p2.clone());
+            async move {
+                p.lock().unwrap().push(corpo);
+                match r.lock().unwrap().clone() {
+                    Some(t) => (axum::http::StatusCode::OK, serde_json::json!({"choices":[{"message":{"content":t}}]}).to_string()),
+                    None => (axum::http::StatusCode::SERVICE_UNAVAILABLE, "{}".to_string()),
+                }
+            }
+        });
+        let ouvinte = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/chat/completions", ouvinte.local_addr().unwrap());
+        tokio::spawn(async move { let _ = axum::serve(ouvinte, rota).await; });
+        IaFalsa { url, resposta: r, pedidos: p }
+    }
+
+    /// Banco temporário com a campanha GEAP em execução e um contato pendente com dados inventados.
+    fn montar(tag: &str, ia: &IaFalsa, use_ai: bool, ai_required: bool) -> (Arc<Database>, Campaign, Contact) {
+        let path = std::env::temp_dir().join(format!("esfera_somente_ia_{}_{}.db", tag, std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Arc::new(Database::init(path.to_string_lossy().as_ref()).unwrap());
+        db.save_ai_config(&AiConfig { company_id: 1, provider: "openai".into(), model: "teste".into(), temperature: 0.7, system_prompt: String::new(), api_key: "chave".into(), endpoint: ia.url.clone() }).unwrap();
+        let id = db.create_campaign(&Campaign { id: 0, return_number: String::new(), name: "Teste GEAP".into(), greeting: SAUDACAO.into(), message: CORPO_GEAP.into(), closing: FIM.into(),
+            delay_min: 30, delay_max: 60, use_spintax: false, use_ai, ai_model: String::new(), ai_provider: String::new(), ai_prompt: String::new(), device_ids: vec![], status: "running".into(),
+            contacts_count: 0, sent_count: 0, failed_count: 0, company_id: 1, updated_at: String::new(), pause_reason: None, ai_required: Some(ai_required) }).unwrap();
+        db.import_contacts(id, vec![("MARIA INVENTADA DA SILVA".into(), "5575988052539".into())]).unwrap();
+        let mut contato = db.get_pending_contacts(id, 1).remove(0);
+        contato.extra_fields = [("PROCESSO", "123/456789"), ("CPF PARCIAL", "***456789**")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        (db.clone(), campanha(&db, id), contato)
+    }
+
+    fn campanha(db: &Database, id: i32) -> Campaign { db.get_campaigns(1).into_iter().find(|c| c.id == id).unwrap() }
+
+    /// Nem enviado, nem falho, nem com tentativa gasta: segue o primeiro da fila.
+    fn continua_pendente(db: &Database, c: &Contact) -> bool {
+        db.get_pending_contacts(c.campaign_id, 10).iter().any(|p| p.id == c.id && p.status == "pending" && p.sent_at.is_none())
+    }
+
+    #[tokio::test]
+    async fn ia_fora_do_ar_nao_envia_pausa_com_motivo_e_ia_volta_envia() {
+        let ia = ia_falsa(None).await;
+        let (db, camp, contato) = montar("fora", &ia, true, true);
+        assert_eq!(prepare_or_pause(&db, &camp, &contato, &None).await, None, "sem IA nada sai");
+        let parada = campanha(&db, camp.id);
+        assert_eq!(parada.status, "paused");
+        let motivo = parada.pause_reason.unwrap();
+        assert!(motivo.contains("IA") && motivo.contains("nada foi enviado"), "{}", motivo);
+        assert!(continua_pendente(&db, &contato));
+        assert_eq!((parada.sent_count, parada.failed_count), (0, 0));
+        let tentativas = ia.pedidos.lock().unwrap().len();
+        assert!((1..=3).contains(&tentativas), "poucas tentativas: {}", tentativas);
+
+        // A IA volta e a pessoa retoma.
+        *ia.resposta.lock().unwrap() = Some(CORPO_GEAP_IA.into());
+        db.set_campaign_status(camp.id, "running").unwrap();
+        let texto = prepare_or_pause(&db, &campanha(&db, camp.id), &contato, &None).await.expect("com IA envia");
+        assert_eq!(texto, format!("Sr.(a) MARIA INVENTADA DA SILVA, processo 123/456789, CPF ***456789**. Esperamos encontrá-lo(a) bem!\n\n{}\n\n{}", CORPO_GEAP_IA, FIM));
+        assert_eq!(campanha(&db, camp.id).status, "running");
+        // Travas do envio com o texto já preenchido.
+        assert_eq!(finalize_contact_message(&texto, &contato).unwrap(), texto);
+        assert!(!AiEngine::has_money(&texto) && find_link(&texto).is_none());
+        // Nenhum dado pessoal foi para a IA.
+        let pedidos = ia.pedidos.lock().unwrap().join("\n");
+        for dado in ["MARIA", "INVENTADA", "123/456789", "456789", "5575988052539", "988052539"] {
+            assert!(!pedidos.contains(dado), "foi para a IA: {}", dado);
+        }
+        assert!(pedidos.contains("GEAP"));
+    }
+
+    #[tokio::test]
+    async fn texto_invalido_conta_como_falha_e_outra_ia_pode_salvar() {
+        let ia = ia_falsa(Some(&CORPO_GEAP_IA.replace("0800 728 8300", "0800 728 9999"))).await;
+        let (db, camp, contato) = montar("invalido", &ia, true, true);
+        assert_eq!(prepare_or_pause(&db, &camp, &contato, &None).await, None);
+        assert_eq!(campanha(&db, camp.id).status, "paused");
+        assert!(continua_pendente(&db, &contato));
+        // Outro provedor da cadeia com texto bom: segue, sem cair no texto aprovado.
+        let boa = ia_falsa(Some(CORPO_GEAP_IA)).await;
+        db.save_ai_provider_key(1, "cloudflare", "chave", &boa.url, "teste").unwrap();
+        db.set_campaign_status(camp.id, "running").unwrap();
+        let texto = prepare_or_pause(&db, &campanha(&db, camp.id), &contato, &None).await.unwrap();
+        assert!(texto.contains(CORPO_GEAP_IA) && !texto.contains(CORPO_GEAP));
+    }
+
+    #[tokio::test]
+    async fn botao_desligado_pode_enviar_o_texto_aprovado() {
+        let ia = ia_falsa(None).await;
+        // Sem IA na campanha: sai o texto aprovado, sem chamar a IA.
+        let (db, camp, contato) = montar("sem_ia", &ia, false, false);
+        let texto = prepare_or_pause(&db, &camp, &contato, &None).await.unwrap();
+        assert!(texto.starts_with("Sr.(a) MARIA INVENTADA DA SILVA, processo 123/456789") && texto.contains(CORPO_GEAP) && texto.ends_with(FIM));
+        assert!(ia.pedidos.lock().unwrap().is_empty());
+        assert!(check_ai_before_start(&db, &camp).is_ok());
+        // Com IA fora do ar e botão desligado (campanha que já existia): comportamento de hoje.
+        let (db, camp, contato) = montar("desligado", &ia, true, false);
+        let built = build_message_with_wait(db.clone(), camp.clone(), contato, None, Duration::from_millis(300)).await;
+        assert!(built.text.contains(CORPO_GEAP) && built.fallback);
+        assert_eq!(campanha(&db, camp.id).status, "running");
+    }
+
+    #[tokio::test]
+    async fn botao_ligado_com_a_ia_desligada_nao_inicia_nem_envia() {
+        let ia = ia_falsa(Some(CORPO_GEAP_IA)).await;
+        let (db, camp, contato) = montar("combinacao", &ia, false, true);
+        let e = check_ai_before_start(&db, &camp).unwrap_err();
+        assert!(e.contains("Reescrever mensagens com IA"), "{}", e);
+        assert_eq!(prepare_or_pause(&db, &camp, &contato, &None).await, None);
+        assert_eq!(campanha(&db, camp.id).status, "paused");
+        assert!(continua_pendente(&db, &contato));
+    }
+
+    #[tokio::test]
+    async fn inicio_so_com_a_ia_gerando_o_texto_do_primeiro_contato() {
+        let ia = ia_falsa(None).await;
+        let (db, camp, contato) = montar("inicio", &ia, true, true);
+        let (db2, camp2) = (db.clone(), camp.clone());
+        let e = spawn_blocking(move || check_ai_before_start(&db2, &camp2)).await.unwrap().unwrap_err();
+        assert!(e.contains("IA") && e.contains("nada foi enviado"), "{}", e);
+        *ia.resposta.lock().unwrap() = Some(CORPO_GEAP_IA.into());
+        let (db2, camp2) = (db.clone(), camp.clone());
+        spawn_blocking(move || check_ai_before_start(&db2, &camp2)).await.unwrap().unwrap();
+        // A IA cai logo depois do início: o próximo texto não sai.
+        *ia.resposta.lock().unwrap() = None;
+        let mut outro = contato.clone();
+        outro.id += 1000;
+        assert_eq!(prepare_or_pause(&db, &camp, &outro, &None).await, None);
+        assert_eq!(campanha(&db, camp.id).status, "paused");
+    }
+
+    #[test]
+    fn variacoes_guardadas_das_campanhas_antigas_continuam_valendo() {
+        let mut c = crate::control_api::testes::campanha_teste(1, "running");
+        c.use_ai = true;
+        let antes = campaign_fingerprint(&c);
+        c.ai_required = Some(false);
+        assert_eq!(campaign_fingerprint(&c), antes);
+        c.ai_required = Some(true);
+        assert_ne!(campaign_fingerprint(&c), antes, "ligar o botão descarta o texto pronto");
+    }
+}
+
 #[cfg(test)]
 mod ai_wait_tests {
     use super::*;
@@ -4367,7 +4532,7 @@ mod ai_wait_tests {
             failed_count: 0,
             company_id: 1,
             updated_at: String::new(),
-            pause_reason: None,
+            pause_reason: None, ai_required: None,
         }
     }
 
@@ -5367,7 +5532,7 @@ mod parallel_dispatch_tests {
             failed_count: 0,
             company_id,
             updated_at: String::new(),
-            pause_reason: None,
+            pause_reason: None, ai_required: None,
         }
     }
 
@@ -5632,7 +5797,7 @@ mod finalize_contact_message_tests {
     }
 
     fn campanha(greeting: &str, message: &str, use_spintax: bool) -> Campaign {
-        Campaign { id: 0, return_number: String::new(), name: "Teste".into(), greeting: greeting.into(), message: message.into(), closing: "Para deixar de receber, responda SAIR.".into(), delay_min: 30, delay_max: 60, use_spintax, use_ai: false, ai_model: String::new(), ai_provider: String::new(), ai_prompt: String::new(), device_ids: vec![], status: "draft".into(), contacts_count: 0, sent_count: 0, failed_count: 0, company_id: 1, updated_at: String::new(), pause_reason: None }
+        Campaign { id: 0, return_number: String::new(), name: "Teste".into(), greeting: greeting.into(), message: message.into(), closing: "Para deixar de receber, responda SAIR.".into(), delay_min: 30, delay_max: 60, use_spintax, use_ai: false, ai_model: String::new(), ai_provider: String::new(), ai_prompt: String::new(), device_ids: vec![], status: "draft".into(), contacts_count: 0, sent_count: 0, failed_count: 0, company_id: 1, updated_at: String::new(), pause_reason: None, ai_required: None }
     }
 
     #[test]

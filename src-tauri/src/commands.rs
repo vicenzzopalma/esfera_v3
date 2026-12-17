@@ -2966,7 +2966,7 @@ mod central_tests {
         Campaign { id, name: format!("C{}", id), greeting: String::new(), message: String::new(), closing: String::new(), delay_min: 1, delay_max: 2,
             use_spintax: false, use_ai: false, ai_model: String::new(), ai_provider: String::new(), ai_prompt: String::new(),
             device_ids: devices.iter().map(|s| s.to_string()).collect(), return_number: String::new(), status: status.into(),
-            contacts_count: 0, sent_count: 0, failed_count: 0, company_id: 1, updated_at: "2026-11-09 18:00:00".into(), pause_reason: pausa.map(str::to_string) }
+            contacts_count: 0, sent_count: 0, failed_count: 0, company_id: 1, updated_at: "2026-11-09 18:00:00".into(), pause_reason: pausa.map(str::to_string), ai_required: None }
     }
 
     fn chip(id: i32, device: i32, status: &str, estado: &str) -> (Chip, crate::db::NetworkChipStatus) {
@@ -4551,7 +4551,7 @@ mod regras_do_inicio_tests {
             id: 1, name: "Teste".into(), greeting: greeting.into(), message: message.into(), closing: closing.into(),
             delay_min: 30, delay_max: 90, use_spintax, use_ai: false, ai_model: String::new(), ai_provider: String::new(),
             ai_prompt: String::new(), device_ids: vec!["usb1".into()], return_number: String::new(), status: "draft".into(), contacts_count: 0,
-            sent_count: 0, failed_count: 0, company_id: 1, updated_at: String::new(), pause_reason: None,
+            sent_count: 0, failed_count: 0, company_id: 1, updated_at: String::new(), pause_reason: None, ai_required: None,
         }
     }
 
@@ -4622,6 +4622,16 @@ mod regras_do_inicio_tests {
             id, campaign_id: 1, contact_name: nome.into(), phone: format!("55000000000{:02}", id), status: "pending".into(), sent_at: None,
             extra_fields: campos.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
         }
+    }
+
+    /// Texto aprovado da GEAP: passa nas travas do início com as colunas da planilha, e não sem elas.
+    #[test]
+    fn texto_da_geap_passa_nas_travas_do_inicio() {
+        let c = campanha("Sr.(a) {NOME DEVEDOR}, processo {PROCESSO}, CPF {CPF PARCIAL}. Esperamos encontrá-lo(a) bem!",
+            crate::ai_engine::texto_aprovado_tests::CORPO_GEAP,
+            "Caso já tenha efetuado o pagamento, por gentileza, desconsidere esta notificação. Dúvidas: WhatsApp Realess (47) 99675-5648 ou telefone 0800 000 3959. Tenha um excelente dia! Para deixar de receber mensagens por este canal, responda SAIR.", false);
+        assert_eq!(campaign_message_error_with_columns(&c, 10, 60, &cols(&["PROCESSO", "NOME DEVEDOR", "CPF PARCIAL", "TELEFONE 1"])), None);
+        assert!(campaign_message_error_with_columns(&c, 10, 60, &[]).unwrap().contains("{PROCESSO}"));
     }
 
     #[test]
@@ -6739,7 +6749,7 @@ mod tests {
             device_ids: vec![], return_number: String::new(),
             ai_provider: String::new(),
             updated_at: String::new(),
-            pause_reason: None,
+            pause_reason: None, ai_required: None,
         }).unwrap();
         db.import_contacts(camp_id, vec![("João".to_string(), "5575988052539".to_string())]).unwrap();
         assert_eq!(db.get_pending_contacts(camp_id, 10).len(), 1);

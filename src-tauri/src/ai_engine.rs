@@ -333,6 +333,12 @@ impl AiEngine {
         Ok(())
     }
 
+    /// ESQUELETO
+    pub fn fixed_items(_aprovado: &str) -> Vec<String> { Vec::new() }
+
+    /// ESQUELETO
+    pub fn check_approved_text(_aprovado: &str, _novo: &str) -> Result<(), String> { Ok(()) }
+
     fn trim_token_punct(raw: &str) -> &str {
         raw.trim_matches(|c: char| {
             matches!(
@@ -2639,6 +2645,76 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+pub(crate) mod texto_aprovado_tests {
+    use super::AiEngine;
+
+    /// Corpo aprovado da notificação da GEAP (E:\campanhas\geap_texto.md, parte 2).
+    pub(crate) const CORPO_GEAP: &str = "NOTIFICANTE: GEAP Autogestão em Saúde, ANS Nº 323080. Identificamos pendências financeiras em seu cadastro com a GEAP. Para regularizar, acesse os canais oficiais: site da GEAP, opção emitir boleto; aplicativo GEAP Beneficiário; ou Central de Atendimento GEAP, 0800 728 8300. Você também pode quitar por PIX, com o QR Code do próprio boleto, ou por débito em conta no Banco do Brasil. Aproveite para verificar as condições de negociação e evite transtornos como a negativação do seu CPF nos órgãos de proteção ao crédito, a suspensão de atendimento e o cancelamento do seu plano.";
+    /// Reescrita boa: outras palavras, mesmos itens fixos.
+    pub(crate) const CORPO_GEAP_IA: &str = "NOTIFICANTE: GEAP Autogestão em Saúde, ANS Nº 323080. Constam pendências financeiras em seu cadastro junto à GEAP. A regularização pode ser feita pelos canais oficiais: site da GEAP, na opção emitir boleto; aplicativo GEAP Beneficiário; ou Central de Atendimento GEAP, 0800 728 8300. Também é possível quitar por PIX, usando o QR Code do próprio boleto, ou por débito em conta no Banco do Brasil. Consulte as condições de negociação e evite transtornos como a negativação do seu CPF nos órgãos de proteção ao crédito, a suspensão de atendimento e o cancelamento do seu plano.";
+
+    #[test]
+    fn itens_fixos_do_texto_aprovado() {
+        let itens = AiEngine::fixed_items(CORPO_GEAP);
+        for item in ["ANS Nº 323080", "0800 728 8300", "GEAP Autogestão em Saúde", "GEAP Beneficiário", "Central de Atendimento GEAP", "QR Code", "Banco do Brasil", "PIX"] {
+            assert!(itens.iter().any(|i| i == item), "faltou {:?} em {:?}", item, itens);
+        }
+        let itens = AiEngine::fixed_items("Dúvidas: WhatsApp Realess (47) 99675-5648 ou telefone 0800 000 3959. Processo {PROCESSO}, [CPF PARCIAL].");
+        for item in ["(47) 99675-5648", "0800 000 3959", "{PROCESSO}", "[CPF PARCIAL]"] {
+            assert!(itens.iter().any(|i| i == item), "faltou {:?} em {:?}", item, itens);
+        }
+    }
+
+    #[test]
+    fn reescrita_fiel_passa() {
+        assert_eq!(AiEngine::check_approved_text(CORPO_GEAP, CORPO_GEAP_IA), Ok(()));
+        assert_eq!(AiEngine::check_approved_text("O processo {PROCESSO} tem uma pendência em aberto.", "Há uma pendência em aberto no processo {PROCESSO}."), Ok(()));
+    }
+
+    #[test]
+    fn reescrita_que_muda_o_que_foi_aprovado_e_recusada() {
+        let troca = |de: &str, para: &str| { assert!(CORPO_GEAP_IA.contains(de), "{}", de); CORPO_GEAP_IA.replace(de, para) };
+        let casos = [
+            ("igual ao aprovado", CORPO_GEAP.to_string()),
+            ("telefone trocado", troca("0800 728 8300", "0800 728 8301")),
+            ("telefone removido", troca(", 0800 728 8300", "")),
+            ("telefone com outra escrita", troca("0800 728 8300", "0800-728-8300")),
+            ("telefone a mais", format!("{} Ligue 0800 000 3959.", CORPO_GEAP_IA)),
+            ("ANS trocada", troca("323080", "323081")),
+            ("ANS sem a sigla", troca("ANS Nº 323080", "registro 323080")),
+            ("GEAP virou outra", troca("GEAP Autogestão em Saúde", "GEAP Saúde")),
+            ("sem GEAP", CORPO_GEAP_IA.replace("GEAP", "operadora")),
+            ("link", format!("{} Acesse geap.com.br.", CORPO_GEAP_IA)),
+            ("valor", format!("{} O total é de 350,00.", CORPO_GEAP_IA)),
+            ("promessa de desconto", format!("{} Há desconto para quem quitar.", CORPO_GEAP_IA)),
+            ("promessa de condição", troca("Consulte as condições", "Consulte as melhores condições")),
+            ("garantia", format!("{} Garantimos a solução.", CORPO_GEAP_IA)),
+            ("ameaça nova", format!("{} O caso seguirá para protesto.", CORPO_GEAP_IA)),
+            ("consequência como certeza", troca("evite transtornos como a negativação do seu CPF", "evite que seu CPF seja negativado com a negativação do seu CPF")),
+            ("certeza", format!("{} O plano será encerrado.", CORPO_GEAP_IA)),
+            ("sem o evite", troca("evite transtornos como", "saiba que ocorrem transtornos como")),
+            ("prazo", format!("{} Regularize com prazo curto.", CORPO_GEAP_IA)),
+            ("urgência", format!("{} É urgente.", CORPO_GEAP_IA)),
+            ("sigla nova", troca("órgãos de proteção ao crédito", "órgãos SPC de proteção ao crédito")),
+            ("vazio", String::new()),
+        ];
+        for (nome, novo) in casos {
+            assert!(AiEngine::check_approved_text(CORPO_GEAP, &novo).is_err(), "passou: {}", nome);
+        }
+        // Marcadores: perdido, trocado, inventado ou repetido.
+        let base = "O processo {PROCESSO} tem uma pendência em aberto.";
+        for novo in ["Há uma pendência em aberto no processo.", "Há uma pendência em aberto no processo {processo}.",
+                     "Há uma pendência em aberto no processo {PROCESSO} de [NOME].", "Há uma pendência em aberto no processo {PROCESSO} ({PROCESSO})."] {
+            assert!(AiEngine::check_approved_text(base, novo).is_err(), "passou: {}", novo);
+        }
+        // SAIR e telefone do encerramento, se ele um dia for para a IA.
+        let base = "Dúvidas: telefone 0800 000 3959. Para deixar de receber mensagens por este canal, responda SAIR.";
+        assert!(AiEngine::check_approved_text(base, "Em caso de dúvida, ligue 0800 000 3959. Para não receber mensagens, responda PARAR.").is_err());
+        assert!(AiEngine::check_approved_text(base, "Em caso de dúvida, telefone 0800 000 3959. Para deixar de receber mensagens aqui, responda SAIR.").is_ok());
+    }
+}
 
 #[cfg(test)]
 mod gemini_web_live_tests {

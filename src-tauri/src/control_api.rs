@@ -956,7 +956,7 @@ pub(crate) mod testes {
         Campaign { id, name: format!("C{}", id), greeting: "Olá".into(), message: "Corpo".into(), closing: "SAIR".into(), delay_min: 30, delay_max: 60,
             use_spintax: false, use_ai: false, ai_model: String::new(), ai_provider: String::new(), ai_prompt: String::new(),
             device_ids: vec!["dev-1".into()], return_number: String::new(), status: status.into(), contacts_count: 10, sent_count: 3,
-            failed_count: 0, company_id: 1, updated_at: String::new(), pause_reason: None }
+            failed_count: 0, company_id: 1, updated_at: String::new(), pause_reason: None, ai_required: None }
     }
 
     pub fn aparelho_teste(id: i32) -> Device {
@@ -1077,6 +1077,26 @@ pub(crate) mod testes {
         let r = s.escrever(reqwest::Method::DELETE, "/v1/campanhas/23?confirmar=true").send().await.unwrap();
         assert_eq!(r.status(), 200);
         assert!(m.campanha(23).is_none());
+    }
+
+    #[tokio::test]
+    async fn botao_so_com_ia_aparece_na_lista_e_se_edita_pela_api() {
+        let m = fake();
+        let s = subir(m.clone()).await;
+        let v: Value = s.ler("/v1/campanhas/22").send().await.unwrap().json().await.unwrap();
+        assert_eq!((v["campanha"]["usaIa"].clone(), v["campanha"]["soEnviarComIa"].clone()), (json!(false), json!(false)));
+        // Campanha sem IA: ligar o botão não faz sentido e a API explica.
+        let r = s.escrever(reqwest::Method::PATCH, "/v1/campanhas/22").json(&json!({ "soEnviarComIa": true })).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        assert!(r.text().await.unwrap().contains("Reescrever mensagens com IA"));
+        assert_ne!(m.campanha(22).unwrap().ai_required, Some(true));
+        m.campanhas.lock().unwrap()[0].use_ai = true;
+        for liga in [true, false] {
+            let r = s.escrever(reqwest::Method::PATCH, "/v1/campanhas/22").json(&json!({ "soEnviarComIa": liga })).send().await.unwrap();
+            assert_eq!(r.status(), 200);
+            let v: Value = s.ler("/v1/campanhas").send().await.unwrap().json().await.unwrap();
+            assert_eq!(v["campanhas"][0]["soEnviarComIa"], json!(liga));
+        }
     }
 
     #[tokio::test]

@@ -451,6 +451,15 @@ pub struct Campaign {
     /// quando houver. Some ao iniciar de novo; ausente quando a pausa não foi do sistema.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
+    /// "Só enviar com texto gerado pela IA". Ao criar sem dizer, acompanha `use_ai` (campanha nova com
+    /// IA nasce ligada); ao editar sem dizer, fica como está. Do banco vem sempre preenchido.
+    #[serde(default)]
+    pub ai_required: Option<bool>,
+}
+
+impl Campaign {
+    /// Esta campanha só pode enviar texto gerado pela IA?
+    pub fn requires_ai(&self) -> bool { self.ai_required == Some(true) }
 }
 
 /// Publicação explícita de autorizações de retorno; nunca usa a lista geral de conectados.
@@ -1820,6 +1829,9 @@ impl Database {
         let _ = self.conn().execute("ALTER TABLE ESF_Campaign ADD COLUMN ExcluidoEm TEXT DEFAULT NULL;", []);
         // Motivo da última pausa automática; vazio quando a campanha não foi pausada pelo sistema.
         let _ = self.conn().execute("ALTER TABLE ESF_Campaign ADD COLUMN PauseReason TEXT NOT NULL DEFAULT '';", []);
+        // "Só enviar com texto gerado pela IA". Campanha que já existia fica desligada: com a IA fora do
+        // ar continua saindo o texto aprovado, como antes.
+        let _ = self.conn().execute("ALTER TABLE ESF_Campaign ADD COLUMN AiRequired INTEGER NOT NULL DEFAULT 0;", []);
 
         // ESF_AutomationRule
         let _ = self.conn().execute("ALTER TABLE ESF_AutomationRule ADD COLUMN ExcluidoEm TEXT DEFAULT NULL;", []);
@@ -2745,7 +2757,7 @@ impl Database {
     pub fn get_campaigns(&self, company_id: i32) -> Vec<Campaign> {
         let conn = self.conn();
         let mut stmt = match conn.prepare_cached(
-            "SELECT CampaignId, CampaignName, MessageGreeting, MessageBody, MessageClosing, DelayMin, DelayMax, UseSpintax, UseAI, AiModel, AiPrompt, Status, TotalContacts, SentContacts, FailedContacts, CompanyId, UpdatedAt, SelectedDevices, AiProvider, PauseReason, ReturnNumber
+            "SELECT CampaignId, CampaignName, MessageGreeting, MessageBody, MessageClosing, DelayMin, DelayMax, UseSpintax, UseAI, AiModel, AiPrompt, Status, TotalContacts, SentContacts, FailedContacts, CompanyId, UpdatedAt, SelectedDevices, AiProvider, PauseReason, ReturnNumber, AiRequired
              FROM ESF_Campaign WHERE CompanyId = ?1 AND ExcluidoEm IS NULL"
         ) {
             Ok(s) => s,
@@ -2775,6 +2787,7 @@ impl Database {
                 updated_at: row.get(16)?,
                 pause_reason: row.get::<_, Option<String>>(19)?.filter(|r| !r.trim().is_empty()),
                 return_number: row.get(20)?,
+                ai_required: Some(row.get::<_, i32>(21)? == 1),
             })
         });
 
@@ -2921,8 +2934,8 @@ impl Database {
         // O id é lido na mesma conexão do INSERT (outra gravação no meio trocaria o last_insert_rowid).
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO ESF_Campaign (CampaignName, MessageGreeting, MessageBody, MessageClosing, DelayMin, DelayMax, UseSpintax, UseAI, AiModel, AiPrompt, Status, TotalContacts, SentContacts, FailedContacts, CompanyId, SelectedDevices, AiProvider, ReturnNumber)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18);",
+            "INSERT INTO ESF_Campaign (CampaignName, MessageGreeting, MessageBody, MessageClosing, DelayMin, DelayMax, UseSpintax, UseAI, AiModel, AiPrompt, Status, TotalContacts, SentContacts, FailedContacts, CompanyId, SelectedDevices, AiProvider, ReturnNumber, AiRequired)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19);",
             params![
                 c.name,
                 c.greeting,
@@ -2942,6 +2955,7 @@ impl Database {
                 serde_json::to_string(&c.device_ids).map_err(|e| e.to_string())?,
                 c.ai_provider,
                 c.return_number,
+                c.ai_required.unwrap_or(c.use_ai) as i32,
             ]
         ).map_err(|e| e.to_string())?;
         Ok(conn.last_insert_rowid() as i32)
@@ -2950,7 +2964,7 @@ impl Database {
     pub fn get_running_campaigns(&self) -> Result<Vec<Campaign>> {
         let conn = self.pooled_conn()?;
         let mut stmt = conn.prepare_cached(
-            "SELECT CampaignId, CampaignName, MessageGreeting, MessageBody, MessageClosing, DelayMin, DelayMax, UseSpintax, UseAI, AiModel, AiPrompt, Status, TotalContacts, SentContacts, FailedContacts, CompanyId, UpdatedAt, SelectedDevices, AiProvider, PauseReason, ReturnNumber FROM ESF_Campaign WHERE Status = 'running' AND ExcluidoEm IS NULL"
+            "SELECT CampaignId, CampaignName, MessageGreeting, MessageBody, MessageClosing, DelayMin, DelayMax, UseSpintax, UseAI, AiModel, AiPrompt, Status, TotalContacts, SentContacts, FailedContacts, CompanyId, UpdatedAt, SelectedDevices, AiProvider, PauseReason, ReturnNumber, AiRequired FROM ESF_Campaign WHERE Status = 'running' AND ExcluidoEm IS NULL"
         )?;
 
         let rows = stmt.query_map([], |row| {
@@ -2976,6 +2990,7 @@ impl Database {
                 updated_at: row.get(16)?,
                 pause_reason: row.get::<_, Option<String>>(19)?.filter(|r| !r.trim().is_empty()),
                 return_number: row.get(20)?,
+                ai_required: Some(row.get::<_, i32>(21)? == 1),
             })
         })?;
 
@@ -2995,7 +3010,7 @@ impl Database {
         let updated = self.conn().execute(
             "UPDATE ESF_Campaign SET CampaignName=?1, MessageGreeting=?2, MessageBody=?3, MessageClosing=?4,
              DelayMin=?5, DelayMax=?6, UseSpintax=?7, UseAI=?8, AiModel=?9, AiPrompt=?10,
-             SelectedDevices=?11, AiProvider=?12, ReturnNumber=?15, UpdatedAt=datetime('now')
+             SelectedDevices=?11, AiProvider=?12, ReturnNumber=?15, AiRequired=COALESCE(?16, AiRequired), UpdatedAt=datetime('now')
              WHERE CampaignId=?13 AND CompanyId=?14 AND ExcluidoEm IS NULL;",
             params![
                 c.name, c.greeting, c.message, c.closing,
@@ -3008,6 +3023,7 @@ impl Database {
                 c.id,
                 c.company_id,
                 c.return_number,
+                c.ai_required.map(i32::from),
             ]
         ).map_err(|e| e.to_string())?;
         if updated == 0 { return Err("Campanha não encontrada nesta empresa.".to_string()); }
@@ -3057,6 +3073,12 @@ impl Database {
             params![status, id],
         ).map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// O botão "Só enviar com texto gerado pela IA" está ligado agora? Lido logo antes do envio.
+    pub fn campaign_requires_ai(&self, id: i32) -> Result<bool, String> {
+        self.conn().query_row("SELECT AiRequired FROM ESF_Campaign WHERE CampaignId=?1", params![id], |r| r.get::<_, i32>(0))
+            .map(|v| v == 1).map_err(|e| e.to_string())
     }
 
     /// Pausa automática do motor com o motivo, só se a campanha ainda estiver rodando (não passa por
@@ -7153,7 +7175,7 @@ mod pausa_automatica_tests {
         let path = std::env::temp_dir().join(format!("esfera_pausa_motivo_{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let db = Database::init(path.to_string_lossy().as_ref()).unwrap();
-        let id = db.create_campaign(&Campaign { id: 0, name: "Teste".into(), greeting: "Olá".into(), message: "Corpo".into(), closing: "SAIR".into(), delay_min: 30, delay_max: 60, use_spintax: false, use_ai: false, ai_model: String::new(), ai_provider: String::new(), ai_prompt: String::new(), device_ids: vec![], return_number: String::new(), status: "draft".into(), contacts_count: 0, sent_count: 0, failed_count: 0, company_id: 1, updated_at: String::new(), pause_reason: None }).unwrap();
+        let id = db.create_campaign(&Campaign { id: 0, name: "Teste".into(), greeting: "Olá".into(), message: "Corpo".into(), closing: "SAIR".into(), delay_min: 30, delay_max: 60, use_spintax: false, use_ai: false, ai_model: String::new(), ai_provider: String::new(), ai_prompt: String::new(), device_ids: vec![], return_number: String::new(), status: "draft".into(), contacts_count: 0, sent_count: 0, failed_count: 0, company_id: 1, updated_at: String::new(), pause_reason: None, ai_required: None }).unwrap();
         let campaign = |db: &Database| db.get_campaigns(1).into_iter().find(|c| c.id == id).unwrap();
         // Só pausa campanha rodando: nunca passa por cima de uma pausa ou parada do operador.
         assert!(!db.pause_campaign_auto(id, "TRAVA: teste").unwrap());
@@ -9007,6 +9029,60 @@ mod detector_tests {
 }
 
 #[cfg(test)]
+mod somente_ia_tests {
+    use super::*;
+
+    /// Banco de antes do botão: a campanha com IA continua como era (desligado) e só a nova nasce ligada.
+    #[test]
+    fn migracao_mantem_campanha_antiga_e_campanha_nova_com_ia_nasce_ligada() {
+        let path = std::env::temp_dir().join(format!("esfera_somente_ia_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let abrir = || Database::init(path.to_string_lossy().as_ref()).unwrap();
+        {
+            let db = abrir();
+            db.conn().execute_batch("ALTER TABLE ESF_Campaign DROP COLUMN AiRequired;
+                INSERT INTO ESF_Campaign(CampaignId,CampaignName,CompanyId,Status,UseAI,SelectedDevices) VALUES(41,'Antiga com IA',1,'running',1,'[]');
+                INSERT INTO ESF_Campaign(CampaignId,CampaignName,CompanyId,Status,UseAI,SelectedDevices) VALUES(42,'Antiga sem IA',1,'paused',0,'[]');").unwrap();
+        }
+        let db = abrir();
+        let ler = |db: &Database, id: i32| db.get_campaigns(1).into_iter().find(|c| c.id == id).unwrap();
+        assert_eq!((ler(&db, 41).use_ai, ler(&db, 41).ai_required), (true, Some(false)));
+        assert_eq!((ler(&db, 42).use_ai, ler(&db, 42).ai_required), (false, Some(false)));
+        assert!(!db.get_running_campaigns().unwrap().iter().find(|c| c.id == 41).unwrap().requires_ai());
+
+        let mut nova = ler(&db, 41);
+        nova.ai_required = None;
+        let com_ia = db.create_campaign(&nova).unwrap();
+        assert_eq!(ler(&db, com_ia).ai_required, Some(true), "nova com IA nasce ligada");
+        nova.ai_required = Some(false);
+        let escolhida = db.create_campaign(&nova).unwrap();
+        assert_eq!(ler(&db, escolhida).ai_required, Some(false), "a escolha da pessoa vale");
+        nova.ai_required = None;
+        nova.use_ai = false;
+        let sem_ia = db.create_campaign(&nova).unwrap();
+        assert_eq!(ler(&db, sem_ia).ai_required, Some(false));
+
+        // Editar sem falar do botão não mexe nele; falando, vale o pedido.
+        let mut c = ler(&db, com_ia);
+        c.ai_required = None;
+        c.name = "Outro nome".into();
+        db.update_campaign(&c).unwrap();
+        assert_eq!(ler(&db, com_ia).ai_required, Some(true));
+        c.ai_required = Some(false);
+        db.update_campaign(&c).unwrap();
+        assert!(!db.campaign_requires_ai(com_ia).unwrap());
+        // Abrir de novo não desfaz nada.
+        drop(db);
+        let db = abrir();
+        assert_eq!((ler(&db, com_ia).ai_required, ler(&db, 41).ai_required), (Some(false), Some(false)));
+        // Tela antiga, sem o campo: entra como "não disse".
+        let mut v = serde_json::to_value(ler(&db, 41)).unwrap();
+        v.as_object_mut().unwrap().remove("aiRequired").unwrap();
+        assert_eq!(serde_json::from_value::<Campaign>(v).unwrap().ai_required, None);
+    }
+}
+
+#[cfg(test)]
 mod network_profile_tests {
     use super::*;
 
@@ -9093,7 +9169,7 @@ mod extra_fields_tests {
     }
 
     fn campanha(db: &Database) -> i32 {
-        db.create_campaign(&Campaign { id: 0, return_number: String::new(), name: "Teste".into(), greeting: "Olá".into(), message: "Corpo".into(), closing: "SAIR".into(), delay_min: 30, delay_max: 60, use_spintax: false, use_ai: false, ai_model: String::new(), ai_provider: String::new(), ai_prompt: String::new(), device_ids: vec![], status: "draft".into(), contacts_count: 0, sent_count: 0, failed_count: 0, company_id: 1, updated_at: String::new(), pause_reason: None }).unwrap()
+        db.create_campaign(&Campaign { id: 0, return_number: String::new(), name: "Teste".into(), greeting: "Olá".into(), message: "Corpo".into(), closing: "SAIR".into(), delay_min: 30, delay_max: 60, use_spintax: false, use_ai: false, ai_model: String::new(), ai_provider: String::new(), ai_prompt: String::new(), device_ids: vec![], status: "draft".into(), contacts_count: 0, sent_count: 0, failed_count: 0, company_id: 1, updated_at: String::new(), pause_reason: None, ai_required: None }).unwrap()
     }
 
     fn campos(pares: &[(&str, &str)]) -> HashMap<String, String> {
