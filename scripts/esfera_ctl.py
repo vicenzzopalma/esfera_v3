@@ -71,7 +71,9 @@ class Cliente:
     def chamar(self, metodo: str, caminho: str, query: dict | None = None, corpo: dict | None = None, bruto: bool = False):
         req = self._pedido(metodo, caminho, query, corpo)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            # Com "Só enviar com texto gerado pela IA", iniciar espera a IA gerar o primeiro texto (até 240 s).
+            espera = max(self.timeout, 270) if caminho.endswith(("/iniciar", "/retomar")) else self.timeout
+            with urllib.request.urlopen(req, timeout=espera) as r:
                 conteudo = r.read()
                 if bruto:
                     return conteudo
@@ -140,6 +142,7 @@ def montar_parser() -> argparse.ArgumentParser:
     e.add_argument("--intervalo-max", type=int)
     e.add_argument("--aparelhos", help="ids separados por vírgula (substitui a lista)")
     e.add_argument("--numero-retorno")
+    e.add_argument("--so-enviar-com-ia", choices=["sim", "nao"], help="sem texto da IA nada sai e a campanha pausa")
 
     r = sub.add_parser("regua", help="Régua Ao Vivo").add_subparsers(dest="acao", required=True)
     r.add_parser("ver")
@@ -223,7 +226,8 @@ def executar(a, cli: Cliente):
                 mensagem = Path(a.mensagem_arquivo).read_text(encoding="utf-8")
             corpo = {"nome": a.nome, "saudacao": a.saudacao, "mensagem": mensagem, "encerramento": a.encerramento,
                      "intervaloMin": a.intervalo_min, "intervaloMax": a.intervalo_max,
-                     "aparelhos": _lista(a.aparelhos), "numeroRetorno": a.numero_retorno}
+                     "aparelhos": _lista(a.aparelhos), "numeroRetorno": a.numero_retorno,
+                     "soEnviarComIa": None if a.so_enviar_com_ia is None else a.so_enviar_com_ia == "sim"}
             corpo = {k: v for k, v in corpo.items() if v is not None}
             if not corpo:
                 raise SystemExit("Nada para editar: passe ao menos um campo.")

@@ -1628,6 +1628,7 @@ function WhatsAppPreview({
 
 export interface AiValue {
   useAI: boolean;
+  aiRequired: boolean;
   aiProvider: string;
   aiModel: string;
   aiPrompt: string;
@@ -1678,8 +1679,11 @@ function AiFields({
   onChange,
   companyId,
   message,
+  isNew = false,
 }: {
   value: AiValue;
+  /** Campanha nova: ligar a IA já liga "Só enviar com texto gerado pela IA". */
+  isNew?: boolean;
   onChange: (patch: Partial<AiValue>) => void;
   companyId: number | null;
   message: MessageValue;
@@ -1745,12 +1749,33 @@ function AiFields({
         <div className="min-w-0">
           <p id={`${uid}-ai-title`} className="text-[0.8125rem] font-medium text-primary">Reescrever mensagens com IA</p>
           <p className="text-[0.75rem] text-tertiary">
-            A IA reescreve cada parte da mensagem com outras palavras para cada contato, o que reduz o risco de bloqueio por spam. As versões ficam
-            prontas aos poucos; até lá, ou se a IA falhar, sai o texto com as variações.
+            {value.useAI && value.aiRequired
+              ? "A IA reescreve o corpo da mensagem para cada contato, na hora do envio. Saudação, encerramento e dados da planilha ficam como você escreveu."
+              : "A IA reescreve cada parte da mensagem com outras palavras para cada contato, o que reduz o risco de bloqueio por spam. As versões ficam prontas aos poucos; até lá, ou se a IA falhar, sai o texto com as variações."}
           </p>
         </div>
-        <Toggle checked={value.useAI} onChange={(v) => onChange({ useAI: v })} ariaLabelledby={`${uid}-ai-title`} />
+        <Toggle
+          checked={value.useAI}
+          onChange={(v) => onChange(isNew ? { useAI: v, aiRequired: v } : { useAI: v })}
+          ariaLabelledby={`${uid}-ai-title`}
+        />
       </div>
+
+      <div className="flex items-start justify-between gap-4 rounded-lg border border-border px-3.5 py-3">
+        <div className="min-w-0">
+          <p id={`${uid}-ai-required-title`} className="text-[0.8125rem] font-medium text-primary">Só enviar com texto gerado pela IA</p>
+          <p className="text-[0.75rem] text-tertiary">
+            Ligado: se a IA não funcionar, nada é enviado. A campanha pausa, mostra o motivo e o contato continua na fila. Desligado: pode sair o texto
+            aprovado, sem IA.
+          </p>
+        </div>
+        <Toggle checked={value.aiRequired} onChange={(v) => onChange({ aiRequired: v })} ariaLabelledby={`${uid}-ai-required-title`} />
+      </div>
+      {value.aiRequired && !value.useAI && (
+        <InlineAlert tone="warning" icon={<AlertTriangle size={15} />} title="Assim a campanha não inicia">
+          Este botão precisa da IA. Ligue “Reescrever mensagens com IA” ou desligue “Só enviar com texto gerado pela IA”.
+        </InlineAlert>
+      )}
 
       {value.useAI && (
         <div className="space-y-4 animate-fade-in">
@@ -4684,6 +4709,7 @@ function initialForm(c: Campaign | null): FormState {
       closing: c.closing || "",
       useSpintax: c.useSpintax ?? true,
       useAI: campaignUsesAi(c),
+      aiRequired: c.aiRequired ?? false,
       aiProvider: c.aiProvider || "",
       aiModel: c.aiModel || "",
       aiPrompt: c.aiPrompt || "",
@@ -4700,6 +4726,7 @@ function initialForm(c: Campaign | null): FormState {
     closing: "Atenciosamente, {Equipe REALESS|Setor Financeiro}. Para deixar de receber mensagens por este canal, responda SAIR.",
     useSpintax: true,
     useAI: false,
+    aiRequired: false,
     aiProvider: "",
     aiModel: "",
     aiPrompt: "",
@@ -4854,6 +4881,7 @@ function CampaignWizard({
       delayMax: parseInt(String(form.delayMax), 10) || 90,
       useSpintax: form.useSpintax,
       useAi: form.useAI,
+      aiRequired: form.aiRequired,
       aiModel: form.aiModel,
       aiProvider: form.aiProvider,
       aiPrompt: form.aiPrompt,
@@ -5012,7 +5040,7 @@ function CampaignWizard({
             description="Opcional. Sem IA, a mensagem é enviada como escrita (com as variações, se ativas)."
             className="max-w-3xl"
           >
-            <AiFields value={form} onChange={(p) => patch(p)} companyId={selectedCompanyId} message={form} />
+            <AiFields value={form} onChange={(p) => patch(p)} companyId={selectedCompanyId} message={form} isNew={!campaign} />
           </FormSection>
         )}
 
@@ -5075,6 +5103,12 @@ function CampaignWizard({
                 </ReviewRow>
                 <ReviewRow label="IA" onEdit={() => goTo("ai")}>
                   {form.useAI ? `${providerName}${form.aiModel ? ` · ${form.aiModel}` : ""}` : "Desativada"}
+                  {form.aiRequired &&
+                    (form.useAI ? (
+                      " · só envia com texto da IA"
+                    ) : (
+                      <span className="text-amber-700 dark:text-amber-300"> · “Só enviar com texto gerado pela IA” está ligado: assim a campanha não inicia</span>
+                    ))}
                 </ReviewRow>
                 <ReviewRow label="Ritmo" onEdit={() => goTo("sending")}>
                   {errors.sending ? <span className="text-red-600 dark:text-red-400">{errors.sending}</span> : delaySummary(form.delayMin, form.delayMax)}
@@ -5160,6 +5194,7 @@ interface Draft {
   delayMin: number;
   delayMax: number;
   useAI: boolean;
+  aiRequired: boolean;
   aiProvider: string;
   aiModel: string;
   aiPrompt: string;
@@ -5176,6 +5211,7 @@ function draftFrom(c: Campaign): Draft {
     delayMin: c.delayMin || 30,
     delayMax: c.delayMax || 90,
     useAI: campaignUsesAi(c),
+    aiRequired: c.aiRequired ?? false,
     aiProvider: c.aiProvider || "",
     aiModel: c.aiModel || "",
     aiPrompt: c.aiPrompt || "",
@@ -5490,6 +5526,7 @@ function CampaignDetail({
     draft.delayMin !== base.delayMin ||
     draft.delayMax !== base.delayMax ||
     draft.useAI !== base.useAI ||
+    draft.aiRequired !== base.aiRequired ||
     draft.aiProvider !== base.aiProvider ||
     draft.aiModel !== base.aiModel ||
     draft.aiPrompt !== base.aiPrompt;
@@ -5556,6 +5593,7 @@ function CampaignDetail({
       delayMin: draft.delayMin,
       delayMax: draft.delayMax,
       useAi: draft.useAI,
+      aiRequired: draft.aiRequired,
       aiProvider: draft.aiProvider,
       aiModel: draft.aiModel,
       aiPrompt: draft.aiPrompt,

@@ -112,6 +112,8 @@ class TestCli(Base):
     def test_editar_manda_so_campos_informados(self):
         self.rodar("campanha", "editar", "22", "--intervalo-min", "40", "--aparelhos", "a, b")
         self.assertEqual(EsferaFake.pedidos[-1]["corpo"], {"intervaloMin": 40, "aparelhos": ["a", "b"]})
+        self.rodar("campanha", "editar", "22", "--so-enviar-com-ia", "nao")
+        self.assertEqual(EsferaFake.pedidos[-1]["corpo"], {"soEnviarComIa": False})
         self.assertEqual(EsferaFake.pedidos[-1]["metodo"], "PATCH")
 
     def test_regua_config_e_tela(self):

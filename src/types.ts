@@ -117,6 +117,8 @@ export interface Campaign {
   useSpintax: boolean;
   useAi?: boolean;
   useAI?: boolean;
+  /** "Só enviar com texto gerado pela IA": sem a IA, nada sai e a campanha pausa. */
+  aiRequired?: boolean;
   aiModel?: string;
   aiProvider?: string;
   aiTemperature?: number;

@@ -37,12 +37,12 @@ evento `controle` no SSE.
 | GET | `/campanhas/{id}` | leitura | detalhe |
 | GET | `/campanhas/{id}/fila?limite=50` | leitura | contatos pendentes |
 | GET | `/proximos?limite=5` | leitura | próximos envios de cada campanha rodando |
-| POST | `/campanhas/{id}/iniciar` | escrita | mesmas travas do botão Iniciar |
+| POST | `/campanhas/{id}/iniciar` | escrita | mesmas travas do botão Iniciar; com `soEnviarComIa` espera a IA gerar o primeiro texto (até 240 s) e recusa se ela falhar |
 | POST | `/campanhas/{id}/pausar` | escrita | pausa |
 | POST | `/campanhas/{id}/retomar` | escrita | só se estiver pausada (mesmas travas de iniciar) |
 | POST | `/campanhas/{id}/parar?confirmar=true` | escrita | para e apaga contatos temporários |
 | POST | `/campanhas/{id}/reprocessar-falhas?confirmar=true` | escrita | falhas de volta à fila (campanha parada/pausada) |
-| PATCH | `/campanhas/{id}` | escrita | `nome, saudacao, mensagem, encerramento, intervaloMin, intervaloMax, aparelhos, numeroRetorno` |
+| PATCH | `/campanhas/{id}` | escrita | `nome, saudacao, mensagem, encerramento, intervaloMin, intervaloMax, aparelhos, numeroRetorno, soEnviarComIa` |
 | DELETE | `/campanhas/{id}?confirmar=true` | escrita | exclusão lógica (fora de execução) |
 | GET | `/regua` | leitura | config, contagem da fila, último ciclo |
 | GET | `/regua/fila?status=&limite=` | leitura | itens |
